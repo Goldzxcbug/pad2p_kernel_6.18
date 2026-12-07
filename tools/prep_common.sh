@@ -31,6 +31,42 @@ if ! grep -q 'k618: the old netlink checks' $SE; then
 	echo "netlink extended permissions off"
 fi
 
+# kernel load_file/load_data checks: 6.6-era sepolicy (e.g. ColorOS 16.0.7 on OPD2413) only defines
+# module_load in class system, not firmware_load / kexec_* / policy_load / x509_certificate_load;
+# with handle_unknown=deny every request_firmware() fails with avc: denied { firmware_load }.
+# Match 6.6's selinux_kernel_read_file()/selinux_kernel_load_data(), which only check module_load.
+SH=$C/security/selinux/hooks.c
+if ! grep -q 'k618: 6.6-era sepolicy' $SH; then
+	python3 -I - "$SH" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+old = ("static int selinux_kernel_load_from_file(struct file *file, u32 requested)\n"
+       "{\n"
+       "\tstruct common_audit_data ad;\n"
+       "\tstruct inode_security_struct *isec;\n"
+       "\tstruct file_security_struct *fsec;\n"
+       "\tu32 sid = current_sid();\n"
+       "\tint rc;\n\n"
+       "\tif (file == NULL)\n")
+new = ("static int selinux_kernel_load_from_file(struct file *file, u32 requested)\n"
+       "{\n"
+       "\tstruct common_audit_data ad;\n"
+       "\tstruct inode_security_struct *isec;\n"
+       "\tstruct file_security_struct *fsec;\n"
+       "\tu32 sid = current_sid();\n"
+       "\tint rc;\n\n"
+       "\t/* k618: 6.6-era sepolicy only defines module_load in class system, not firmware_load etc. */\n"
+       "\tif (requested != SYSTEM__MODULE_LOAD)\n"
+       "\t\treturn 0;\n\n"
+       "\tif (file == NULL)\n")
+assert t.count(old) == 1, "selinux_kernel_load_from_file anchor"
+open(p, "w").write(t.replace(old, new, 1))
+PY
+	grep -q 'k618: 6.6-era sepolicy' $SH || { echo "selinux firmware_load: edit failed"; exit 1; }
+	echo "selinux: non-module kernel_load checks bypassed for 6.6-era sepolicy"
+fi
+
 # vendor SMMU fault handlers on domains that already carry the DMA API's cookie
 IO=$C/drivers/iommu/iommu.c
 if ! grep -q 'k618: the handler of a domain' $IO; then
