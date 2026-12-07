@@ -20,6 +20,8 @@ cp "$ROOT/configs/op13_overrides.bzl" "$S/configs/"
 # bwmon's GEAS part (configs/op13_overrides.bzl) includes <linux/bwmon_geas.h>, which OnePlus' kernel
 # has and the SoC repo has not: GEAS' own, from the OnePlus 13's tree (the OnePlus 15's is the same)
 ln -sfn "$ROOT/src/mods8750/vendor/oplus/kernel/cpu/geas/system/bwmon_geas.h" "$S/include/linux/bwmon_geas.h"
+# msm_geni_serial's Pogo Pin keyboard hooks (scripts/soc_fix.py) include <linux/pogo_common.h>
+ln -sfn "$ROOT/src/mods8750/vendor/oplus/kernel/device_info/pogo_keyboard/pogo_common.h" "$S/include/linux/pogo_common.h"
 CFG=configs/sun_perf.bzl,op13_overrides.bzl
 mkdir -p "$S/gen" "$KC"
 python3 -I "$REF/k618_soc_kbuild.py" copies "$S" "$C"

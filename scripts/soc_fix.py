@@ -75,6 +75,83 @@ EDITS = [
     # 6.18's blk-crypto calls the standard key type RAW
     ("drivers/mmc/host/cqhci-crypto.c", "profile->key_types_supported = BLK_CRYPTO_KEY_TYPE_STANDARD;",
      "profile->key_types_supported = BLK_CRYPTO_KEY_TYPE_RAW;"),
+    # OnePlus Pad 2 Pro (OPD2413) Pogo Pin keyboard hooks in msm_geni_serial (ported from
+    # OnePlus SM8750 CONFIG_OPLUS_POGOPIN_FUNCTION; SM8850's msm_geni_serial.c omits them)
+    ("drivers/tty/serial/msm_geni_serial.c",
+     "#include <uapi/linux/msm_geni_serial.h>\n",
+     "#include <uapi/linux/msm_geni_serial.h>\n"
+     "#include <linux/pogo_common.h>\t/* opd2413: Pogo Pin keyboard hooks (scripts/soc_fix.py) */\n"),
+    ("drivers/tty/serial/msm_geni_serial.c",
+     "#define CREATE_TRACE_POINTS\n#include \"serial_trace.h\"\n",
+     "#define CREATE_TRACE_POINTS\n#include \"serial_trace.h\"\n\n"
+     "/* opd2413: Pogo Pin keyboard hooks (scripts/soc_fix.py) */\n"
+     "static struct pogo_keyboard_operations pogo_keyboard_ops = {\n"
+     "\t.name = \"pogo_keyboard_ops\", .init = NULL, .write = NULL, .recv = NULL,\n"
+     "\t.resume = NULL, .suspend = NULL, .remove = NULL, .check = NULL,\n"
+     "};\n"
+     "struct pogo_keyboard_operations *get_pogo_keyboard_operations(void);\n"
+     "struct pogo_keyboard_operations *get_pogo_keyboard_operations(void)\n"
+     "{\n\treturn &pogo_keyboard_ops;\n}\n"
+     "EXPORT_SYMBOL_GPL(get_pogo_keyboard_operations);\n"),
+    ("drivers/tty/serial/msm_geni_serial.c",
+     "\tif (!xmit_size)\n\t\treturn -EPERM;\n\n"
+     "\tdump_ipc(uport, msm_port->ipc_log_tx, \"DMA Tx\", tail_ptr, 0, xmit_size);\n",
+     "\tif (!xmit_size)\n\t\treturn -EPERM;\n\n"
+     "\tif (pogo_keyboard_ops.check && pogo_keyboard_ops.write) {\n"
+     "\t\tif (pogo_keyboard_ops.check(uport))\n"
+     "\t\t\tpogo_keyboard_ops.write(NULL, 1);\n"
+     "\t}\n\n"
+     "\tdump_ipc(uport, msm_port->ipc_log_tx, \"DMA Tx\", tail_ptr, 0, xmit_size);\n"),
+    ("drivers/tty/serial/msm_geni_serial.c",
+     "\ttport = &uport->state->port;\n"
+     "\tret = tty_insert_flip_string(tport, (unsigned char *)(msm_port->rx_buf), rx_bytes);\n",
+     "\tif (pogo_keyboard_ops.check && pogo_keyboard_ops.recv) {\n"
+     "\t\tif (pogo_keyboard_ops.check(uport))\n"
+     "\t\t\tpogo_keyboard_ops.recv((char *)(msm_port->rx_buf), rx_bytes);\n"
+     "\t}\n"
+     "\ttport = &uport->state->port;\n"
+     "\tret = tty_insert_flip_string(tport, (unsigned char *)(msm_port->rx_buf), rx_bytes);\n"),
+    ("drivers/tty/serial/msm_geni_serial.c",
+     "\t\t\tif (msm_port->uart_error == SOC_ERROR_START_TX_IOS_SOC_RFR_HIGH) {\n"
+     "\t\t\t\t/* Reset SOC_RFR_HIGH error code if DMA TX is success */\n"
+     "\t\t\t\tmsm_geni_update_uart_error_code(msm_port, UART_ERROR_DEFAULT);\n"
+     "\t\t\t}\n"
+     "\t\t}\n"
+     "\t}\n"
+     "\tif (m_irq_status & (M_CMD_CANCEL_EN | M_CMD_ABORT_EN))\n",
+     "\t\t\tif (msm_port->uart_error == SOC_ERROR_START_TX_IOS_SOC_RFR_HIGH) {\n"
+     "\t\t\t\t/* Reset SOC_RFR_HIGH error code if DMA TX is success */\n"
+     "\t\t\t\tmsm_geni_update_uart_error_code(msm_port, UART_ERROR_DEFAULT);\n"
+     "\t\t\t}\n"
+     "\t\t\tif (pogo_keyboard_ops.check && pogo_keyboard_ops.write) {\n"
+     "\t\t\t\tif (pogo_keyboard_ops.check(uport))\n"
+     "\t\t\t\t\tpogo_keyboard_ops.write(NULL, 0);\n"
+     "\t\t\t}\n"
+     "\t\t}\n"
+     "\t}\n"
+     "\tif (m_irq_status & (M_CMD_CANCEL_EN | M_CMD_ABORT_EN))\n"),
+    ("drivers/tty/serial/msm_geni_serial.c",
+     "\tUART_LOG_DBG(msm_port->ipc_log_misc, uport->dev, \"%s: %d\\n\", __func__, true);\n"
+     "\tmsm_port->port_state = UART_PORT_SHUTDOWN_IN_PROGRESS;\n",
+     "\tif (pogo_keyboard_ops.check && pogo_keyboard_ops.init) {\n"
+     "\t\tif (pogo_keyboard_ops.check(uport))\n"
+     "\t\t\tpogo_keyboard_ops.init(uport, 0);\n"
+     "\t}\n\n"
+     "\tUART_LOG_DBG(msm_port->ipc_log_misc, uport->dev, \"%s: %d\\n\", __func__, true);\n"
+     "\tmsm_port->port_state = UART_PORT_SHUTDOWN_IN_PROGRESS;\n"),
+    ("drivers/tty/serial/msm_geni_serial.c",
+     "\tif (likely(!uart_console(uport)))\n"
+     "\t\tmsm_geni_serial_power_off(&msm_port->uport);\n"
+     "\tUART_LOG_DBG(msm_port->ipc_log_misc, uport->dev, \"%s: ret:%d\\n\", __func__, ret);\n\n"
+     "\treturn ret;\n",
+     "\tif (likely(!uart_console(uport)))\n"
+     "\t\tmsm_geni_serial_power_off(&msm_port->uport);\n"
+     "\tUART_LOG_DBG(msm_port->ipc_log_misc, uport->dev, \"%s: ret:%d\\n\", __func__, ret);\n\n"
+     "\tif (pogo_keyboard_ops.check && pogo_keyboard_ops.init) {\n"
+     "\t\tif (pogo_keyboard_ops.check(uport))\n"
+     "\t\t\tpogo_keyboard_ops.init(uport, 1);\n"
+     "\t}\n\n"
+     "\treturn ret;\n"),
 ]
 
 # files the generic 6.18 API rules (scripts/vendor_fix618.py) are run on: SoC modules the stock
