@@ -93,6 +93,11 @@ jobs:
       - name: Build GKI kernel
         run: bash scripts/build_gki.sh
 
+      - name: Build KernelSU LKM (kernelsu.ko)
+        id: ksu_lkm
+        continue-on-error: true
+        run: bash scripts/build_ksu_lkm.sh
+
       - name: Build SoC modules (sun)
         id: soc
         continue-on-error: true
@@ -165,6 +170,7 @@ jobs:
           cp out/*.log out/*.txt dist/logs/ 2>/dev/null || true
           cp out/soc-kconfig/.config dist/logs/soc.config 2>/dev/null || true
           cp out/boot/*.img dist/ 2>/dev/null || true
+          cp out/ksu-lkm/kernelsu.ko dist/ 2>/dev/null || true
           cp out/boot/*.txt out/boot/*.log out/boot/depmod.err dist/logs/ 2>/dev/null || true
           cp -r out/boot/stage/rd/lib/modules dist/layer-modules 2>/dev/null && rm -f dist/layer-modules/*.ko || true
           echo "soc modules: $(ls dist/soc/*.ko 2>/dev/null | wc -l), techpack modules: $(ls dist/tp/*.ko 2>/dev/null | wc -l)"

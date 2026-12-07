@@ -21,8 +21,16 @@ GKI_MODS="MTD MTD_BLKDEVS MTD_BLOCK MTD_OOPS MTD_BLOCK2MTD MTD_OF_PARTS QCOM_PMI
 # usb_f_gsi (USB, adb) exports the same rndis_* functions -- modpost refused it and with it the whole
 # SoC build (run 45217710500). usb_f_gsi's RNDIS is the one this phone uses.
 GKI_SELECTED="SND_SOC_HDMI_CODEC"
+# Droidspaces container support (aligned with sm8750_Droidspaces fastbuild_6.6.89.yml:
+# standard + native 6.18 NTSYNC + TMPFS_XATTR/POSIX_ACL) and Anland foreground scheduling
+# (UNIX_DIAG + PROC_CHILDREN). PID_NS safety guards for sched_assist/midas are in scripts/oplus_fix.py.
+CONTAINER_OPTS="NAMESPACES PID_NS IPC_NS USER_NS SYSVIPC POSIX_MQUEUE DEVTMPFS
+	NETFILTER_XT_MATCH_ADDRTYPE NETFILTER_XT_TARGET_LOG NETFILTER_XT_MATCH_RECENT
+	MACVLAN CFS_BANDWIDTH CGROUP_PIDS NTSYNC
+	UNIX_DIAG PROC_CHILDREN TMPFS_XATTR TMPFS_POSIX_ACL"
 args=""
 for c in $GKI_MODS; do args="$args -m $c"; done
+for c in $CONTAINER_OPTS; do args="$args -e $c"; done
 # STATIC_USERMODEHELPER off: the reference's batch module loader is a usermode helper.
 # MEMCG_V1: ColorOS mounts the v1 memory cgroup (test-45: "cgroup: Unknown subsys name 'memory'"),
 # as the stock 6.6 kernel offers it; 6.18 has it behind its own option, off in gki_defconfig.
@@ -32,14 +40,13 @@ for c in $GKI_MODS; do args="$args -m $c"; done
 # (init/Kconfig), and with Rust go ashmem -- Android's, in Rust since 6.12 -- and the Rust binder
 # module; genksyms here had turned all three off (olddefconfig, silently). SHA-256 module
 # signatures: hosts with a strict crypto policy (RHEL 9) refuse to make SHA-1 ones.
-# KernelSU (BakaSU, tools/prep_common.sh) built in, with its tracepoint syscall hooks.
+# Built-in KernelSU disabled: pure GKI kernel, with out-of-tree LKM built by scripts/build_ksu_lkm.sh.
 $C/scripts/config --file "$O/.config" $args -d STATIC_USERMODEHELPER \
 	-e DEBUG_INFO_BTF -e MODULE_ALLOW_BTF_MISMATCH -e MEMCG_V1 \
 	-e RUST -e GENDWARFKSYMS -d MODULE_SIG_SHA1 -e MODULE_SIG_SHA256 --set-val LOG_BUF_SHIFT 18 \
-	-e KSU -e KSU_TRACEPOINT_HOOK \
 	--set-str LOCALVERSION "$KNAME" -d LOCALVERSION_AUTO
 $M olddefconfig >> "$O/../gki-config.log" 2>&1
-for c in MEMCG_V1 RUST ASHMEM GENDWARFKSYMS DEBUG_INFO_DWARF5 DEBUG_INFO_BTF MODULE_ALLOW_BTF_MISMATCH MODULE_SIG_SHA256 KSU KSU_TRACEPOINT_HOOK; do
+for c in MEMCG_V1 RUST ASHMEM GENDWARFKSYMS DEBUG_INFO_DWARF5 DEBUG_INFO_BTF MODULE_ALLOW_BTF_MISMATCH MODULE_SIG_SHA256 $CONTAINER_OPTS; do
 	grep -q "^CONFIG_$c=y" "$O/.config" || { echo "config_gki: CONFIG_$c did not take"; exit 1; }
 done
 for c in $GKI_MODS; do

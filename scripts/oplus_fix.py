@@ -861,6 +861,24 @@ EDITS = [
      "#if 0\nstatic int nxp_nfc_get_gpio_value(struct device_node *np, int *gpio_value)\n",
      "#if 1\t/* op13: OnePlus' ID-GPIO readers, used again (scripts/oplus_fix.py) */\n"
      "static int nxp_nfc_get_gpio_value(struct device_node *np, int *gpio_value)\n"),
+    # Droidspaces PID_NS safety: sa_ddl indexes ddl_sdata[PID_MAX_DEFAULT] by p->pid without bounds
+    # checking, which panics when a PID namespace pushes PIDs past PID_MAX_DEFAULT
+    ("sched/sched_assist/sa_ddl.c",
+     "void update_ddl_hit_history(struct task_struct *p)\n{\n\tif(p) {\n",
+     "void update_ddl_hit_history(struct task_struct *p)\n{\n"
+     "\tif (p && p->pid > 0 && p->pid < PID_MAX_DEFAULT) {\t/* droidspaces PID_NS bounds check */\n"),
+    # Droidspaces PID_NS safety: midas looks up init-namespace tgid via find_task_by_vpid() and
+    # dereferences task->comm without a NULL check, causing NULL deref inside PID namespaces
+    ("midas/v2/midas_cpu.c",
+     "\t\trcu_read_lock();\n"
+     "\t\ttask = find_task_by_vpid(buf->entrys[i].id[ID_TGID]);\n"
+     "\t\trcu_read_unlock();\n"
+     "\t\tstrncpy(buf->entrys[i].name[ID_TGID], task->comm, TASK_COMM_LEN);\n",
+     "\t\t/* droidspaces PID_NS: group_leader is the exact TGID leader in every namespace */\n"
+     "\t\trcu_read_lock();\n"
+     "\t\ttask = p->group_leader ? p->group_leader : p;\n"
+     "\t\tstrncpy(buf->entrys[i].name[ID_TGID], task->comm, TASK_COMM_LEN);\n"
+     "\t\trcu_read_unlock();\n"),
 ]
 
 
