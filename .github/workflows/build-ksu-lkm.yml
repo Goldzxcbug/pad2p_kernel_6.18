@@ -1,0 +1,81 @@
+name: build-ksu-lkm
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: build-ksu-lkm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ksu-lkm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore host tools (pahole, bindgen)
+        uses: actions/cache@v4
+        with:
+          path: ~/host-tools
+          key: host-tools-pahole1.30-bindgen0.72.1-noble
+
+      - name: Host packages (LLVM 22 + Rust)
+        run: |
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list > /dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev libdw-dev zlib1g-dev kmod python3 clang-22 lld-22 llvm-22
+          /usr/lib/llvm-22/bin/clang --version | head -1
+          T=$HOME/host-tools
+          echo "$T/bin" >> "$GITHUB_PATH"
+          export PATH=$T/bin:$PATH
+          rustup toolchain install 1.91.1 --profile minimal --component rust-src --component rustfmt > /dev/null
+          rustup default 1.91.1
+          [ -x "$T/bin/bindgen" ] || cargo install -q bindgen-cli --version 0.72.1 --locked --root "$T"
+          echo "LIBCLANG_PATH=/usr/lib/llvm-22/lib" >> "$GITHUB_ENV"
+
+      - name: Fetch ACK 6.18 + ref_8550 + KowSU only
+        run: |
+          set -e
+          fetch() {
+            local path=$1 url=$2 rev=$3
+            mkdir -p "$path"
+            git -C "$path" init -q
+            git -C "$path" remote add origin "$url"
+            git -C "$path" fetch -q --depth 1 --no-tags origin "$rev"
+            git -C "$path" -c advice.detachedHead=false checkout -q FETCH_HEAD
+            echo "$path: $(git -C "$path" rev-parse --short HEAD)"
+          }
+          fetch src/common https://android.googlesource.com/kernel/common ff4a6c3bb0f471a9dd186293a47b62c83829b97d &
+          p1=$!
+          fetch ref_8550 https://github.com/JiaqiLi404/android_kernel_618_for_sm8550.git c3956156ce7c4193c451dfda531fad72d35bfebb &
+          p2=$!
+          (
+            git clone -q --filter=blob:none --no-checkout https://github.com/KOWX712/KernelSU.git src/KernelSU
+            git -C src/KernelSU -c advice.detachedHead=false checkout -q 17e851f110297141fba4813b47ee5f129d5c199f
+            echo "src/KernelSU: $(git -C src/KernelSU rev-parse --short HEAD)"
+          ) &
+          p3=$!
+          wait "$p1" "$p2" "$p3"
+
+      - name: Prepare 6.18 headers & config
+        run: |
+          set -e
+          . scripts/env.sh
+          bash tools/prep_common.sh
+          bash tools/config_gki.sh "$C" "$O"
+
+      - name: Build native KowSU LKM (kernelsu.ko)
+        run: bash scripts/build_ksu_lkm.sh
+
+      - name: Collect & upload kernelsu.ko
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksu-lkm-618-${{ github.run_number }}
+          path: |
+            out/ksu-lkm/kernelsu.ko
+            out/ksu-lkm-build.log
+            out/gki/.config
+          retention-days: 14

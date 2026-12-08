@@ -12,6 +12,7 @@ on:
       - '.gitattributes'
       - 'tools/heat.sh'
       - 'tools/remote_payload.py'
+      - '.github/workflows/build-ksu-lkm.yml'
   workflow_dispatch:
 
 concurrency:
@@ -105,11 +106,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-      - name: Build KernelSU LKM (kernelsu.ko)
-        id: ksu_lkm
-        continue-on-error: true
-        run: bash scripts/build_ksu_lkm.sh
-
       - name: Build SoC modules (sun)
         id: soc
         continue-on-error: true
@@ -148,6 +144,10 @@ jobs:
         id: bootimg
         continue-on-error: true
         run: bash scripts/build_bootimg.sh
+
+      - name: Build KernelSU LKM (kernelsu.ko)
+        id: ksu_lkm
+        run: bash scripts/build_ksu_lkm.sh
 
       - name: Save ccache
         if: always()

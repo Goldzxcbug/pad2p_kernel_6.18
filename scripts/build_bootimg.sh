@@ -55,7 +55,7 @@ BASE="printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 in
 # msm_drm.k618_bl_level=1433: the brightness the panel comes up with (the OnePlus 13 panels' own
 # default, oplus,dsi-brightness-default-level 0x599 of 0xffe). Without OnePlus' unpublished display
 # extension it stayed at full brightness (test-56)
-CMDLINE=${CMDLINE:-op13_modload_tolerate=1 op13_deadline=60 op13_hold_reboot=1 driver_async_probe=synaptics_tcm_spi,synaptics_tcm_hbp oplus_bsp_synaptics_tcm2.async_probe=1 msm_drm.k618_bl_level=1433 $BASE panic=0}
+CMDLINE=${CMDLINE:-op13_modload_tolerate=1 driver_async_probe=synaptics_tcm_spi,synaptics_tcm_hbp oplus_bsp_synaptics_tcm2.async_probe=1 msm_drm.k618_bl_level=1433 $BASE}
 [ -f "$O/Module.symvers" ] || { echo "build_bootimg: build the kernel first"; exit 1; }
 # an image without the SoC modules cannot get past the first stage: none at all, rather than one
 # that only looks testable
