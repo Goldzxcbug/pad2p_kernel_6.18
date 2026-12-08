@@ -93,6 +93,18 @@ jobs:
       - name: Build GKI kernel
         run: bash scripts/build_gki.sh
 
+      - name: Upload GKI configuration and symbol versions
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gki-verification-${{ github.run_number }}
+          path: |
+            out/gki/.config
+            out/gki/Module.symvers
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Build KernelSU LKM (kernelsu.ko)
         id: ksu_lkm
         continue-on-error: true
