@@ -154,6 +154,7 @@ jobs:
 
       - name: Build KernelSU LKM (kernelsu.ko)
         id: ksu_lkm
+        continue-on-error: true
         run: bash scripts/build_ksu_lkm.sh
 
       - name: Save ccache
@@ -195,12 +196,14 @@ jobs:
           echo "soc modules: $(ls dist/soc/*.ko 2>/dev/null | wc -l), techpack modules: $(ls dist/tp/*.ko 2>/dev/null | wc -l)"
           du -sh dist/*
 
-      - name: Upload standalone boot-full.img
+      - name: Upload standalone boot-full.img and kernelsu.ko
         uses: actions/upload-artifact@v4
         if: always()
         with:
           name: boot-full-${{ github.run_number }}
-          path: out/boot/boot-full.img
+          path: |
+            out/boot/boot-full.img
+            out/ksu-lkm/kernelsu.ko
           if-no-files-found: ignore
           retention-days: 14
 

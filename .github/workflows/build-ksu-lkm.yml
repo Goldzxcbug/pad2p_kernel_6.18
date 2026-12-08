@@ -47,14 +47,21 @@ jobs:
             git -C "$path" -c advice.detachedHead=false checkout -q FETCH_HEAD
             echo "$path: $(git -C "$path" rev-parse --short HEAD)"
           }
-          # ACK android17-6.18-lts (6.18.65, matching scripts/fetch.sh)
-          fetch src/common https://android.googlesource.com/kernel/common c22205f6c5bc5c483d45ffd8d39340a505976a2a &
+          # Read pinned revisions directly from scripts/fetch.sh so LKM always matches the kernel build
+          COMMON_REV=$(sed -n -E 's#.*"src/common\|[^|]+\|([0-9a-f]+)".*#\1#p' scripts/fetch.sh)
+          REF_REV=$(sed -n -E 's#.*"ref_8550\|[^|]+\|([0-9a-f]+)".*#\1#p' scripts/fetch.sh)
+          KSU_URL=$(sed -n -E 's#^KSU_URL=(.*)$#\1#p' scripts/fetch.sh)
+          KSU_REV=$(sed -n -E 's#^KSU_REV=([0-9a-f]+)$#\1#p' scripts/fetch.sh)
+          [ -n "$COMMON_REV" ] && [ -n "$REF_REV" ] && [ -n "$KSU_URL" ] && [ -n "$KSU_REV" ] \
+            || { echo "Failed to parse revisions from scripts/fetch.sh"; exit 1; }
+          echo "Pinned: common=$COMMON_REV ref_8550=$REF_REV ksu=$KSU_REV"
+          fetch src/common https://android.googlesource.com/kernel/common "$COMMON_REV" &
           p1=$!
-          fetch ref_8550 https://github.com/JiaqiLi404/android_kernel_618_for_sm8550.git c3956156ce7c4193c451dfda531fad72d35bfebb &
+          fetch ref_8550 https://github.com/JiaqiLi404/android_kernel_618_for_sm8550.git "$REF_REV" &
           p2=$!
           (
-            git clone -q --filter=blob:none --no-checkout https://github.com/KOWX712/KernelSU.git src/KernelSU
-            git -C src/KernelSU -c advice.detachedHead=false checkout -q 17e851f110297141fba4813b47ee5f129d5c199f
+            git clone -q --filter=blob:none --no-checkout "$KSU_URL" src/KernelSU
+            git -C src/KernelSU -c advice.detachedHead=false checkout -q "$KSU_REV"
             echo "src/KernelSU: $(git -C src/KernelSU rev-parse --short HEAD)"
           ) &
           p3=$!
