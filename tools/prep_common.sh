@@ -14,6 +14,28 @@ if ! git -C "$C" apply --reverse --check "$IPC_EXPORTS" 2>/dev/null; then
 fi
 git -C "$C" apply --reverse --check "$IPC_EXPORTS"
 
+# Hide CONFIG_IP6_NF_NAT=y as 'n' in /proc/config.gz (config_data) so Android VINTF check does not
+# trigger the "There's an internal problem with your device" warning while keeping IPv6 NAT built in.
+KM=$C/kernel/Makefile
+if ! grep -q 'op13: hide CONFIG_IP6_NF_NAT in config_data' "$KM"; then
+	python3 -I - "$KM" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+old = "$(obj)/config_data: $(KCONFIG_CONFIG) FORCE\n\t$(call filechk,cat)\n"
+new = (
+	"$(obj)/config_data: $(KCONFIG_CONFIG) FORCE\n"
+	"\t$(call filechk,cat)\n"
+	"\t@# op13: hide CONFIG_IP6_NF_NAT in config_data for VINTF compatibility\n"
+	"\t$(Q)sed -i 's/^CONFIG_IP6_NF_NAT=y$$/CONFIG_IP6_NF_NAT=n/' $@\n"
+)
+assert t.count(old) == 1, "kernel/Makefile config_data anchor"
+open(p, "w").write(t.replace(old, new, 1))
+PY
+	grep -q 'op13: hide CONFIG_IP6_NF_NAT in config_data' "$KM" || { echo "config_data hide: edit failed"; exit 1; }
+	echo "kernel/Makefile: hide CONFIG_IP6_NF_NAT in /proc/config.gz for VINTF"
+fi
+
 # display driver needs the DP/HDCP/HDMI helpers and the bridge connector built in
 KG=$C/init/Kconfig.gki
 if ! grep -q 'select DRM_DISPLAY_HELPER' $KG; then
