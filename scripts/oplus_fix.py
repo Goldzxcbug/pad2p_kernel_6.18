@@ -718,7 +718,16 @@ EDITS = [
      "static inline struct task_struct *rwsem_owner(struct rw_semaphore *sem)\n"),
     # cnss2 (the OnePlus 13's, which its DT matches) for the OnePlus 15's Wi-Fi driver, which calls
     # two 6.12 platform functions it lacks: the chip name is not needed by this cnss2 (it picks
-    # its firmware itself), and the OnePlus 13 has no TSF GPIO in its DT
+    # its firmware itself), and the OnePlus 13 has no TSF GPIO in its DT.
+    # Also match OnePlus 15's cnss2.h prototype for driver_ops->update_status (enum cnss_driver_status
+    # instead of uint32_t): under 6.18 GKI KCFI (CONFIG_CFI_CLANG=y), cnss2 (pass 1) calling
+    # qcacld's pld_pcie_uevent() (pass 2) with a uint32_t vs enum parameter type traps immediately
+    # on every cnss_reboot_notifier() -> CNSS_SYS_REBOOT (breaking normal reboot into 900E crashdump)
+    # and on every FW crash notification.
+    ("wlan/platform/inc/cnss2.h",
+     "\tvoid (*update_status)(struct pci_dev *pdev, uint32_t status);\n",
+     "\tvoid (*update_status)(struct pci_dev *pdev,\n"
+     "\t\t\t      enum cnss_driver_status status);\n"),
     ("cnss2/main.c",
      "EXPORT_SYMBOL(cnss_remove_pm_qos);\n",
      "EXPORT_SYMBOL(cnss_remove_pm_qos);\n\n"
