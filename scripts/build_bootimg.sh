@@ -173,7 +173,9 @@ relink() {	# relink <initramfs> <image>
 		--cmdline "$CMDLINE" -o "$2"
 }
 relink "$B/initramfs-full.cpio" "$B/boot-full.img"
-relink "$B/initramfs.cpio" "$B/boot.img"
+if [ "${BUILD_MINIMAL_BOOT:-0}" = 1 ]; then
+	relink "$B/initramfs.cpio" "$B/boot.img"
+fi
 # back to a kernel without the layer, so the next module build sees the configuration it expects
 "$C/scripts/config" --file "$O/.config" --set-str INITRAMFS_SOURCE ""
 "${KMAKE[@]}" olddefconfig > /dev/null

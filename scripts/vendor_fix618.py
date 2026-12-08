@@ -26,6 +26,7 @@ every .c/.h under the directories. Each rule is a kernel change between 6.6 and 
 
 Prints the files it changed. A rule only applies where its old form is there.
 """
+import multiprocessing
 import os
 import re
 import sys
@@ -889,16 +890,32 @@ def fix(path):
 		open(path, "w", encoding="utf-8", errors="surrogateescape", newline="").write(text)
 
 
+def _fix_worker(path):
+	changed.clear()
+	fix(path)
+	return path, changed.get(path, set())
+
+
 def main(argv):
+	targets = []
 	for top in argv[1:]:
 		if os.path.isfile(top):
-			fix(top)
+			targets.append(top)
 			continue
 		for dp, ds, fs in os.walk(top):
 			ds[:] = [d for d in ds if d != ".git"]
 			for f in fs:
 				if f.endswith((".c", ".h")):
-					fix(os.path.join(dp, f))
+					targets.append(os.path.join(dp, f))
+	jobs = max(1, int(os.environ.get("JOBS", os.cpu_count() or 1)))
+	if jobs > 1 and len(targets) >= 64:
+		with multiprocessing.Pool(jobs) as pool:
+			for p, rs in pool.imap_unordered(_fix_worker, targets, chunksize=32):
+				if rs:
+					changed[p] = rs
+	else:
+		for p in targets:
+			fix(p)
 	rules = {}
 	for p, rs in changed.items():
 		for r in rs:

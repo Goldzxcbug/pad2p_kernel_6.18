@@ -53,6 +53,11 @@ mkdir -p "$HAVE"
 for f in $(find "$S" "$ROOT/out/gki-staging" "$ROOT/out/tpmods" "$ROOT/out/oplusmods" "$ROOT/out/extramods" -name '*.ko' 2>/dev/null); do
 	: > "$HAVE/$(basename "$f")"
 done
+# OPD2413 only loads qca_cld3_peach_v2; skip unused Wi-Fi chip variants (each compiles ~1000+ files)
+# unless OP13_SKIP_WLAN_VARIANTS is overridden to empty.
+for m in ${OP13_SKIP_WLAN_VARIANTS-qca_cld3_kiwi_v2 qca_cld3_peach}; do
+	: > "$HAVE/$m.ko"
+done
 SYMS="$S/Module.symvers $(ls "$ROOT"/out/tp-log/*.symvers "$ROOT"/out/oplus/*/Module.symvers "$ROOT"/out/extra/*/Module.symvers 2>/dev/null | tr '\n' ' ')"
 # the OnePlus 13 vendor kernel's device-tree bindings (the other chipsets' clocks), after every other
 # header: only those, its linux/ headers are 6.6's
@@ -507,7 +512,9 @@ if [ -d "$ROOT/src/msm8750/drivers" ]; then
 	python3 -I "$REF/k618_fix618.py" "$P1/tree/msm8750" | grep -v 'k618_fix618: 0 files changed' || true
 	python3 -I "$ROOT/scripts/vendor_fix618.py" "$P1/tree/msm8750"
 fi
-build "$P1" "$ST/first_stage.load:$ST/vendor_dlkm.load:$ST/system_dlkm.load" \
+# Skip qca_cld3_* in pass 1 (op13 6.6 tree always fails on 6.18); pass 2 (op15 6.12 tree) builds it cleanly.
+SKIP_MODS="qca_cld3_kiwi_v2 qca_cld3_peach qca_cld3_peach_v2" \
+	build "$P1" "$ST/first_stage.load:$ST/vendor_dlkm.load:$ST/system_dlkm.load" \
 	vendor/oplus vendor/st vendor/nxp vendor/oplus8850 vendor/qcom/opensource msm8750
 
 
@@ -549,7 +556,33 @@ else
 fi
 
 # pass 2: what is still missing, from OnePlus' 6.12 tree for the OnePlus 15
+# Skip modules that already compiled cleanly in pass 1 and only failed at modpost (e.g. camera waiting
+# for late SoC leds_qti_flash): second chance round 1 links pass 1's objects in seconds.
 n=$(still_wanted "$W/wanted2.txt")
+if [ "$n" -gt 0 ] && [ -f "$P1/failed" ]; then
+	python3 -I - "$W/wanted2.txt" "$P1/failed" "$LOG" <<'PY'
+import os, re, sys
+want_p, fail_p, log_d = sys.argv[1:4]
+defer = set()
+for line in open(fail_p):
+	name = line.strip()
+	if not name:
+		continue
+	lp = os.path.join(log_d, f"op13-{name}.log")
+	if os.path.isfile(lp):
+		t = open(lp, errors="ignore").read()
+		if re.search(r"^ERROR: modpost: .* undefined!", t, re.M) and not re.search(r": (fatal )?error: ", t):
+			defer.add(name.replace("-", "_"))
+if defer:
+	# Also defer camera_extension when camera is deferred
+	if "camera" in defer:
+		defer.add("camera_extension")
+	kept = [l for l in open(want_p) if l.strip().removesuffix(".ko").replace("-", "_") not in defer]
+	open(want_p, "w").write("".join(kept))
+	print("build_vendor: deferring %d pass-1 link-only modules to second chance: %s" % (len(defer), " ".join(sorted(defer))))
+PY
+	n=$(wc -l < "$W/wanted2.txt")
+fi
 echo "build_vendor: pass 1 built $ok; $n still wanted, from the OnePlus 15's 6.12 tree" | tee -a "$LOG/summary.txt"
 if [ "$n" -gt 0 ]; then
 	P2=$W/op15
