@@ -868,7 +868,19 @@ EDITS = [
      "void update_ddl_hit_history(struct task_struct *p)\n{\n"
      "\tif (p && p->pid > 0 && p->pid < PID_MAX_DEFAULT) {\t/* droidspaces PID_NS bounds check */\n"),
     # Droidspaces PID_NS safety: midas looks up init-namespace tgid via find_task_by_vpid() and
-    # dereferences task->comm without a NULL check, causing NULL deref inside PID namespaces
+    # dereferences task->comm without a NULL check, causing NULL deref inside PID namespaces.
+    # On op13, oplus_bsp_midas builds from midas/v1_gki/midas_ioctl.c (v2 fails to compile on 6.18);
+    # patch both v1_gki and v2 so neither can ever NULL-deref.
+    ("midas/v1_gki/midas_ioctl.c",
+     "\t\trcu_read_lock();\n"
+     "\t\ttask = find_task_by_vpid(midas_mmap_buf.entrys[i].id[ID_TGID]);\n"
+     "\t\trcu_read_unlock();\n"
+     "\t\tstrncpy(midas_mmap_buf.entrys[i].tgid_name, task->comm, TASK_COMM_LEN);\n",
+     "\t\t/* droidspaces PID_NS: group_leader is the exact TGID leader in every namespace */\n"
+     "\t\trcu_read_lock();\n"
+     "\t\ttask = p->group_leader ? p->group_leader : p;\n"
+     "\t\tstrncpy(midas_mmap_buf.entrys[i].tgid_name, task->comm, TASK_COMM_LEN);\n"
+     "\t\trcu_read_unlock();\n"),
     ("midas/v2/midas_cpu.c",
      "\t\trcu_read_lock();\n"
      "\t\ttask = find_task_by_vpid(buf->entrys[i].id[ID_TGID]);\n"

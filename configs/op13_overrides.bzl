@@ -27,6 +27,11 @@ op13_overrides_config = {
     "CONFIG_OPLUS_FEATURE_GEAS": "m",
     "CONFIG_OPLUS_FEATURE_GEAS_FDRIVE": "m",
     "CONFIG_OPLUS_FEATURE_GEAS_MEMLAT": "m",
+    # Allow normal reboots on SM8750: qcom-dload-mode clears Qualcomm's DLOAD/SDI cookie via SCM
+    # at probe (with DEFAULT=n) and on clean reboot (QCOM_DOWNLOAD_NODUMP). Without it, PSCI reset
+    # drops into 05c6:900e crashdump black screen.
+    "CONFIG_POWER_RESET_QCOM_DOWNLOAD_MODE": "m",
+    "CONFIG_POWER_RESET_QCOM_DOWNLOAD_MODE_DEFAULT": "n",
     # NOT CONFIG_MSM_TMECOM_QMP: that tmecom-intf is the reference's copy of Xiaomi's 5.15 one, for
     # its SM8550 ICE step (off on sun, scripts/soc_fix.py). On, it also reaches the techpacks'
     # configuration, where tz_log then wants tmelog_process_request, which only securemsm's own
