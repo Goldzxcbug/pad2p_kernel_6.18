@@ -1,0 +1,33 @@
+From: Alice Ryhl <aliceryhl@google.com>
+Subject: ipc: export init_ipc_ns and put_ipc_ns
+
+These symbols are used by binderfs as part of the info stored with the
+file system.
+
+Signed-off-by: Alice Ryhl <aliceryhl@google.com>
+Link: https://lore.kernel.org/lkml/20260205-binder-tristate-v1-4-dfc947c35d35@google.com/
+---
+Adapt the init_ipc_ns initializer context to the pinned android17-6.18 tree.
+
+diff --git a/ipc/msgutil.c b/ipc/msgutil.c
+--- a/ipc/msgutil.c
++++ b/ipc/msgutil.c
+@@ -35,6 +35,7 @@ struct ipc_namespace init_ipc_ns = {
+ #endif
+ 	.ns.ns_type = ns_common_type(&init_ipc_ns),
+ };
++EXPORT_SYMBOL(init_ipc_ns);
+ 
+ struct msg_msgseg {
+ 	struct msg_msgseg *next;
+diff --git a/ipc/namespace.c b/ipc/namespace.c
+--- a/ipc/namespace.c
++++ b/ipc/namespace.c
+@@ -208,6 +208,7 @@ void put_ipc_ns(struct ipc_namespace *ns)
+ 			schedule_work(&free_ipc_work);
+ 	}
+ }
++EXPORT_SYMBOL(put_ipc_ns);
+ 
+ static struct ns_common *ipcns_get(struct task_struct *task)
+ {

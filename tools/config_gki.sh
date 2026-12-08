@@ -46,10 +46,10 @@ $C/scripts/config --file "$O/.config" $args -d STATIC_USERMODEHELPER \
 	-e RUST -e GENDWARFKSYMS -d MODULE_SIG_SHA1 -e MODULE_SIG_SHA256 --set-val LOG_BUF_SHIFT 18 \
 	--set-str LOCALVERSION "$KNAME" -d LOCALVERSION_AUTO
 $M olddefconfig >> "$O/../gki-config.log" 2>&1
-for c in MEMCG_V1 RUST ASHMEM GENDWARFKSYMS DEBUG_INFO_DWARF5 DEBUG_INFO_BTF MODULE_ALLOW_BTF_MISMATCH MODULE_SIG_SHA256 $CONTAINER_OPTS; do
+for c in MEMCG_V1 RUST ASHMEM MODVERSIONS GENDWARFKSYMS DEBUG_INFO_DWARF5 DEBUG_INFO_BTF MODULE_ALLOW_BTF_MISMATCH MODULE_SIG_SHA256 $CONTAINER_OPTS; do
 	grep -q "^CONFIG_$c=y" "$O/.config" || { echo "config_gki: CONFIG_$c did not take"; exit 1; }
 done
-for c in $GKI_MODS; do
+for c in ANDROID_BINDER_IPC_RUST $GKI_MODS; do
 	grep -q "^CONFIG_$c=m" "$O/.config" || { echo "config_gki: CONFIG_$c did not take"; exit 1; }
 done
 for c in $GKI_SELECTED; do

@@ -7,6 +7,13 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 C=$ROOT/src/common
 REF=$ROOT/ref_8550/kernel-6.18
 
+# Backport the IPC exports needed by the modular Rust binderfs.
+IPC_EXPORTS=$ROOT/tools/patches/ipc-export-binderfs.patch
+if ! git -C "$C" apply --reverse --check "$IPC_EXPORTS" 2>/dev/null; then
+	git -C "$C" apply "$IPC_EXPORTS"
+fi
+git -C "$C" apply --reverse --check "$IPC_EXPORTS"
+
 # display driver needs the DP/HDCP/HDMI helpers and the bridge connector built in
 KG=$C/init/Kconfig.gki
 if ! grep -q 'select DRM_DISPLAY_HELPER' $KG; then
