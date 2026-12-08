@@ -61,20 +61,20 @@ for f in $(find "$S" -name '*.ko') "$ROOT"/out/tpmods/*.ko "$ROOT"/out/oplusmods
 	llvm-strip --strip-debug -o "$K/$(basename "$f")" "$f"
 	SIGN "$K/$(basename "$f")"
 done
-# Keep qcom-dload-mode.ko (with CONFIG_POWER_RESET_QCOM_DOWNLOAD_MODE_DEFAULT=n) so clean reboots
-# clear the bootloader's DLOAD/SDI cookie (QCOM_DOWNLOAD_NODUMP) instead of dropping into 05c6:900e.
-# Left out: the SoC's GPU governors (governor_msm_adreno_tz, governor_gpubw_mon): KGSL (the OnePlus 15's)
+# Left out of the boot: qcom-dload-mode (loading it in first stage deadlocks fastboot boot on
+# OPD2413; clean-reboot DLOAD clearing is handled directly in qcom_scm_shutdown() via soc_fix.py).
+# Also the SoC's GPU governors (governor_msm_adreno_tz, governor_gpubw_mon): KGSL (the OnePlus 15's)
 # registers its own copies of both, built from its own headers (env.sh's soc_autoconf keeps those
 # options from it). Loaded first, the SoC's took the name "msm-adreno-tz", KGSL's registration
 # failed with -EINVAL and KGSL turned GPU frequency scaling off ("Failed to add adreno tz governor:
 # -22", test-70). Nothing else uses them.
 # And qcom_dynamic_ramoops: disabled for daily use (no ramoops persistent logging).
-for d in governor_msm_adreno_tz governor_gpubw_mon qcom_dynamic_ramoops; do rm -f "$K/$d.ko"; done
+for d in qcom-dload-mode governor_msm_adreno_tz governor_gpubw_mon qcom_dynamic_ramoops; do rm -f "$K/$d.ko"; done
 # modules the boot cannot do without: a techpack that failed to link leaves them out without stopping
 # its build (test-26 lost securemsm and msm_drm that way, and with them KeyMint and the display);
-# dwc3-msm and usb_f_gsi: USB, adb; qcom-dload-mode: clean normal reboot without 900E crashdump
+# dwc3-msm and usb_f_gsi: USB, adb
 for m in smcinvoke_dlkm qseecom_dlkm si_core_module mem_object msm_drm msm_kgsl qcom_ice ufshcd-crypto-qti oplus_mdmfeature \
-	dwc3-msm usb_f_gsi qcom-dload-mode; do
+	dwc3-msm usb_f_gsi; do
 	[ -f "$K/$m.ko" ] || { echo "build_bootimg: $m.ko is missing (see its build log): no image"; exit 1; }
 done
 vendor_n=$(ls "$K" | wc -l)

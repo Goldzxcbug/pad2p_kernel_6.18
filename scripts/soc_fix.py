@@ -152,6 +152,21 @@ EDITS = [
      "\t\t\tpogo_keyboard_ops.init(uport, 1);\n"
      "\t}\n\n"
      "\treturn ret;\n"),
+    # Always clear Qualcomm's DLOAD cookie on clean shutdown/reboot (without loading qcom-dload-mode.ko
+    # in first stage, which hangs boot on OPD2413), before halting the SPMI PMIC arbiter so normal
+    # restarts do not drop into 05c6:900e crashdump mode.
+    ("drivers/firmware/qcom/qcom_scm.c",
+     "\tidr_destroy(&__scm->waitq.idr);\n"
+     "\tqcom_scm_disable_sdi();\n"
+     "\tqcom_scm_halt_spmi_pmic_arbiter();\n"
+     "\t/* Clean shutdown, disable download mode to allow normal restart */\n"
+     "\tif (download_mode)\n"
+     "\t\tqcom_scm_set_download_mode(QCOM_DOWNLOAD_NODUMP);\n",
+     "\tidr_destroy(&__scm->waitq.idr);\n"
+     "\t/* opd2413: always clear DLOAD cookie on clean reboot before halting SPMI (scripts/soc_fix.py) */\n"
+     "\tqcom_scm_set_download_mode(QCOM_DOWNLOAD_NODUMP);\n"
+     "\tqcom_scm_disable_sdi();\n"
+     "\tqcom_scm_halt_spmi_pmic_arbiter();\n"),
 ]
 
 # files the generic 6.18 API rules (scripts/vendor_fix618.py) are run on: SoC modules the stock
