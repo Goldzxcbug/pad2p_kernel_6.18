@@ -18,34 +18,12 @@ B=$ROOT/out/boot
 T=$B/stage
 ST=$ROOT/device/op13/stock
 REL=$(cat "$O/include/config/kernel.release")
-# The reference's own boot options (tools/ak3/anykernel-618.sh), where they are not Xiaomi's: an oops
-# in a driver is not a panic, the vendor's per-task area in task_struct (GKI sizes it at boot), no
-# console on the debug UART, proxy execution off, Qualcomm's CMA use.
-# RAMOOPS: the log where the stock kernel keeps its own (its ramoops: 0x240000@0x880000000, ecc 0,
-# console 0x40000 then pmsg 0x200000, as the DT's qcom,ramoops node lays it out; written write-combined,
-# not cached as the stock kernel maps it, so nothing is left in a cache at a reset), from the built-in
-# ramoops and the reservation tools/prep_common.sh adds -- the stock kernel shows it after the next boot
-RAMOOPS="op13_ramoops=0x240000@0x880000000 ramoops.mem_address=0x880000000 ramoops.mem_size=0x240000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x200000 ramoops.record_size=0 ramoops.ftrace_size=0 ramoops.mem_type=0 ramoops.ecc=0"
-# No reboot=warm: the phone's
-# firmware refuses an architectural SYSTEM_RESET2 ("Reboot failed -- System halted", test-15), and
-# its plain reset keeps the RAM (the log survived it). loglevel=7: the bootloader passes loglevel=6,
-# which keeps KERN_INFO -- most of the log -- off the consoles, ramoops' among them.
-RAMOOPS="$RAMOOPS loglevel=7"
-# ramoops.console_pin: the console zone's first 96 KB keep the boot's start (the kernel's own ~37 KB,
-# the first stage, the batch's start) and the other 160 KB are the ring with the end -- with nothing
-# filtered, 256 KB of ring alone held the last ~80 s only (test-40's log began at 2.35 s).
-# tools/prep_common.sh; the stock kernel shows the zone as ring (older), start, ring (newest)
-RAMOOPS="$RAMOOPS ramoops.console_pin=98304"
-# No sysctl.kernel.printk=1 (the reference has it): applied just before init runs (~0.74 s), it took
-# the console level to 1 and left only KERN_EMERG -- k618_load and oopses -- in the pstore log from
-# then on (test-15 to test-31: every driver and init message after 0.74 s was missing)
-BASE="printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0 $RAMOOPS"
-# the full image: modules that do not load are logged, and no zygote after 3 minutes ends the boot
-# with the blocked tasks in the log (tools/prep_common.sh, op13_deadline). panic=0 (after BASE's
-# panic=5, so it wins): the kernel stops there instead of restarting -- the phone's own restart is a
-# cold one that loses the RAM log (test-13, test-21), a button reset keeps it (test-15)
-# op13_hold_reboot=1: so does a restart userspace asks for (test-23 went to recovery after ~15 s):
-# held, with its log kept for the button reset (tools/prep_common.sh)
+# Daily-driver boot options: an oops in a driver is not a panic (panic=5 reboots cleanly on a real
+# panic), the vendor's per-task area in task_struct (GKI sizes it at boot), no console on the debug
+# UART, proxy execution off, Qualcomm's CMA use. Bring-up ramoops/pstore logging (op13_ramoops,
+# ramoops.*, console_pin, loglevel=7, printk.devkmsg=on, log_buf_len=16M) and reboot hold
+# (op13_hold_reboot, op13_deadline, panic=0) are disabled for daily use.
+BASE="sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0"
 # driver_async_probe: the touch screen's drivers (scripts/build_extra.sh) probe in the background, so
 # the batch loader does not wait on a touch controller that takes long or never answers. That alone
 # was not enough: loading a module ends with async_synchronize_full(), so the batch still waited on
