@@ -152,9 +152,67 @@ EDITS = [
      "\t\t\tpogo_keyboard_ops.init(uport, 1);\n"
      "\t}\n\n"
      "\treturn ret;\n"),
-    # Always clear Qualcomm's DLOAD cookie on clean shutdown/reboot (without loading qcom-dload-mode.ko
-    # in first stage, which hangs boot on OPD2413), before halting the SPMI PMIC arbiter so normal
-    # restarts do not drop into 05c6:900e crashdump mode.
+    # SM8750 TZ expects QCOM_SCM_BOOT_SDI_CONFIG (0x0109) as an ARM_SMCCC_FAST_CALL (atomic SCM
+    # call, 0xC2000109), matching OnePlus SM8750 qcom_scm.c. SM8850 switched qcom_scm_disable_sdi()
+    # to non-atomic qcom_scm_call() (ARM_SMCCC_STD_CALL, 0x42000109), which fails silently on
+    # SM8750 TZ and leaves SDI armed so every software reboot drops into 05c6:900e crashdump mode.
+    ("drivers/firmware/qcom/qcom_scm.c",
+     "int qcom_scm_disable_sdi(void)\n"
+     "{\n"
+     "\tint ret;\n"
+     "\tstruct qcom_scm_desc desc = {\n"
+     "\t\t.svc = QCOM_SCM_SVC_BOOT,\n"
+     "\t\t.cmd = QCOM_SCM_BOOT_SDI_CONFIG,\n"
+     "\t\t.args[0] = 1, /* Disable watchdog debug */\n"
+     "\t\t.args[1] = 0, /* Disable SDI */\n"
+     "\t\t.arginfo = QCOM_SCM_ARGS(2),\n"
+     "\t\t.owner = ARM_SMCCC_OWNER_SIP,\n"
+     "\t};\n"
+     "\tstruct qcom_scm_res res;\n\n"
+     "\tret = qcom_scm_clk_enable();\n"
+     "\tif (ret)\n"
+     "\t\treturn ret;\n"
+     "\tret = qcom_scm_call(__scm->dev, &desc, &res);\n\n"
+     "\tqcom_scm_clk_disable();\n\n"
+     "\treturn ret ? : res.result[0];\n"
+     "}\n",
+     "int qcom_scm_disable_sdi(void)\n"
+     "{\n"
+     "\tint ret;\n"
+     "\tstruct qcom_scm_desc desc = {\n"
+     "\t\t.svc = QCOM_SCM_SVC_BOOT,\n"
+     "\t\t.cmd = QCOM_SCM_BOOT_SDI_CONFIG,\n"
+     "\t\t.args[0] = 1, /* Disable watchdog debug */\n"
+     "\t\t.args[1] = 0, /* Disable SDI */\n"
+     "\t\t.arginfo = QCOM_SCM_ARGS(2),\n"
+     "\t\t.owner = ARM_SMCCC_OWNER_SIP,\n"
+     "\t};\n\n"
+     "\t/* opd2413/sm8750: SDI disable is an atomic FAST_CALL SMC (0xC2000109) (scripts/soc_fix.py) */\n"
+     "\tret = qcom_scm_call_atomic(__scm ? __scm->dev : NULL, &desc, NULL);\n"
+     "\tif (ret)\n"
+     "\t\tpr_err(\"Failed to disable secure wdog debug: %d\\n\", ret);\n\n"
+     "\treturn ret;\n"
+     "}\n"),
+    # Also clear DLOAD + disable SDI in the atomic restart handler (prio 130, right before
+    # psci_sys_reset prio 129) so emergency/forced restarts work cleanly too, while preserving EDL.
+    ("drivers/firmware/qcom/qcom_scm.c",
+     "\tstruct qcom_scm *scm = container_of(this, struct qcom_scm, restart_nb);\n"
+     "\tchar *cmd = ptr;\n\n"
+     "\tif ((reboot_mode == REBOOT_WARM &&\n",
+     "\tstruct qcom_scm *scm = container_of(this, struct qcom_scm, restart_nb);\n"
+     "\tchar *cmd = ptr;\n\n"
+     "\t/* opd2413/sm8750: clear DLOAD & disable SDI via atomic SMC before PSCI reset (scripts/soc_fix.py) */\n"
+     "\tif (cmd && !strcmp(cmd, \"edl\")) {\n"
+     "\t\tqcom_scm_set_download_mode(QCOM_DOWNLOAD_EDL);\n"
+     "\t\treboot_mode = REBOOT_WARM;\n"
+     "\t} else {\n"
+     "\t\tqcom_scm_set_download_mode(QCOM_DOWNLOAD_NODUMP);\n"
+     "\t\tqcom_scm_disable_sdi();\n"
+     "\t}\n\n"
+     "\tif ((reboot_mode == REBOOT_WARM &&\n"),
+    # Always clear Qualcomm's DLOAD cookie and disable SDI on clean shutdown/reboot (without loading
+    # qcom-dload-mode.ko in first stage, which hangs boot on OPD2413), before halting the SPMI PMIC
+    # arbiter so normal restarts do not drop into 05c6:900e crashdump mode.
     ("drivers/firmware/qcom/qcom_scm.c",
      "\tidr_destroy(&__scm->waitq.idr);\n"
      "\tqcom_scm_disable_sdi();\n"
@@ -163,7 +221,7 @@ EDITS = [
      "\tif (download_mode)\n"
      "\t\tqcom_scm_set_download_mode(QCOM_DOWNLOAD_NODUMP);\n",
      "\tidr_destroy(&__scm->waitq.idr);\n"
-     "\t/* opd2413: always clear DLOAD cookie on clean reboot before halting SPMI (scripts/soc_fix.py) */\n"
+     "\t/* opd2413: always clear DLOAD cookie & disable SDI before halting SPMI (scripts/soc_fix.py) */\n"
      "\tqcom_scm_set_download_mode(QCOM_DOWNLOAD_NODUMP);\n"
      "\tqcom_scm_disable_sdi();\n"
      "\tqcom_scm_halt_spmi_pmic_arbiter();\n"),
