@@ -47,7 +47,8 @@ jobs:
             git -C "$path" -c advice.detachedHead=false checkout -q FETCH_HEAD
             echo "$path: $(git -C "$path" rev-parse --short HEAD)"
           }
-          fetch src/common https://android.googlesource.com/kernel/common ff4a6c3bb0f471a9dd186293a47b62c83829b97d &
+          # ACK android17-6.18-lts (6.18.65, matching scripts/fetch.sh)
+          fetch src/common https://android.googlesource.com/kernel/common c22205f6c5bc5c483d45ffd8d39340a505976a2a &
           p1=$!
           fetch ref_8550 https://github.com/JiaqiLi404/android_kernel_618_for_sm8550.git c3956156ce7c4193c451dfda531fad72d35bfebb &
           p2=$!

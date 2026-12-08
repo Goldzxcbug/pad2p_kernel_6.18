@@ -6,6 +6,13 @@ set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 C=$ROOT/src/common
 REF=$ROOT/ref_8550/kernel-6.18
+# The bring-up logger -- the RAM log in the stock kernel's ramoops place (op13_ramoops=, its pinned
+# start), the failed-BPF-load report, the boot deadline's task dump and the held restarts
+# (op13_hold_reboot) -- only with OP13_LOGGER=1 (the workflow's "logger" input): it kept a failed
+# boot's log for the next one, and with test-75 booting it is not built in by default. Without it
+# restarts and panics restart the phone as on the stock kernel (scripts/build_bootimg.sh).
+LOGGER=${OP13_LOGGER:-0}
+echo "logger: $([ "$LOGGER" = 1 ] && echo "built in (OP13_LOGGER=1)" || echo "off")"
 
 # Backport the IPC exports needed by the modular Rust binderfs.
 IPC_EXPORTS=$ROOT/tools/patches/ipc-export-binderfs.patch
@@ -96,9 +103,13 @@ PY
 	echo "selinux: non-module kernel_load checks bypassed for 6.6-era sepolicy"
 fi
 
-# vendor SMMU fault handlers on domains that already carry the DMA API's cookie
+# vendor SMMU fault handlers on domains that already carry the DMA API's cookie. Only where the
+# handler shares the cookie's union (IOMMU_COOKIE_FAULT_HANDLER): android17-6.18-lts keeps it in
+# fields of its own and report_iommu_fault() calls it whenever one is set -- nothing to do there
 IO=$C/drivers/iommu/iommu.c
-if ! grep -q 'k618: the handler of a domain' $IO; then
+if ! grep -q 'IOMMU_COOKIE_FAULT_HANDLER' $IO; then
+	echo "iommu: the fault handler has its own fields here: nothing to change"
+elif ! grep -q 'k618: the handler of a domain' $IO; then
 	perl -0pi -e 's#\tif \(WARN_ON\(!domain \|\| domain->cookie_type != IOMMU_COOKIE_NONE\)\)\n\t\treturn;\n\n\tdomain->cookie_type = IOMMU_COOKIE_FAULT_HANDLER;#\tif (WARN_ON(!domain))\n\t\treturn;\n\n\t/*\n\t * k618: the handler of a domain that already carries a cookie (the DMA API\x27s, for every\n\t * vendor driver that asks for its device\x27s domain) goes into the Android vendor data;\n\t * report_iommu_fault() looks there too\n\t */\n\tif (domain->cookie_type != IOMMU_COOKIE_NONE) {\n\t\tdomain->android_vendor_data1[0] = (u64)(uintptr_t)handler;\n\t\tdomain->android_vendor_data1[1] = (u64)(uintptr_t)token;\n\t\treturn;\n\t}\n\n\tdomain->cookie_type = IOMMU_COOKIE_FAULT_HANDLER;#' $IO
 	perl -0pi -e 's#(static void iommu_domain_init\(struct iommu_domain \*domain, unsigned int type,\n\t\t\t      const struct iommu_ops \*ops\)\n\{\n)#$1\tandroid_init_vendor_data(domain, 1);\t/* k618: no stale fault handler in a new domain */\n#' $IO
 	perl -0pi -e 's#\tif \(domain->cookie_type == IOMMU_COOKIE_FAULT_HANDLER &&\n\t    domain->handler\)\n\t\tret = domain->handler\(domain, dev, iova, flags,\n\t\t\t\t\t\tdomain->handler_token\);\n#\tif (domain->cookie_type == IOMMU_COOKIE_FAULT_HANDLER &&\n\t    domain->handler)\n\t\tret = domain->handler(domain, dev, iova, flags,\n\t\t\t\t\t\tdomain->handler_token);\n\telse if (domain->android_vendor_data1[0])\t/* k618, see iommu_set_fault_handler() */\n\t\tret = ((iommu_fault_handler_t)(uintptr_t)domain->android_vendor_data1[0])(\n\t\t\tdomain, dev, iova, flags,\n\t\t\t(void *)(uintptr_t)domain->android_vendor_data1[1]);\n#' $IO
@@ -150,7 +161,86 @@ PY
 	echo "foreign module message capped"
 fi
 
-# Bring-up ramoops reservation (op13_ramoops) and console_pin removed for daily use.
+# (logger, OP13_LOGGER=1 only)
+# op13_ramoops=<size>@<address>: that RAM kept out of the kernel's hands from the start, for the
+# built-in ramoops (ramoops.mem_address= etc. on the command line). The stock 6.6 kernel's ramoops
+# region is allocated at boot (ramoops-region in the DT has no fixed address) and lands at
+# 0x880000000 there; a test kernel writing its log to the same place, with the same layout, leaves it
+# for the stock kernel to show in /sys/fs/pstore after the next boot -- from the first printk on,
+# not only once the first-stage modules load.
+RO=$C/fs/pstore/ram.c
+if [ "$LOGGER" = 1 ] && ! grep -q 'op13_ramoops' $RO; then
+	perl -0pi -e 's|(#include <linux/module.h>\n)|$1#include <linux/memblock.h>\n|' $RO
+	cat >> $RO <<'EOF'
+
+/* op13: see tools/prep_common.sh */
+static int __init op13_ramoops_reserve(char *s)
+{
+	phys_addr_t size, base;
+
+	if (!s)
+		return -EINVAL;
+	size = memparse(s, &s);
+	if (*s != '@' || !size)
+		return -EINVAL;
+	base = memparse(s + 1, &s);
+	if (memblock_is_region_reserved(base, size))
+		pr_warn("op13_ramoops: %pa+%pa is reserved already\n", &base, &size);
+	return memblock_reserve(base, size);
+}
+early_param("op13_ramoops", op13_ramoops_reserve);
+EOF
+	grep -q '#include <linux/memblock.h>' $RO && grep -q 'early_param("op13_ramoops"' $RO \
+		|| { echo "ramoops reservation: edit failed"; exit 1; }
+	echo "op13_ramoops= reservation added"
+fi
+
+# (logger, OP13_LOGGER=1 only)
+# ramoops.console_pin=<bytes>: the console zone's first <bytes> are kept, the rest is the ring. With
+# nothing filtered, the 256 KB the stock layout gives the console held only the last ~80 s and lost
+# the boot's start (test-40's log began at 2.35 s). Once the zone is full, a write wraps to <bytes>
+# instead of 0: the boot's start stays, the end keeps coming. The zone's header is the stock one, so
+# the stock kernel shows it as before -- ring (older part), the pinned start, ring (newest part).
+RC=$C/fs/pstore/ram_core.c
+RI=$C/fs/pstore/ram_internal.h
+if [ "$LOGGER" = 1 ] && ! grep -q 'op13: pinned start' $RC; then
+	python3 -I - "$RC" "$RI" "$RO" <<'PY'
+import sys
+rc, ri, ro = sys.argv[1:4]
+def edit(path, old, new, n=1):
+	t = open(path).read()
+	assert t.count(old) == n, (path, old, t.count(old))
+	open(path, "w").write(t.replace(old, new))
+edit(ri, "\tchar *old_log;\n\tsize_t old_log_size;\n};",
+     "\tchar *old_log;\n\tsize_t old_log_size;\n\tsize_t pin;\t/* op13: pinned start (tools/prep_common.sh) */\n};")
+# the ring wraps to the pinned start, not to 0
+edit(rc, "\twhile (unlikely(new >= prz->buffer_size))\n\t\tnew -= prz->buffer_size;\n\tatomic_set(&prz->buffer->start, new);",
+     "\twhile (unlikely(new >= prz->buffer_size))\n\t\tnew -= prz->buffer_size - prz->pin;\t/* op13: pinned start */\n"
+     "\tatomic_set(&prz->buffer->start, new);")
+edit(rc, "\tif (unlikely(c > prz->buffer_size)) {\n\t\ts += c - prz->buffer_size;\n\t\tc = prz->buffer_size;\n\t}\n\n\tbuffer_size_add(prz, c);",
+     "\tif (unlikely(c > prz->buffer_size - prz->pin)) {\n\t\ts += c - (prz->buffer_size - prz->pin);\n"
+     "\t\tc = prz->buffer_size - prz->pin;\n\t}\n\n\tbuffer_size_add(prz, c);", 2)	# write and write_user
+edit(rc, "\t\ts += rem;\n\t\tc -= rem;\n\t\tstart = 0;\n\t}\n\tpersistent_ram_update(prz, s, start, c);\n\n\tpersistent_ram_update_header_ecc(prz);",
+     "\t\ts += rem;\n\t\tc -= rem;\n\t\tstart = prz->pin;\n\t}\n\tpersistent_ram_update(prz, s, start, c);\n\n\tpersistent_ram_update_header_ecc(prz);")
+edit(rc, "\t\ts += rem;\n\t\tc -= rem;\n\t\tstart = 0;\n\t}\n\tif (likely(!ret))",
+     "\t\ts += rem;\n\t\tc -= rem;\n\t\tstart = prz->pin;\n\t}\n\tif (likely(!ret))")
+# the parameter, for the console zone only
+edit(ro, "MODULE_PARM_DESC(console_size, \"size of kernel console log\");\n",
+     "MODULE_PARM_DESC(console_size, \"size of kernel console log\");\n\n"
+     "/* op13: see tools/prep_common.sh */\nstatic ulong op13_console_pin;\n"
+     "module_param_named(console_pin, op13_console_pin, ulong, 0400);\n"
+     "MODULE_PARM_DESC(console_pin, \"bytes at the console zone's start a full ring does not overwrite\");\n")
+edit(ro, "\terr = ramoops_init_prz(\"console\", dev, cxt, &cxt->cprz, &paddr,\n\t\t\t       cxt->console_size, 0);\n\tif (err)\n\t\tgoto fail_init;\n",
+     "\terr = ramoops_init_prz(\"console\", dev, cxt, &cxt->cprz, &paddr,\n\t\t\t       cxt->console_size, 0);\n\tif (err)\n\t\tgoto fail_init;\n"
+     "\tif (cxt->cprz && op13_console_pin &&\n"
+     "\t    op13_console_pin + 4096 <= cxt->cprz->buffer_size) {\t/* op13: pinned start */\n"
+     "\t\tcxt->cprz->pin = op13_console_pin;\n"
+     "\t\tpr_info(\"op13: console zone: first %lu bytes kept\\n\", op13_console_pin);\n\t}\n")
+PY
+	grep -q 'op13: pinned start' $RC && grep -q 'size_t pin;' $RI && grep -q 'console_pin' $RO \
+		|| { echo "pstore pinned start: edit failed"; exit 1; }
+	echo "ramoops.console_pin= added"
+fi
 
 # fw_devlink's "Fixed dependency cycle(s) with ..." -- 779 lines, 73 KB of the first 0.74 s on this
 # phone's DT (test-31), a note on the DT's structure, the same every boot, which the stock log level
@@ -162,13 +252,14 @@ if grep -q 'pr_info("%pfwf: Fixed dependency cycle(s) with %pfwf' $DC; then
 	echo "fw_devlink cycle note: debug"
 fi
 
+# (logger, OP13_LOGGER=1 only)
 # A BPF program that fails to load: its name, type and error, and the end of the verifier's answer,
 # in the kernel log (pstore). Android's loaders log the answer only to logd, which a boot that never
 # finishes does not keep: test-43 stopped at the boot animation because OnePlus' oplus-netd.o did not
 # load (NetBpfLoad: "non-optional program failed to load") and netd waited for it for ever -- and
 # said nothing more. The first 16 failures get the verifier's text, the rest one line each.
 BS=$C/kernel/bpf/syscall.c
-if ! grep -q 'op13: failed program loads' $BS; then
+if [ "$LOGGER" = 1 ] && ! grep -q 'op13: failed program loads' $BS; then
 	python3 -I - "$BS" <<'PY'
 import sys
 p = sys.argv[1]
@@ -368,7 +459,181 @@ PY
 	echo "remoteproc auto-boot retry added"
 fi
 
-# Bring-up boot deadline (op13_deadline) and reboot hold (op13_hold_reboot) removed for daily use.
+# (logger, OP13_LOGGER=1 only)
+# op13_deadline=<seconds>: a boot that has not started zygote by then logs where every blocked task
+# waits and every CPU's stack, for the ramoops log a Power+VolUp reset keeps. Once zygote has run,
+# it does nothing. It repeats every 60 s (5 more times), so the newest dump is at the ring's end.
+PA=$C/kernel/panic.c
+if [ "$LOGGER" = 1 ] && ! grep -q 'op13_deadline' $PA; then
+	cat >> $PA <<'EOF'
+
+/* op13: see tools/prep_common.sh */
+#include <linux/sched/signal.h>
+#include <linux/sizes.h>
+#include <linux/workqueue.h>
+
+static unsigned int op13_deadline;
+core_param(op13_deadline, op13_deadline, uint, 0444);
+
+/* zygote, or the system_server it forks: ART names zygote's main thread "main" once it starts, so
+ * by the deadline zygote's comm is no longer "zygote64" (test-71: a boot that reached the home
+ * screen at ~12 s dumped "no zygote" at 60, 120 and 180 s); system_server keeps its name */
+static bool op13_zygote_seen(void)
+{
+	struct task_struct *p;
+	bool seen = false;
+
+	rcu_read_lock();
+	for_each_process(p) {
+		if (!strncmp(p->comm, "zygote", 6) || !strcmp(p->comm, "system_server")) {
+			seen = true;
+			break;
+		}
+	}
+	rcu_read_unlock();
+	return seen;
+}
+
+/* init and the module loaders, whatever they wait in (an interruptible wait is not in the D list) */
+static void op13_show_boot_tasks(void)
+{
+	static const char * const names[] = { "init", "modprobe", "insmod", "k618", "ueventd" };
+	struct task_struct *g, *t;
+	unsigned int i;
+
+	pr_emerg("op13: init and the module loaders:\n");
+	rcu_read_lock();
+	for_each_process_thread(g, t) {
+		for (i = 0; i < ARRAY_SIZE(names); i++) {
+			if (!strncmp(t->comm, names[i], strlen(names[i]))) {
+				sched_show_task(t);
+				break;
+			}
+		}
+	}
+	rcu_read_unlock();
+}
+
+/* this boot's kernel errors so far, again: pstore's console keeps the start of the boot (its
+ * pinned part) and the end, and the middle -- where the drivers load and fail -- is overwritten
+ * by then (test-65: why the display never came up was in no log). The kernel's log buffer still
+ * has all of it. The kernel's own lines only (user space's /dev/kmsg lines are a facility of their
+ * own), error level or worse, and warnings about symbols or probes (a module refused for a symbol,
+ * a probe that failed); at most 64 KiB, the earliest first: the first failure is the one that
+ * matters. Only what was logged before this dump, so no dump replays an earlier one. */
+static void op13_replay_errors(void)
+{
+	static char line[1024];
+	struct kmsg_dump_iter iter;
+	unsigned int n = 0, over = 0;
+	size_t len, out = 0;
+	u64 stop;
+
+	kmsg_dump_rewind(&iter);
+	stop = iter.next_seq;
+	pr_emerg("op13: this boot's kernel errors so far:\n");
+	while (iter.cur_seq < stop && kmsg_dump_get_line(&iter, true, line, sizeof(line) - 1, &len)) {
+		unsigned int prio = 0, i = 1;
+
+		line[len] = '\0';
+		if (line[0] != '<')
+			continue;
+		while (line[i] >= '0' && line[i] <= '9')
+			prio = prio * 10 + (line[i++] - '0');
+		if (prio > 7)		/* not the kernel's (LOG_KERN is facility 0) */
+			continue;
+		if (prio > 4 || (prio == 4 && !strstr(line, "symbol") && !strstr(line, "probe")
+				 && !strstr(line, "fail") && !strstr(line, "error")))
+			continue;
+		if (strstr(line, "op13") || strstr(line, "blocked for more than"))
+			continue;
+		if (out + len > SZ_64K) {
+			over++;
+			continue;
+		}
+		out += len;
+		n++;
+		pr_emerg("op13| %s", line + i + 1);
+	}
+	pr_emerg("op13: %u error lines replayed, %u more past 64 KiB\n", n, over);
+}
+
+static unsigned int op13_deadline_runs;
+
+static void op13_deadline_fn(struct work_struct *work)
+{
+	if (op13_zygote_seen()) {
+		pr_emerg("op13: zygote is up, boot deadline off\n");
+		return;
+	}
+	console_verbose();	/* the task dump is KERN_INFO: past the bootloader's loglevel */
+	pr_emerg("op13: no zygote %u s into the boot: its errors, blocked tasks and CPUs follow\n",
+		 op13_deadline + 60 * op13_deadline_runs);
+	op13_replay_errors();
+	show_state_filter(TASK_UNINTERRUPTIBLE);
+	op13_show_boot_tasks();
+	trigger_all_cpu_backtrace();
+	/* no panic: it stops the CPUs, the unfed watchdog then resets the phone and the log is lost
+	 * (test-24); left running, a Power+VolUp reset keeps it (test-21) */
+	pr_emerg("op13: boot deadline (%u s) reached: reset with Power+VolUp\n", op13_deadline);
+	/* again every 60 s while there is no zygote: the newest dump stays at the end of pstore's
+	 * ring, the part a full ring still has (test-55: its lines were overwritten) */
+	if (++op13_deadline_runs < 6)
+		queue_delayed_work(system_highpri_wq, to_delayed_work(work), 60 * HZ);
+}
+static DECLARE_DELAYED_WORK(op13_deadline_work, op13_deadline_fn);
+
+static int __init op13_deadline_init(void)
+{
+	if (op13_deadline)
+		queue_delayed_work(system_highpri_wq, &op13_deadline_work, op13_deadline * HZ);
+	return 0;
+}
+late_initcall(op13_deadline_init);
+EOF
+	grep -q 'late_initcall(op13_deadline_init)' $PA || { echo "boot deadline: edit failed"; exit 1; }
+	echo "op13_deadline= boot deadline added"
+fi
+
+# (logger, OP13_LOGGER=1 only)
+# op13_hold_reboot=1: a restart is held -- logged, and the task that asked sleeps for good -- instead of done. The
+# phone's own restart is a cold one that loses the RAM log, a Power+VolUp reset keeps it (test-15),
+# and a bring-up boot that gives up restarts on its own (test-23: into recovery after ~15 s): held,
+# its log is still in ramoops after the button reset. What userspace asked for (a recovery boot, its
+# reason in misc) is already written by then and still happens.
+RB=$C/kernel/reboot.c
+if [ "$LOGGER" = 1 ] && ! grep -q 'op13_hold_reboot' $RB; then
+	python3 -I - "$RB" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+hold = '''/* op13: see tools/prep_common.sh */
+#include <linux/moduleparam.h>
+#include <linux/sched.h>
+static bool op13_hold_reboot;
+core_param(op13_hold_reboot, op13_hold_reboot, bool, 0644);
+
+static void op13_hold(const char *cmd)
+{
+	pr_emerg("op13: restart%s%s held (op13_hold_reboot): reset with Power+VolUp\\n",
+		 cmd ? " with command " : "", cmd ? cmd : "");
+	dump_stack();
+	/* the caller sleeps, the rest keeps running: halted CPUs leave the watchdog unfed, and its
+	 * reset loses the log as the phone's own restart does (test-24). TASK_IDLE: no wakeup by a
+	 * signal (init gets SIGCHLD), not a hung task either */
+	for (;;)
+		schedule_timeout_idle(60 * HZ);
+}
+
+'''
+head = "void kernel_restart(char *cmd)\n{\n"
+assert s.count(head) == 1, "kernel_restart"
+s = s.replace(head, hold + head + "\tif (op13_hold_reboot)\n\t\top13_hold(cmd);\n", 1)
+open(p, "w").write(s)
+PY
+	grep -q 'op13_hold(cmd);' $RB || { echo "hold reboot: edit failed"; exit 1; }
+	echo "op13_hold_reboot= added"
+fi
 
 # android_rvh_commit_creds, as android15-6.6 has it (include/trace/hooks/creds.h; 6.18's ACK dropped
 # it): OnePlus' schedinfo (oplus_bsp_schedinfo, osi_amu.c) follows a task's uid through it
@@ -488,17 +753,17 @@ fi
 OB=$C/drivers/of/base.c
 if ! grep -q 'op13: the stock SM8750 DT' $OB; then
 	python3 -I - "$OB" <<'PY2'
-import sys
+import re, sys
 p = sys.argv[1]
 t = open(p).read()
-old = ("	IS_ENABLED(CONFIG_SPARC) || \\\n"
-       "	of_find_compatible_node(NULL, NULL, \"coreboot\") \\\n)\n")
-new = ("	IS_ENABLED(CONFIG_SPARC) || \\\n"
-       "	of_find_compatible_node(NULL, NULL, \"coreboot\") || \\\n"
-       "	/* op13: the stock SM8750 DT (tools/prep_common.sh) */ \\\n"
-       "	of_machine_is_compatible(\"qcom,sun\") \\\n)\n")
-assert t.count(old) == 1, "EXCLUDED_DEFAULT_CELLS_PLATFORMS"
-open(p, "w").write(t.replace(old, new, 1))
+# the list's last condition (6.18.32: of_find_compatible_node(... "coreboot"); the LTS:
+# of_coreboot_present()) gets the SM8750 after it
+rx = re.compile(r"(#define EXCLUDED_DEFAULT_CELLS_PLATFORMS \( \\\n(?:\t[^\n]*\\\n)*?)(\t[^\n]*?) \\\n\)\n")
+new = (r"\1\2 || \\\n\t/* op13: the stock SM8750 DT (tools/prep_common.sh) */ \\\n"
+       r'\tof_machine_is_compatible("qcom,sun") \\\n)\n')
+t, n = rx.subn(new, t, count=1)
+assert n == 1, "EXCLUDED_DEFAULT_CELLS_PLATFORMS"
+open(p, "w").write(t)
 PY2
 	grep -q 'op13: the stock SM8750 DT' $OB || { echo "of cells: edit failed"; exit 1; }
 	echo "of cells: the SM8750 on the excluded list"
@@ -541,6 +806,67 @@ open(ph, "w").write(t.replace(old1, new1, 1).replace(old2, new2, 1))
 PY2
 	grep -q 'op13_proc_mkdir_shared' $PG || { echo "op13_proc_mkdir_shared: edit failed"; exit 1; }
 	echo "op13_proc_mkdir_shared: shared top-level /proc directories"
+fi
+
+# A sysctl table ends at its first entry without a procname, as 6.6 read it: 6.6's vendor code ends
+# every table with a { } sentinel, and register_sysctl() is register_sysctl_sz(ARRAY_SIZE) since
+# 6.6 too, but 6.11 dropped the "&& entry->procname" stop from list_for_each_table_entry, so the
+# sentinel became an entry of its own and sysctl_check_table() refuses the whole table ("procname
+# is null", "No proc_handler"). test-71: 9 tables -- fbg, game_frame_sync, sched-penalty's
+# walt/sched_auto_penalty and 6 net/oplus_* -- were never created, and oplus_network_game_first did
+# not load at all (its init returns -ENOMEM without its table). Entries past the first unnamed one
+# were never read on 6.6 either. register_net_sysctl_sz() comes through here as well.
+PS=$C/fs/proc/proc_sysctl.c
+if ! grep -q 'op13: a table ends at its first' $PS; then
+	python3 -I - "$PS" <<'PY2'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+old = ("\tstruct ctl_dir *dir;\n\tstruct ctl_node *node;\n\n"
+       "\theader = kzalloc(sizeof(struct ctl_table_header) +\n")
+new = ("\tstruct ctl_dir *dir;\n\tstruct ctl_node *node;\n\n"
+       "\t/* op13: a table ends at its first entry without a procname, its { } sentinel, as 6.6\n"
+       "\t * read it (tools/prep_common.sh) */\n"
+       "\tfor (size_t i = 0; i < table_size; i++) {\n"
+       "\t\tif (!table[i].procname) {\n\t\t\ttable_size = i;\n\t\t\tbreak;\n\t\t}\n\t}\n\n"
+       "\theader = kzalloc(sizeof(struct ctl_table_header) +\n")
+assert t.count(old) == 1, "__register_sysctl_table"
+open(p, "w").write(t.replace(old, new, 1))
+PY2
+	grep -q 'op13: a table ends at its first' $PS || { echo "sysctl sentinel: edit failed"; exit 1; }
+	echo "sysctl: tables end at their { } sentinel, as in 6.6"
+fi
+
+# shmem_file() exported: 6.18 LTS made it a function of mm/shmem.c (it was inline in shmem_fs.h),
+# and arm64's arch_calc_vm_flag_bits() -- inline in <asm/mman.h>, the MTE check every module that
+# includes <linux/mman.h> may reach -- calls it. Unexported, those modules no longer link
+# (test-72's first build: qcom-hv-haptics, "shmem_file" undefined). Kernels with the inline one
+# have nothing to export.
+SM=$C/mm/shmem.c
+if grep -q '^bool shmem_file(struct file \*file)$' $SM && ! grep -q 'EXPORT_SYMBOL_GPL(shmem_file);' $SM; then
+	python3 -I - "$SM" <<'PY2'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+old = ("\treturn file && file_inode(file)->i_fop == &shmem_file_operations;\n}\n")
+new = old + "EXPORT_SYMBOL_GPL(shmem_file);\t/* op13: tools/prep_common.sh */\n"
+assert t.count(old) == 1, "shmem_file"
+open(p, "w").write(t.replace(old, new, 1))
+PY2
+	grep -q 'EXPORT_SYMBOL_GPL(shmem_file);' $SM || { echo "shmem_file export: edit failed"; exit 1; }
+	echo "shmem_file: exported"
+fi
+
+# The interconnect test client's src_node/dst_node debugfs files read-only: 6.18 LTS made
+# debugfs_create_str() refuse a writable mode with a WARN, and the client asks for 0600 -- two
+# backtraces at every boot (test-72) and no files. Read-only, they are created again, as all a
+# writable one now gets.
+IC=$C/drivers/interconnect/debugfs-client.c
+if grep -q 'does not support writable files' $C/fs/debugfs/file.c && grep -q 'debugfs_create_str("src_node", 0600' $IC; then
+	sed -i -e 's/debugfs_create_str("src_node", 0600,/debugfs_create_str("src_node", 0400,/' \
+		-e 's/debugfs_create_str("dst_node", 0600,/debugfs_create_str("dst_node", 0400,/' $IC
+	! grep -q 'debugfs_create_str("[sd][rs][ct]_node", 0600' $IC || { echo "icc debugfs: edit failed"; exit 1; }
+	echo "interconnect debugfs client: its node names read-only"
 fi
 
 # A NAPI context that was never added (napi->dev NULL) is deleted or disabled as in 6.6: nothing to

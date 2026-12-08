@@ -14,6 +14,11 @@ on:
       - 'tools/remote_payload.py'
       - '.github/workflows/build-ksu-lkm.yml'
   workflow_dispatch:
+    inputs:
+      logger:
+        description: Bring-up logger (RAM log, boot deadline, held restarts; tools/prep_common.sh)
+        type: boolean
+        default: false
 
 concurrency:
   group: build-${{ github.ref }}
@@ -27,6 +32,7 @@ jobs:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 9G
       CCACHE_COMPRESS: 'true'
+      OP13_LOGGER: ${{ inputs.logger && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -45,8 +51,9 @@ jobs:
 
       - name: Host packages
         run: |
-          # LLVM 22 from apt.llvm.org: the major Android builds android17-6.18 with (its pinned
-          # clang-r584948c is 22.0.1, build.config.constants); Ubuntu 24.04 only has up to 19, and
+          # LLVM 22 from apt.llvm.org: the major Android built android17-6.18 with (its pinned
+          # clang-r584948c is 22.0.1; the LTS branch moved to r596125, build.config.constants -- the
+          # kernel builds with either, and every module is ours); Ubuntu 24.04 only has up to 19, and
           # googlesource serves the r584948c archive too slowly for every run (a54c64a)
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
           echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list > /dev/null
@@ -203,3 +210,22 @@ jobs:
           name: op13-618-${{ github.run_number }}
           path: dist/
           retention-days: 14
+
+      # The build steps above go on after a failure (continue-on-error), so the rest still builds and
+      # the logs are uploaded -- which alone marks the run green whatever failed (run 46434057203:
+      # no SoC module and no image, "success"). The run fails here if any of them failed, or if
+      # there is no boot-full.img. (A good build has no failed step: modules that do not build are
+      # dropped inside the steps.)
+      - name: Result
+        if: always()
+        run: |
+          fail=
+          for s in "SoC modules=${{ steps.soc.outcome }}" "techpack modules=${{ steps.tp.outcome }}" \
+              "OnePlus boot modules=${{ steps.oplus.outcome }}" "OnePlus extra modules=${{ steps.extra.outcome }}" \
+              "OnePlus drivers and WALT=${{ steps.vendor.outcome }}" "display driver=${{ steps.display.outcome }}" \
+              "boot image=${{ steps.bootimg.outcome }}" "KernelSU LKM=${{ steps.ksu_lkm.outcome }}"; do
+            [ "${s#*=}" = success ] || { echo "::error::${s%%=*}: ${s#*=}"; fail=1; }
+          done
+          [ -f dist/boot-full.img ] || { echo "::error::no boot-full.img"; fail=1; }
+          [ -z "$fail" ] && echo "every step built; boot-full.img is there"
+          [ -z "$fail" ]

@@ -18,12 +18,15 @@ B=$ROOT/out/boot
 T=$B/stage
 ST=$ROOT/device/op13/stock
 REL=$(cat "$O/include/config/kernel.release")
+# the bring-up logger (tools/prep_common.sh): its command line with OP13_LOGGER=1 only
+LOGGER=${OP13_LOGGER:-0}
 # Daily-driver boot options: an oops in a driver is not a panic (panic=5 reboots cleanly on a real
 # panic), the vendor's per-task area in task_struct (GKI sizes it at boot), no console on the debug
-# UART, proxy execution off, Qualcomm's CMA use. Bring-up ramoops/pstore logging (op13_ramoops,
-# ramoops.*, console_pin, loglevel=7, printk.devkmsg=on, log_buf_len=16M) and reboot hold
-# (op13_hold_reboot, op13_deadline, panic=0) are disabled for daily use.
+# UART, proxy execution off, Qualcomm's CMA use. Bring-up ramoops/pstore logging and reboot hold
+# are disabled by default and enabled only when OP13_LOGGER=1.
+RAMOOPS="printk.devkmsg=on log_buf_len=16M op13_ramoops=0x240000@0x880000000 ramoops.mem_address=0x880000000 ramoops.mem_size=0x240000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x200000 ramoops.record_size=0 ramoops.ftrace_size=0 ramoops.mem_type=0 ramoops.ecc=0 loglevel=7 ramoops.console_pin=98304"
 BASE="sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0"
+[ "$LOGGER" = 1 ] && BASE="$BASE $RAMOOPS"
 # driver_async_probe: the touch screen's drivers (scripts/build_extra.sh) probe in the background, so
 # the batch loader does not wait on a touch controller that takes long or never answers. That alone
 # was not enough: loading a module ends with async_synchronize_full(), so the batch still waited on
@@ -33,7 +36,10 @@ BASE="sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_
 # msm_drm.k618_bl_level=1433: the brightness the panel comes up with (the OnePlus 13 panels' own
 # default, oplus,dsi-brightness-default-level 0x599 of 0xffe). Without OnePlus' unpublished display
 # extension it stayed at full brightness (test-56)
-CMDLINE=${CMDLINE:-op13_modload_tolerate=1 driver_async_probe=synaptics_tcm_spi,synaptics_tcm_hbp oplus_bsp_synaptics_tcm2.async_probe=1 msm_drm.k618_bl_level=1433 $BASE}
+FULL="op13_modload_tolerate=1 driver_async_probe=synaptics_tcm_spi,synaptics_tcm_hbp oplus_bsp_synaptics_tcm2.async_probe=1 msm_drm.k618_bl_level=1433 $BASE"
+[ "$LOGGER" = 1 ] && FULL="op13_deadline=60 op13_hold_reboot=1 $FULL panic=0"
+CMDLINE=${CMDLINE:-$FULL}
+echo "build_bootimg: logger $([ "$LOGGER" = 1 ] && echo on || echo off)"
 [ -f "$O/Module.symvers" ] || { echo "build_bootimg: build the kernel first"; exit 1; }
 # an image without the SoC modules cannot get past the first stage: none at all, rather than one
 # that only looks testable
@@ -68,7 +74,8 @@ done
 # options from it). Loaded first, the SoC's took the name "msm-adreno-tz", KGSL's registration
 # failed with -EINVAL and KGSL turned GPU frequency scaling off ("Failed to add adreno tz governor:
 # -22", test-70). Nothing else uses them.
-# And qcom_dynamic_ramoops: disabled for daily use (no ramoops persistent logging).
+# And qcom_dynamic_ramoops: disabled for daily use (no ramoops persistent logging; also conflicts
+# with built-in ramoops when OP13_LOGGER=1).
 for d in qcom-dload-mode governor_msm_adreno_tz governor_gpubw_mon qcom_dynamic_ramoops; do rm -f "$K/$d.ko"; done
 # modules the boot cannot do without: a techpack that failed to link leaves them out without stopping
 # its build (test-26 lost securemsm and msm_drm that way, and with them KeyMint and the display);
@@ -156,8 +163,14 @@ cp "$O/Module.symvers" "$B/Module.symvers.before"
 # minute or so -- if the kernel itself gets that far. It stays on the logo only if it does not.
 python3 "$ROOT/src/mkbootimg/mkbootimg.py" --header_version 4 --kernel "$O/arch/arm64/boot/Image" \
 	--cmdline "$BASE" -o "$B/diag-nolayer.img"
+# The layer zstd-compressed (RD_ZSTD, INITRAMFS_COMPRESSION_ZSTD; the choice exists only once
+# INITRAMFS_SOURCE is set, so here): uncompressed, boot-full.img was larger than the OnePlus 13's
+# 96 MB boot partition -- it booted with fastboot boot, but could not be flashed. From
+# JlANBA/op13_kernel_6.18 (5bfd0de)
+BOOT_PART=$((96 * 1024 * 1024))
 relink() {	# relink <initramfs> <image>
-	"$C/scripts/config" --file "$O/.config" --set-str INITRAMFS_SOURCE "$1" -d INITRAMFS_FORCE
+	"$C/scripts/config" --file "$O/.config" --set-str INITRAMFS_SOURCE "$1" -d INITRAMFS_FORCE \
+		-e RD_ZSTD -e INITRAMFS_COMPRESSION_ZSTD
 	"${KMAKE[@]}" olddefconfig > /dev/null
 	"${KMAKE[@]}" -j"$J" Image > "$B/relink.log" 2>&1 || { tail -30 "$B/relink.log"; exit 1; }
 	# the exports and their CRCs must stay what the modules were built against
@@ -165,6 +178,11 @@ relink() {	# relink <initramfs> <image>
 		|| { echo "build_bootimg: the relinked kernel's exports differ from the modules' build"; exit 1; }
 	python3 "$ROOT/src/mkbootimg/mkbootimg.py" --header_version 4 --kernel "$O/arch/arm64/boot/Image" \
 		--cmdline "$CMDLINE" -o "$2"
+	grep -q '^CONFIG_INITRAMFS_COMPRESSION_ZSTD=y' "$O/.config" \
+		|| { echo "build_bootimg: the layer is not zstd-compressed"; exit 1; }
+	local size; size=$(stat -c %s "$2")
+	echo "build_bootimg: $(basename "$2") $size bytes (boot partition $BOOT_PART)"
+	[ "$size" -le "$BOOT_PART" ] || echo "::warning::$(basename "$2") is larger than the 96 MB boot partition: fastboot boot only"
 }
 relink "$B/initramfs-full.cpio" "$B/boot-full.img"
 if [ "${BUILD_MINIMAL_BOOT:-0}" = 1 ]; then
@@ -174,5 +192,9 @@ fi
 "$C/scripts/config" --file "$O/.config" --set-str INITRAMFS_SOURCE ""
 "${KMAKE[@]}" olddefconfig > /dev/null
 echo "build_bootimg: $REL, $(ls "$T"/rd/lib/modules/*.ko | wc -l) modules in the layer"
-ls -la "$B/boot.img" | awk '{print "build_bootimg: boot.img", $5, "bytes"}'
-sha256sum "$B/boot.img" | cut -c1-16
+ls -la "$B/boot-full.img" | awk '{print "build_bootimg: boot-full.img", $5, "bytes"}'
+sha256sum "$B/boot-full.img" | cut -c1-16
+if [ -f "$B/boot.img" ]; then
+	ls -la "$B/boot.img" | awk '{print "build_bootimg: boot.img", $5, "bytes"}'
+	sha256sum "$B/boot.img" | cut -c1-16
+fi

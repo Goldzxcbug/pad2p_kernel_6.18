@@ -2,25 +2,25 @@
 
 A port of Google's Android Common Kernel **6.18** to the **OnePlus 13** (Snapdragon 8 Elite, SM8750 / `sun`), with all of the phone's vendor drivers rebuilt for 6.18.
 
-**Status:** boots to ColorOS 16 and 17 with everything tested working. Latest build: **test-71** (2026-11-30), with no bugs reported on either. Builds are test releases.
+**Status:** boots to ColorOS 16 and 17 with everything tested working. Latest build: **test-76** (2026-12-08) on 6.18.65, with no bugs reported; it can be flashed as well as run with `fastboot boot`. Builds are test releases.
 
 | | |
 |:--|:--|
 | **Device** | OnePlus 13 (SM8750) |
 | **Tested ROMs** | ColorOS 16.0.10 CN (stock kernel `6.6.118-android15-8`) and ColorOS 17 |
-| **Kernel** | ACK `android17-6.18` at 6.18.32, built with LLVM 22 |
+| **Kernel** | ACK `android17-6.18-lts` at 6.18.65, built with LLVM 22 |
 | **Root** | KernelSU ([BakaSU](https://github.com/Baka-SU/BakaSU)) built in |
 | **Downloads** | [Releases](https://github.com/palazik/op13_kernel_6.18/releases) |
 
 ## Features
 
-Everything below works on test-71, on ColorOS 16 and 17.
+Everything below works on test-76, on ColorOS 16 and 17.
 
 - **Display and touch** — the OnePlus 13's own display driver with OnePlus' display extension: brightness, AOD and full-screen AOD
 - **GPU** — Adreno 830, the OnePlus 13's GPU configuration, with GPU frequency scaling (`msm-adreno-tz`); screenshots and screen effects work
 - **Video** — hardware encoding and decoding: screen recording, camera recording, video playback, Dolby Vision
 - **Camera** — photos, video, flashlight, face unlock
-- **Connectivity** — Wi-Fi, adb over USB
+- **Connectivity** — Wi-Fi, mobile data, adb over USB
 - **Fingerprint** — under-display fingerprint (FOD)
 - **Scheduler** — Qualcomm's WALT scheduler and `walt` CPU governor, with OnePlus' scheduler modules (`sched_assist` and its group) and CPU close loop
 - **GEAS** — OnePlus' frame-aware performance controller for games, with its DDR and LLCC voting in the SoC's `bwmon` and `memlat` and its tuning files in `/proc/sys/geas`
@@ -30,9 +30,7 @@ Everything below works on test-71, on ColorOS 16 and 17.
 
 ## Known issues
 
-- No bugs reported on test-71.
-- A few OnePlus tuning files aren't created (`sysctl table check failed` in dmesg): frame boost (`/proc/sys/fbg`), game frame sync, WALT's `sched_auto_penalty` and six `net/oplus_*` network tables. OnePlus' game network priority module (`oplus_network_game_first`) doesn't load because of it. Fixed for the next build.
-- Restarts are held on purpose so a crash log survives: `adb reboot`, a kernel panic or a restart that Android asks for leave the phone on its current screen instead of rebooting. Hold **Power + Volume Up** for 10–15 seconds to restart.
+- No bugs reported on test-76.
 - KernelSU modules built for the stock 6.6 kernel (LKM mode) can't load on 6.18. Use the built-in KernelSU instead.
 
 Each release's notes list what changed and anything known to be broken in that build.
@@ -48,6 +46,14 @@ fastboot boot boot-full-testNN.img
 
 Using `fastboot boot` is recommended: it runs the kernel once from RAM, and your installed kernel is back after the next restart.
 
+From test-75 on, `boot-full` fits the 96 MB `boot` partition, so it can also be flashed. Back up your stock `boot` first, try the image with `fastboot boot`, and flash only a build without the bring-up logger (test-76 on), which restarts normally:
+
+```bash
+fastboot flash boot boot-full-testNN.img
+```
+
+To go back, flash your stock `boot`.
+
 For root, install the BakaSU manager app from its [releases](https://github.com/Baka-SU/BakaSU/releases), using the version named in the release notes.
 
 ## Reporting problems
@@ -59,13 +65,13 @@ adb shell "su -c 'logcat -b all -d -v threadtime'" > logcat.txt
 adb shell "su -c 'dmesg'" > dmesg.txt
 ```
 
-If the phone hangs or never finishes booting, wait at least 70 seconds, restart it with Power + Volume Up, and boot your normal kernel. The 6.18 kernel's log survives the restart in RAM:
+If the phone hangs or never finishes booting, restart it with Power + Volume Up and boot your normal kernel, then save the 6.18 kernel's log if it survived the restart:
 
 ```bash
 adb shell "su -c 'cat /sys/fs/pstore/console-ramoops*'" > log.txt
 ```
 
-In that log, `op13:` lines show where the boot got stuck, and `k618_load:` lines show which driver was loading.
+For boot problems the regular image can't log, the bring-up logger can be built in: run the workflow with `logger` checked (`gh workflow run build.yml -f logger=true`). It keeps the whole boot's log in RAM across a Power + Volume Up restart, dumps the stuck tasks if Android hasn't started after 60 seconds, and holds restarts and panics on the current screen so the log isn't lost. In that log, `op13:` lines show where the boot got stuck, and `k618_load:` lines show which driver was loading.
 
 ## How it works
 
@@ -89,11 +95,13 @@ The phone's stock device tree (in `vendor_boot`) stays in use, so every driver h
 | Scheduler | OnePlus' scheduler modules didn't handle 6.18's delayed dequeue of sleeping tasks | Ported (test-64) |
 | Memory | OnePlus' own zsmalloc copy predates the 6.17 rework | Hybridswap runs on the kernel's zsmalloc, loaded before the kernel's `zram` (test-67) |
 | Memory (ColorOS 17) | OnePlus' UX memory pool (`uxmem_opt`) handed slab pages that still held a reference, and its allocation hook stopped UX threads' large allocations from falling back to vmalloc. GPU buffers failed in app render threads: graphics glitches, Vulkan errors, black screenshots | Pool pages handed out frozen; the hook leaves the allocation flags alone, as the OnePlus 15's version does (test-70) |
+| Mobile data | 6.18.65 flushes the IOMMU's TLB only when an unmap reports its range; Qualcomm's SMMU driver never did, so stale translations stayed. The mobile-data ring was read through one, its channel failed to start and the kernel panicked 12 s into the boot | The SMMU driver reports each unmapped range, so every unmap is flushed again (test-75) |
+| Boot image | `boot-full` was larger than the 96 MB `boot` partition: it ran with `fastboot boot` but couldn't be flashed | The driver layer is zstd-compressed (~84 MB), and GKI's own kernel command line is kept; from [JlANBA's fork](https://github.com/JlANBA/op13_kernel_6.18) (test-75) |
 | GPU frequency | The SoC's own copies of the GPU governors registered `msm-adreno-tz` before the GPU driver, whose built-in one then failed: the GPU stayed at its boot frequency | The SoC's copies left out; the GPU driver's governor scales the GPU (test-71) |
 
 ## Building
 
-Every push to `main` builds in [GitHub Actions](https://github.com/palazik/op13_kernel_6.18/actions) (about 35 minutes with a warm cache); pushes that only change docs are skipped. To build locally on an x86_64 or arm64 Linux host with LLVM 22:
+Builds run in [GitHub Actions](https://github.com/palazik/op13_kernel_6.18/actions), started by hand (`gh workflow run build.yml --ref dev`); about 35 minutes with a warm cache. To build locally on an x86_64 or arm64 Linux host with LLVM 22:
 
 ```bash
 bash scripts/fetch.sh         # all sources at pinned revisions
@@ -129,6 +137,7 @@ Each CI run produces three images in its artifacts. Only `boot-full` is released
 - **[Baka-SU/BakaSU](https://github.com/Baka-SU/BakaSU)** — the KernelSU built into the kernel.
 - **Qualcomm** — the SoC and techpack drivers.
 - **Google** — [Android Common Kernel](https://android.googlesource.com/kernel/common), [clang](https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86) and [mkbootimg](https://android.googlesource.com/platform/system/tools/mkbootimg).
+- **[JlANBA/op13_kernel_6.18](https://github.com/JlANBA/op13_kernel_6.18)** — the fix that makes `boot-full.img` flashable: a zstd-compressed driver layer that fits the 96 MB boot partition, and GKI's own kernel command line kept.
 - **[palazik/android_kernel_common_oneplus_sm8750](https://github.com/palazik/android_kernel_common_oneplus_sm8750)** — the OnePlus 13 6.6 kernel this port starts from.
 
 ## License
