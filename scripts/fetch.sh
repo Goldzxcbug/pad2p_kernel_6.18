@@ -57,27 +57,36 @@ fetch_sparse src/msm8750 https://github.com/OnePlusOSS/android_kernel_oneplus_sm
 	6028f47faddaa27700f8dd3a1d83906ea8f27170 &
 msm_pid=$!
 
-# KernelSU (KowSU: KOWX712/KernelSU) at a pinned commit for external LKM build (scripts/build_ksu_lkm.sh).
-# Full commit history (blobless) so Kbuild derives KSU_VERSION from `git rev-list --count HEAD`.
-KSU_URL=https://github.com/KOWX712/KernelSU.git
-KSU_REV=17e851f110297141fba4813b47ee5f129d5c199f
-fetch_ksu() {
-	local path=src/KernelSU
-	if [ "$(git -C "$path" rev-parse -q --verify HEAD 2> /dev/null)" = "$KSU_REV" ]; then
+# KernelSU LKM sources at pinned commits for external LKM builds (scripts/build_ksu_lkm.sh).
+# Full commit history + tags (blobless) so Kbuild derives KSU_VERSION / version name from git.
+KOWSU_URL=https://github.com/KOWX712/KernelSU.git
+KOWSU_REV=17e851f110297141fba4813b47ee5f129d5c199f
+KSU_OFFICIAL_URL=https://github.com/tiann/KernelSU.git
+KSU_OFFICIAL_REV=fcd6978bf4aedf883bd36b5fce85eb3262073821
+BAKASU_URL=https://github.com/Baka-SU/BakaSU.git
+BAKASU_REV=ed3c98302882e9e47b03e71586962d9dd4d151ec
+
+fetch_ksu_repo() {
+	local path=$1 url=$2 rev=$3
+	if [ "$(git -C "$path" rev-parse -q --verify HEAD 2> /dev/null)" = "$rev" ]; then
 		echo "$path: present ($(git -C "$path" rev-parse --short HEAD))"
 		return
 	fi
-	if [ ! -d "$path/.git" ] || [ "$(git -C "$path" remote get-url origin 2> /dev/null)" != "$KSU_URL" ]; then
+	if [ ! -d "$path/.git" ] || [ "$(git -C "$path" remote get-url origin 2> /dev/null)" != "$url" ]; then
 		rm -rf "$path"
-		git clone -q --filter=blob:none --no-checkout "$KSU_URL" "$path"
+		git clone -q --filter=blob:none --no-checkout "$url" "$path"
 	else
 		git -C "$path" fetch -q --tags --filter=blob:none origin
 	fi
-	git -C "$path" -c advice.detachedHead=false checkout -q "$KSU_REV"
-	echo "$path: $(git -C "$path" rev-parse --short HEAD) (version code $((30000 + $(git -C "$path" rev-list --count HEAD))))"
+	git -C "$path" -c advice.detachedHead=false checkout -q "$rev"
+	echo "$path: $(git -C "$path" rev-parse --short HEAD) ($(git -C "$path" describe --tags 2> /dev/null || echo "$(git -C "$path" rev-list --count HEAD) commits"))"
 }
-fetch_ksu &
-ksu_pid=$!
+fetch_ksu_repo src/KernelSU "$KOWSU_URL" "$KOWSU_REV" &
+kowsu_pid=$!
+fetch_ksu_repo src/KernelSU-Official "$KSU_OFFICIAL_URL" "$KSU_OFFICIAL_REV" &
+ksu_official_pid=$!
+fetch_ksu_repo src/BakaSU "$BAKASU_URL" "$BAKASU_REV" &
+bakasu_pid=$!
 
 pids=()
 for item in "${INPUTS[@]}"; do
@@ -85,7 +94,7 @@ for item in "${INPUTS[@]}"; do
 	fetch "$path" "$url" "$rev" &
 	pids+=($!)
 done
-for p in "${pids[@]}" "$msm_pid" "$ksu_pid"; do wait "$p"; done
+for p in "${pids[@]}" "$msm_pid" "$kowsu_pid" "$ksu_official_pid" "$bakasu_pid"; do wait "$p"; done
 
 # the reference's 6.18 SoC integration (6.12 -> 6.18 fixes, plus kalama, which sun does not use)
 SOC=src/soc

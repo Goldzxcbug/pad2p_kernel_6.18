@@ -2,6 +2,16 @@ name: build-ksu-lkm
 
 on:
   workflow_dispatch:
+    inputs:
+      variant:
+        description: KernelSU LKM variant to build
+        type: choice
+        default: all
+        options:
+          - all
+          - kowsu
+          - kernelsu
+          - bakasu
 
 concurrency:
   group: build-ksu-lkm-${{ github.ref }}
@@ -35,7 +45,9 @@ jobs:
           [ -x "$T/bin/bindgen" ] || cargo install -q bindgen-cli --version 0.72.1 --locked --root "$T"
           echo "LIBCLANG_PATH=/usr/lib/llvm-22/lib" >> "$GITHUB_ENV"
 
-      - name: Fetch ACK 6.18 + ref_8550 + KowSU only
+      - name: Fetch ACK 6.18 + ref_8550 + KernelSU LKM sources
+        env:
+          VARIANT: ${{ inputs.variant || 'all' }}
         run: |
           set -e
           fetch() {
@@ -47,25 +59,46 @@ jobs:
             git -C "$path" -c advice.detachedHead=false checkout -q FETCH_HEAD
             echo "$path: $(git -C "$path" rev-parse --short HEAD)"
           }
-          # Read pinned revisions directly from scripts/fetch.sh so LKM always matches the kernel build
+          fetch_ksu() {
+            local path=$1 url=$2 rev=$3
+            git clone -q --filter=blob:none --no-checkout "$url" "$path"
+            git -C "$path" -c advice.detachedHead=false checkout -q "$rev"
+            echo "$path: $(git -C "$path" rev-parse --short HEAD)"
+          }
+          # Read pinned revisions directly from scripts/fetch.sh so LKMs always match the kernel build
           COMMON_REV=$(sed -n -E 's#.*"src/common\|[^|]+\|([0-9a-f]+)".*#\1#p' scripts/fetch.sh)
           REF_REV=$(sed -n -E 's#.*"ref_8550\|[^|]+\|([0-9a-f]+)".*#\1#p' scripts/fetch.sh)
-          KSU_URL=$(sed -n -E 's#^KSU_URL=(.*)$#\1#p' scripts/fetch.sh)
-          KSU_REV=$(sed -n -E 's#^KSU_REV=([0-9a-f]+)$#\1#p' scripts/fetch.sh)
-          [ -n "$COMMON_REV" ] && [ -n "$REF_REV" ] && [ -n "$KSU_URL" ] && [ -n "$KSU_REV" ] \
+          KOWSU_URL=$(sed -n -E 's#^KOWSU_URL=(.*)$#\1#p' scripts/fetch.sh)
+          KOWSU_REV=$(sed -n -E 's#^KOWSU_REV=([0-9a-f]+)$#\1#p' scripts/fetch.sh)
+          KSU_OFFICIAL_URL=$(sed -n -E 's#^KSU_OFFICIAL_URL=(.*)$#\1#p' scripts/fetch.sh)
+          KSU_OFFICIAL_REV=$(sed -n -E 's#^KSU_OFFICIAL_REV=([0-9a-f]+)$#\1#p' scripts/fetch.sh)
+          BAKASU_URL=$(sed -n -E 's#^BAKASU_URL=(.*)$#\1#p' scripts/fetch.sh)
+          BAKASU_REV=$(sed -n -E 's#^BAKASU_REV=([0-9a-f]+)$#\1#p' scripts/fetch.sh)
+          [ -n "$COMMON_REV" ] && [ -n "$REF_REV" ] \
+            && [ -n "$KOWSU_URL" ] && [ -n "$KOWSU_REV" ] \
+            && [ -n "$KSU_OFFICIAL_URL" ] && [ -n "$KSU_OFFICIAL_REV" ] \
+            && [ -n "$BAKASU_URL" ] && [ -n "$BAKASU_REV" ] \
             || { echo "Failed to parse revisions from scripts/fetch.sh"; exit 1; }
-          echo "Pinned: common=$COMMON_REV ref_8550=$REF_REV ksu=$KSU_REV"
+          echo "Pinned: common=$COMMON_REV ref_8550=$REF_REV variant=$VARIANT"
+
+          pids=()
           fetch src/common https://android.googlesource.com/kernel/common "$COMMON_REV" &
-          p1=$!
+          pids+=($!)
           fetch ref_8550 https://github.com/JiaqiLi404/android_kernel_618_for_sm8550.git "$REF_REV" &
-          p2=$!
-          (
-            git clone -q --filter=blob:none --no-checkout "$KSU_URL" src/KernelSU
-            git -C src/KernelSU -c advice.detachedHead=false checkout -q "$KSU_REV"
-            echo "src/KernelSU: $(git -C src/KernelSU rev-parse --short HEAD)"
-          ) &
-          p3=$!
-          wait "$p1" "$p2" "$p3"
+          pids+=($!)
+          if [ "$VARIANT" = all ] || [ "$VARIANT" = kowsu ]; then
+            fetch_ksu src/KernelSU "$KOWSU_URL" "$KOWSU_REV" &
+            pids+=($!)
+          fi
+          if [ "$VARIANT" = all ] || [ "$VARIANT" = kernelsu ]; then
+            fetch_ksu src/KernelSU-Official "$KSU_OFFICIAL_URL" "$KSU_OFFICIAL_REV" &
+            pids+=($!)
+          fi
+          if [ "$VARIANT" = all ] || [ "$VARIANT" = bakasu ]; then
+            fetch_ksu src/BakaSU "$BAKASU_URL" "$BAKASU_REV" &
+            pids+=($!)
+          fi
+          for p in "${pids[@]}"; do wait "$p"; done
 
       - name: Prepare 6.18 headers & config
         run: |
@@ -74,16 +107,16 @@ jobs:
           bash tools/prep_common.sh
           bash tools/config_gki.sh "$C" "$O"
 
-      - name: Build native KowSU LKM (kernelsu.ko)
-        run: bash scripts/build_ksu_lkm.sh
+      - name: Build native KernelSU LKMs
+        run: bash scripts/build_ksu_lkm.sh "${{ inputs.variant || 'all' }}"
 
-      - name: Collect & upload kernelsu.ko
+      - name: Collect & upload KernelSU LKMs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ksu-lkm-618-${{ github.run_number }}
+          name: ksu-lkm-618-${{ inputs.variant || 'all' }}-${{ github.run_number }}
           path: |
-            out/ksu-lkm/kernelsu.ko
-            out/ksu-lkm-build.log
+            out/ksu-lkm/*.ko
+            out/ksu-lkm-*.log
             out/gki/.config
           retention-days: 14

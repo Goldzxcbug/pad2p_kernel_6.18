@@ -152,10 +152,10 @@ jobs:
         continue-on-error: true
         run: bash scripts/build_bootimg.sh
 
-      - name: Build KernelSU LKM (kernelsu.ko)
+      - name: Build KernelSU LKMs (KowSU / Official / BakaSU)
         id: ksu_lkm
         continue-on-error: true
-        run: bash scripts/build_ksu_lkm.sh
+        run: bash scripts/build_ksu_lkm.sh all
 
       - name: Save ccache
         if: always()
@@ -190,20 +190,20 @@ jobs:
           cp out/*.log out/*.txt dist/logs/ 2>/dev/null || true
           cp out/soc-kconfig/.config dist/logs/soc.config 2>/dev/null || true
           cp out/boot/*.img dist/ 2>/dev/null || true
-          cp out/ksu-lkm/kernelsu.ko dist/ 2>/dev/null || true
+          cp out/ksu-lkm/*.ko dist/ 2>/dev/null || true
           cp out/boot/*.txt out/boot/*.log out/boot/depmod.err dist/logs/ 2>/dev/null || true
           cp -r out/boot/stage/rd/lib/modules dist/layer-modules 2>/dev/null && rm -f dist/layer-modules/*.ko || true
           echo "soc modules: $(ls dist/soc/*.ko 2>/dev/null | wc -l), techpack modules: $(ls dist/tp/*.ko 2>/dev/null | wc -l)"
           du -sh dist/*
 
-      - name: Upload standalone boot-full.img and kernelsu.ko
+      - name: Upload standalone boot-full.img and KernelSU LKMs
         uses: actions/upload-artifact@v4
         if: always()
         with:
           name: boot-full-${{ github.run_number }}
           path: |
             out/boot/boot-full.img
-            out/ksu-lkm/kernelsu.ko
+            out/ksu-lkm/*.ko
           if-no-files-found: ignore
           retention-days: 14
 
@@ -230,5 +230,8 @@ jobs:
             [ "${s#*=}" = success ] || { echo "::error::${s%%=*}: ${s#*=}"; fail=1; }
           done
           [ -f dist/boot-full.img ] || { echo "::error::no boot-full.img"; fail=1; }
-          [ -z "$fail" ] && echo "every step built; boot-full.img is there"
+          for ko in android17-6.18_kernelsu-kowsu.ko android17-6.18_kernelsu-official.ko android17-6.18_kernelsu-bakasu.ko; do
+            [ -f "dist/$ko" ] || { echo "::error::no $ko"; fail=1; }
+          done
+          [ -z "$fail" ] && echo "every step built; boot-full.img and KernelSU LKMs are there"
           [ -z "$fail" ]
