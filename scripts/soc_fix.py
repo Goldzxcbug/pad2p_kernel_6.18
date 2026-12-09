@@ -256,6 +256,13 @@ EDITS = [
      "\tqcom_scm_set_download_mode(QCOM_DOWNLOAD_NODUMP);\n"
      "\tqcom_scm_disable_sdi();\n"
      "\tqcom_scm_halt_spmi_pmic_arbiter();\n"),
+    # OnePlus Pad 2 Pro (OPD2413, ro.carrier=wifi-only) uses standard usb_f_rndis (rndis.rndis)
+    # for USB tethering, built into GKI via CONFIG_USB_CONFIGFS_RNDIS=y (tools/config_gki.sh).
+    # Drop the duplicate rndis.c from SM8850's usb_f_gsi so usb_f_gsi.ko imports the identical
+    # rndis_* symbols from vmlinux instead of colliding in modpost (matching stock 6.6's split).
+    ("drivers/usb/gadget/function/modules.bzl",
+     '            "drivers/usb/gadget/function/rndis.c",\n',
+     '            # opd2413: rndis.c is built into GKI via CONFIG_USB_CONFIGFS_RNDIS=y (scripts/soc_fix.py)\n'),
 ]
 
 # files the generic 6.18 API rules (scripts/vendor_fix618.py) are run on: SoC modules the stock

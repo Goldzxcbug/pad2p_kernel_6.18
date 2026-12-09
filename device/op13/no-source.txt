@@ -32,7 +32,7 @@ tcsrcc_tuna
 # tms_device_modules: TMS (THN31) NFC/eSE chips; the OnePlus 13's device tree has only its NXP chip
 # (nq@28, built: nxp_nci)
 tms_device_modules
-# usb_f_rndis: tools/config_gki.sh (Qualcomm's usb_f_gsi exports the same rndis_* functions)
+# usb_f_rndis: built into the kernel via CONFIG_USB_CONFIGFS_RNDIS=y (tools/config_gki.sh), no .ko of its own
 usb_f_rndis
 # drm_dp_aux_bus: nothing the phone loads depends on it (no DisplayPort panel on its AUX bus)
 drm_dp_aux_bus

@@ -17,9 +17,11 @@ GKI_MODS="MTD MTD_BLKDEVS MTD_BLOCK MTD_OOPS MTD_BLOCK2MTD MTD_OF_PARTS QCOM_PMI
 # clock -- the SoC repo's copy does not build for 6.18, without it coresight defers for ever, test-40)
 # (atmel_mxt_ts and goodix_ts: the phone's are Qualcomm's touch-drivers techpack ones, build_vendor.sh)
 # and the ones only a selector reaches: snd-soc-hdmi-codec (the LT9611UXC bridge above) -- y or m.
-# Not usb_f_rndis: with the gadget configfs built in it can only be built in too, and Qualcomm's
-# usb_f_gsi (USB, adb) exports the same rndis_* functions -- modpost refused it and with it the whole
-# SoC build (run 45217710500). usb_f_gsi's RNDIS is the one this phone uses.
+# Built-in usb_f_rndis (CONFIG_USB_CONFIGFS_RNDIS=y -> CONFIG_USB_F_RNDIS=y): Wi-Fi tablets such
+# as OnePlus Pad 2 Pro (ro.carrier=wifi-only) set vendor.usb.rndis.func.name="rndis" and bind
+# /config/usb_gadget/g1/functions/rndis.rndis for USB tethering instead of gsi.rndis.
+# scripts/soc_fix.py drops the duplicate rndis.c from Qualcomm's usb_f_gsi so usb_f_gsi.ko links
+# against the kernel's exported rndis_* symbols cleanly without modpost duplicate-symbol errors.
 GKI_SELECTED="SND_SOC_HDMI_CODEC"
 # Droidspaces container support (aligned with sm8750_Droidspaces fastbuild_6.6.89.yml:
 # standard + native 6.18 NTSYNC + TMPFS_XATTR/POSIX_ACL) and Anland foreground scheduling
@@ -60,9 +62,10 @@ $C/scripts/config --file "$O/.config" $args -d STATIC_USERMODEHELPER \
 	-e RUST -e GENDWARFKSYMS -d MODULE_SIG_SHA1 -e MODULE_SIG_SHA256 --set-val LOG_BUF_SHIFT 18 \
 	--set-val IP_SET_MAX 65534 \
 	-d HWMON -d CORESIGHT -e PID_IN_CONTEXTIDR -e CMDLINE_EXTEND \
+	-e USB_CONFIGFS_RNDIS \
 	--set-str LOCALVERSION "$KNAME" -d LOCALVERSION_AUTO
 $M olddefconfig >> "$O/../gki-config.log" 2>&1
-for c in MEMCG_V1 RUST ASHMEM MODVERSIONS GENDWARFKSYMS DEBUG_INFO_DWARF5 DEBUG_INFO_BTF MODULE_ALLOW_BTF_MISMATCH MODULE_SIG_SHA256 CMDLINE_EXTEND $CONTAINER_OPTS; do
+for c in MEMCG_V1 RUST ASHMEM MODVERSIONS GENDWARFKSYMS DEBUG_INFO_DWARF5 DEBUG_INFO_BTF MODULE_ALLOW_BTF_MISMATCH MODULE_SIG_SHA256 CMDLINE_EXTEND USB_CONFIGFS_RNDIS USB_F_RNDIS $CONTAINER_OPTS; do
 	grep -q "^CONFIG_$c=y" "$O/.config" || { echo "config_gki: CONFIG_$c did not take"; exit 1; }
 done
 grep -q '^CONFIG_CMDLINE=".*kvm-arm.mode=protected.*bootconfig' "$O/.config" \
