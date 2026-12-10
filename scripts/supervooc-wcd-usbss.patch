@@ -1,0 +1,240 @@
+--- a/drivers/soc/qcom/wcd939x-i2c.c
++++ b/drivers/soc/qcom/wcd939x-i2c.c
+@@ -103,6 +103,8 @@
+ };
+ 
+ static struct wcd_usbss_ctxt *wcd_usbss_ctxt_;
++static DEFINE_MUTEX(wcd_usbss_chg_lock);
++static struct wcd_usbss_ctxt *wcd_usbss_chg;
+ 
+ /* Required for kobj_attributes */
+ static ssize_t wcd_usbss_surge_enable_store(struct kobject *kobj,
+@@ -1130,6 +1132,44 @@
+ #define DPDM_SW_ENABLE      ((0x1 << WCD_USBSS_SWITCH_SETTINGS_ENABLE_DNL_SWITCHES_SHIFT) |\
+ 				(0x1 << WCD_USBSS_SWITCH_SETTINGS_ENABLE_DPR_SWITCHES_SHIFT))
+ #define DPDM_SW_DISABLE     0x0
++#define DPDM_SELECT_MASK    0x3c
++#define DPDM_SELECT_USB     0x14
++#define DPDM_SELECT_CHARGER 0x28
++#define WCD_USBSS_AUDIO_CABLES (BIT(WCD_USBSS_AATC) | BIT(WCD_USBSS_GND_MIC_SWAP_AATC) | \
++			       BIT(WCD_USBSS_HSJ_CONNECT) | BIT(WCD_USBSS_GND_MIC_SWAP_HSJ))
++
++static int wcd_usbss_route_dpdm_locked(struct wcd_usbss_ctxt *priv, bool fast_charge,
++				      bool connect)
++{
++	int ret;
++
++	ret = regmap_update_bits(priv->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
++				 DPDM_SW_EN_MASK, DPDM_SW_DISABLE);
++	if (ret)
++		return ret;
++
++	/* SM8750 stock uses DN2/DP2 for charging and DN/DP for USB. */
++	ret = regmap_update_bits(priv->regmap, WCD_USBSS_SWITCH_SELECT0, DPDM_SELECT_MASK,
++				 fast_charge ? DPDM_SELECT_CHARGER : DPDM_SELECT_USB);
++	if (ret)
++		return ret;
++
++	if (connect)
++		ret = regmap_update_bits(priv->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
++					 DPDM_SW_EN_MASK, DPDM_SW_ENABLE);
++
++	return ret;
++}
++
++static int wcd_usbss_release_charger_route_locked(struct wcd_usbss_ctxt *priv)
++{
++	int ret = wcd_usbss_route_dpdm_locked(priv, false, false);
++
++	if (!ret)
++		priv->cable_status &= ~BIT(WCD_USBSS_CHARGER);
++
++	return ret;
++}
+ 
+ /*
+  * wcd_usbss_dpdm_switch_update - configure WCD USBSS DP/DM switch position
+@@ -1320,6 +1360,29 @@
+ 				__func__, ret);
+ 		mutex_unlock(&wcd_usbss_ctxt_->switch_update_lock);
+ 		return ret;
++	}
++
++	if (ctype == WCD_USBSS_CHARGER) {
++		struct wcd_usbss_ctxt *priv = wcd_usbss_ctxt_;
++		bool fast_charge = connect_status == WCD_USBSS_CABLE_CONNECT;
++
++		if (priv->cable_status & WCD_USBSS_AUDIO_CABLES) {
++			if (!fast_charge)
++				priv->cable_status &= ~BIT(WCD_USBSS_CHARGER);
++			else
++				ret = -EBUSY;
++		} else if (priv->suspended || (fast_charge && priv->is_in_standby)) {
++			ret = -EAGAIN;
++		} else {
++			ret = wcd_usbss_route_dpdm_locked(priv, fast_charge, !priv->is_in_standby);
++			if (!ret) {
++				if (fast_charge)
++					priv->cable_status |= BIT(WCD_USBSS_CHARGER);
++				else
++					priv->cable_status &= ~BIT(WCD_USBSS_CHARGER);
++			}
++		}
++		goto release_runtime;
+ 	}
+ 
+ 	if (connect_status == WCD_USBSS_CABLE_DISCONNECT) {
+@@ -1527,17 +1590,6 @@
+ 			/* Enable SENSE, MIC, AGND switches */
+ 			regmap_update_bits(wcd_usbss_ctxt_->regmap,
+ 					WCD_USBSS_SWITCH_SETTINGS_ENABLE, 0x07, 0x07);
+-			break;
+-		case WCD_USBSS_CHARGER:
+-			/* Disable DN DP Switches */
+-			regmap_update_bits(wcd_usbss_ctxt_->regmap,
+-					WCD_USBSS_SWITCH_SETTINGS_ENABLE, 0x18, 0x00);
+-			/* Select DN2 DP2 */
+-			regmap_update_bits(wcd_usbss_ctxt_->regmap,
+-					WCD_USBSS_SWITCH_SELECT0, 0x3C, 0x28);
+-			/* Enable DN DP Switches */
+-			regmap_update_bits(wcd_usbss_ctxt_->regmap,
+-					WCD_USBSS_SWITCH_SETTINGS_ENABLE, 0x18, 0x18);
+ 			break;
+ 		case WCD_USBSS_DP_AUX_CC1:
+ 			fallthrough;
+@@ -1586,12 +1638,52 @@
+ 	pr_info("%s: Exit, cable_status = %d\n", __func__, wcd_usbss_ctxt_->cable_status);
+ //#endif /* OPLUS_ARCH_EXTENDS */
+ 
++release_runtime:
+ 	release_runtime_env(wcd_usbss_ctxt_);
+-
+ 	mutex_unlock(&wcd_usbss_ctxt_->switch_update_lock);
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(wcd_usbss_switch_update);
++
++int wcd_usbss_set_charger_mode(bool fast_charge)
++{
++	int ret = -ENODEV;
++
++	mutex_lock(&wcd_usbss_chg_lock);
++	if (wcd_usbss_chg)
++		ret = wcd_usbss_switch_update(WCD_USBSS_CHARGER, fast_charge ?
++					      WCD_USBSS_CABLE_CONNECT : WCD_USBSS_CABLE_DISCONNECT);
++	mutex_unlock(&wcd_usbss_chg_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(wcd_usbss_set_charger_mode);
++
++int wcd_usbss_get_charger_mode(void)
++{
++	struct wcd_usbss_ctxt *priv;
++	int mode = -ENODEV;
++
++	mutex_lock(&wcd_usbss_chg_lock);
++	priv = wcd_usbss_chg;
++	if (!priv)
++		goto out;
++
++	mutex_lock(&priv->switch_update_lock);
++	if (priv->cable_status & WCD_USBSS_AUDIO_CABLES)
++		mode = WCD_USBSS_CHG_AUDIO;
++	else if (priv->is_in_standby)
++		mode = WCD_USBSS_CHG_STANDBY;
++	else if (priv->cable_status & BIT(WCD_USBSS_CHARGER))
++		mode = WCD_USBSS_CHG_FAST;
++	else
++		mode = WCD_USBSS_CHG_USB;
++	mutex_unlock(&priv->switch_update_lock);
++out:
++	mutex_unlock(&wcd_usbss_chg_lock);
++	return mode;
++}
++EXPORT_SYMBOL_GPL(wcd_usbss_get_charger_mode);
+ 
+ /*
+  * wcd_usbss_reg_notifier - register notifier block with wcd usbss driver
+@@ -1760,7 +1852,9 @@
+ 		regmap_update_bits(priv->regmap, WCD_USBSS_MG1_BIAS, 0x01, 0x01);
+ 		regmap_update_bits(priv->regmap, WCD_USBSS_MG2_BIAS, 0x01, 0x01);
+ #endif /* OPLUS_USB_SBU_COMPLIANCE */
+-		/* Disconnect D+/D- switch */
++		/* Restore the USB route on detach before the next attach enables D+/D-. */
++		if (priv->cable_status & BIT(WCD_USBSS_CHARGER))
++			rc = wcd_usbss_release_charger_route_locked(priv);
+ 		wcd_usbss_dpdm_switch_update_from_handler(false, false);
+ 
+ 		/* Enter standby */
+@@ -1808,6 +1902,12 @@
+ 		wcd_usbss_standby_control_locked(false);
+ 		break;
+ 	case WCD_USBSS_USB_MODE_SET:
++		if (priv->is_in_standby && (priv->cable_status & BIT(WCD_USBSS_CHARGER))) {
++			rc = wcd_usbss_release_charger_route_locked(priv);
++			if (rc)
++				return rc;
++		}
++
+ 		regmap_update_bits(priv->regmap, WCD_USBSS_PMP_OUT1, 0x20, 0x00);
+ 		/* Enable D+/D- 1M & 400K PLDN */
+ 		regmap_update_bits(priv->regmap, WCD_USBSS_BIAS_TOP, 0x20, 0x00);
+@@ -2166,6 +2266,9 @@
+ //#endif /* OPLUS_ARCH_EXTENDS */
+ 
+ 	release_runtime_env(wcd_usbss_ctxt_);
++	mutex_lock(&wcd_usbss_chg_lock);
++	wcd_usbss_chg = priv;
++	mutex_unlock(&wcd_usbss_chg_lock);
+ 	dev_info(priv->dev, "Probe completed!\n");
+ 	return 0;
+ err_data:
+@@ -2183,6 +2286,11 @@
+ 
+ 	if (!priv)
+ 		return;
++
++	mutex_lock(&wcd_usbss_chg_lock);
++	if (wcd_usbss_chg == priv)
++		wcd_usbss_chg = NULL;
++	mutex_unlock(&wcd_usbss_chg_lock);
+ 
+ 	error = pm_runtime_resume_and_get(priv->dev);
+ 	if (error < 0)
+--- a/include/linux/soc/qcom/wcd939x-i2c.h
++++ b/include/linux/soc/qcom/wcd939x-i2c.h
+@@ -68,7 +68,16 @@
+ 	WCD_USBSS_SURGE_RESET_EVENT = TYPEC_MAX_ACCESSORY,
+ };
+ 
++enum wcd_usbss_charger_mode {
++	WCD_USBSS_CHG_USB,
++	WCD_USBSS_CHG_FAST,
++	WCD_USBSS_CHG_AUDIO,
++	WCD_USBSS_CHG_STANDBY,
++};
++
+ #if IS_ENABLED(CONFIG_QCOM_WCD_USBSS_I2C)
++int wcd_usbss_set_charger_mode(bool fast_charge);
++int wcd_usbss_get_charger_mode(void);
+ int wcd_usbss_update_default_trim(void);
+ int wcd_usbss_switch_update(enum wcd_usbss_cable_types ctype,
+ 			    enum wcd_usbss_cable_status status);
+@@ -86,6 +95,16 @@
+ int wcd_usbss_set_linearizer_sw_tap(uint32_t aud_tap, uint32_t gnd_tap);
+ int wcd_usbss_register_update(uint32_t reg_arr[][2], bool write, size_t arr_size);
+ #else
++static inline int wcd_usbss_set_charger_mode(bool fast_charge)
++{
++	return -ENODEV;
++}
++
++static inline int wcd_usbss_get_charger_mode(void)
++{
++	return -ENODEV;
++}
++
+ static inline int wcd_usbss_switch_update(enum wcd_usbss_cable_types ctype,
+ 					  enum wcd_usbss_cable_status status)
+ {

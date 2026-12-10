@@ -72,6 +72,8 @@ prepare() {
 	mkdir -p "$T/vendor/qcom/opensource" "$P/inc/soc/oplus" "$P/inc/linux"
 	QREPOS=$(cd "$SRC/vendor/qcom/opensource" && ls -d -- */ | tr -d / | grep -v -- '-devicetree$' | tr '\n' ' ')
 	cp -r "$SRC/vendor/oplus" "$T/vendor/oplus"
+	# Patch the charger before expanding Bazel's symlinks into copies.
+	git -C "$ROOT" apply --directory="${T#"$ROOT"/}" "$ROOT/scripts/supervooc-dpdm.patch"
 	# directory links inside the tree become copies, as Bazel's sandbox has them: through a link,
 	# "<dir>/../x" resolves next to the link's target (charger/bazel/v2 -> ../v2: v2's
 	# <../voocphy/...> found the old v1 voocphy, duplicate definitions in oplus_chg_v2)

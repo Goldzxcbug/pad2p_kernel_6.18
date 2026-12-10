@@ -14,6 +14,7 @@ LOG=$ROOT/out/soc-build.log
 [ -f "$O/Module.symvers" ] || { echo "build_soc: build the kernel first (scripts/build_gki.sh)"; exit 1; }
 # from the committed tree each time: the 6.12 -> 6.18 fixes are made again
 git -C "$S" checkout -q -- .
+git -C "$S" apply "$ROOT/scripts/supervooc-wcd-usbss.patch"
 python3 -I "$REF/k618_fix618.py" "$S"
 python3 -I "$ROOT/scripts/soc_fix.py" "$S" "$C"
 cp "$ROOT/configs/op13_overrides.bzl" "$S/configs/"
