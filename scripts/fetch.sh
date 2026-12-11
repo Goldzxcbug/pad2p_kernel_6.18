@@ -6,8 +6,8 @@ cd "$ROOT"
 
 # path | url | revision
 INPUTS=(
-	# ACK android17-6.18-lts (6.18.65; before: android17-6.18 at 6.18.32, ff4a6c3bb0f4)
-	"src/common|https://android.googlesource.com/kernel/common|c22205f6c5bc5c483d45ffd8d39340a505976a2a"
+	# ACK android17-6.18-lts (6.18.67; before: 6.18.65, c22205f6c5bc; android17-6.18 at 6.18.32, ff4a6c3bb0f4)
+	"src/common|https://android.googlesource.com/kernel/common|3a182c7628ca5d85d08438b5772e0033a5a6b35a"
 	"ref_8550|https://github.com/JiaqiLi404/android_kernel_618_for_sm8550.git|c3956156ce7c4193c451dfda531fad72d35bfebb"
 	"src/soc|https://github.com/OnePlusOSS/android_kernel_oneplus_sm8850.git|fc30e54174d254ff7f33622a9278e4435f6718d2"
 	"src/mods8850|https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850.git|5ab2a689ff87d7d28c511f1762cf41c1b90d965a"
@@ -62,7 +62,7 @@ msm_pid=$!
 KOWSU_URL=https://github.com/KOWX712/KernelSU.git
 KOWSU_REV=17e851f110297141fba4813b47ee5f129d5c199f
 KSU_OFFICIAL_URL=https://github.com/tiann/KernelSU.git
-KSU_OFFICIAL_REV=fcd6978bf4aedf883bd36b5fce85eb3262073821
+KSU_OFFICIAL_REV=d83cdacdd203b3aaf4d0930ffa689b1ca53ceb3f
 BAKASU_URL=https://github.com/Baka-SU/BakaSU.git
 BAKASU_REV=ed3c98302882e9e47b03e71586962d9dd4d151ec
 
