@@ -1,5 +1,6 @@
 #!/bin/bash
-# fetch.sh: every source input at a pinned revision (shallow), into src/ and ref_8550/. Idempotent.
+# Fetch pinned kernel/driver inputs and the latest KernelSU sources.
+# --lkm-only [all|kowsu|kernelsu|bakasu] skips the vendor and boot image sources.
 set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -61,48 +62,60 @@ fetch_sparse() {
 	git -C "$path" -c advice.detachedHead=false checkout -q FETCH_HEAD
 	echo "$path: $(git -C "$path" rev-parse --short HEAD) (sparse)"
 }
-fetch_sparse src/msm8750 https://github.com/OnePlusOSS/android_kernel_oneplus_sm8750.git \
-	6028f47faddaa27700f8dd3a1d83906ea8f27170 &
-msm_pid=$!
 
-# KernelSU LKM sources at pinned commits for external LKM builds (scripts/build_ksu_lkm.sh).
-# Full commit history + tags (blobless) so Kbuild derives KSU_VERSION / version name from git.
-KOWSU_URL=https://github.com/KOWX712/KernelSU.git
-KOWSU_REV=17e851f110297141fba4813b47ee5f129d5c199f
-KSU_OFFICIAL_URL=https://github.com/tiann/KernelSU.git
-KSU_OFFICIAL_REV=d83cdacdd203b3aaf4d0930ffa689b1ca53ceb3f
-BAKASU_URL=https://github.com/Baka-SU/BakaSU.git
-BAKASU_REV=ed3c98302882e9e47b03e71586962d9dd4d151ec
-
+# Resolve the upstream default branch on every fetch, even for existing checkouts.
+# Keep full history and tags for Kbuild's version code and name.
 fetch_ksu_repo() {
 	local path=$1 url=$2 rev=$3
-	if [ "$(git -C "$path" rev-parse -q --verify HEAD 2> /dev/null)" = "$rev" ]; then
-		echo "$path: present ($(git -C "$path" rev-parse --short HEAD))"
-		return
+	if [ ! -d "$path/.git" ]; then
+		git init -q "$path"
+		git -C "$path" remote add origin "$url"
+	elif [ "$(git -C "$path" remote get-url origin)" != "$url" ]; then
+		echo "$path: unexpected origin, expected $url" >&2
+		exit 1
 	fi
-	if [ ! -d "$path/.git" ] || [ "$(git -C "$path" remote get-url origin 2> /dev/null)" != "$url" ]; then
-		rm -rf "$path"
-		git clone -q --filter=blob:none --no-checkout "$url" "$path"
-	else
-		git -C "$path" fetch -q --tags --filter=blob:none origin
-	fi
-	git -C "$path" -c advice.detachedHead=false checkout -q "$rev"
-	echo "$path: $(git -C "$path" rev-parse --short HEAD) ($(git -C "$path" describe --tags 2> /dev/null || echo "$(git -C "$path" rev-list --count HEAD) commits"))"
+	git -C "$path" fetch -q --tags --filter=blob:none origin "$rev"
+	git -C "$path" checkout -q --detach FETCH_HEAD
+	echo "$path: $(git -C "$path" rev-parse HEAD) ($(git -C "$path" describe --tags --always))"
 }
-fetch_ksu_repo src/KernelSU "$KOWSU_URL" "$KOWSU_REV" &
-kowsu_pid=$!
-fetch_ksu_repo src/KernelSU-Official "$KSU_OFFICIAL_URL" "$KSU_OFFICIAL_REV" &
-ksu_official_pid=$!
-fetch_ksu_repo src/BakaSU "$BAKASU_URL" "$BAKASU_REV" &
-bakasu_pid=$!
+
+variant=all
+if [ "$1" = --lkm-only ]; then
+	variant=${2:-all}
+	case "$variant" in
+		all|kowsu|kernelsu|bakasu) ;;
+		*) echo "fetch: unknown LKM variant '$variant'" >&2; exit 1 ;;
+	esac
+fi
 
 pids=()
+if [ "$1" != --lkm-only ]; then
+	fetch_sparse src/msm8750 https://github.com/OnePlusOSS/android_kernel_oneplus_sm8750.git \
+		6028f47faddaa27700f8dd3a1d83906ea8f27170 &
+	pids+=($!)
+fi
+if [ "$variant" = all ] || [ "$variant" = kowsu ]; then
+	fetch_ksu_repo src/KernelSU https://github.com/KOWX712/KernelSU.git "${KOWSU_REV:-HEAD}" &
+	pids+=($!)
+fi
+if [ "$variant" = all ] || [ "$variant" = kernelsu ]; then
+	fetch_ksu_repo src/KernelSU-Official https://github.com/tiann/KernelSU.git "${KSU_OFFICIAL_REV:-HEAD}" &
+	pids+=($!)
+fi
+if [ "$variant" = all ] || [ "$variant" = bakasu ]; then
+	fetch_ksu_repo src/BakaSU https://github.com/Baka-SU/BakaSU.git "${BAKASU_REV:-HEAD}" &
+	pids+=($!)
+fi
 for item in "${INPUTS[@]}"; do
 	IFS='|' read -r path url rev mirror <<< "$item"
+	if [ "$1" = --lkm-only ] && [ "$path" != src/common ] && [ "$path" != ref_8550 ]; then
+		continue
+	fi
 	fetch "$path" "$url" "$rev" "$mirror" &
 	pids+=($!)
 done
-for p in "${pids[@]}" "$msm_pid" "$kowsu_pid" "$ksu_official_pid" "$bakasu_pid"; do wait "$p"; done
+for p in "${pids[@]}"; do wait "$p"; done
+if [ "$1" = --lkm-only ]; then exit 0; fi
 
 # the reference's 6.18 SoC integration (6.12 -> 6.18 fixes, plus kalama, which sun does not use)
 SOC=src/soc

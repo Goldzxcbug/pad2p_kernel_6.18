@@ -180,11 +180,13 @@ build_variant() {
 	# Strip debug info only; keep unsigned so ksuinit can relocate ELF in memory
 	llvm-strip --strip-debug -o "$out_ko" "$ko"
 	vm=$(modinfo -F vermagic "$out_ko" 2>/dev/null || true)
-	rev=$(git -C "$ksu_src/.." rev-parse --short HEAD 2>/dev/null || echo "unknown")
+	rev=$(git -C "$ksu_src/.." rev-parse HEAD)
 	echo "build_ksu_lkm ($variant $rev): built in $(( $(date +%s) - start )) s -> $out_ko ($(du -h "$out_ko" | cut -f1), vermagic: $vm)"
 	echo "$vm" | grep -qF "$REL" || { echo "build_ksu_lkm ($variant): vermagic mismatch (expected $REL)"; exit 1; }
+	printf '%s %s %s\n' "${out_ko##*/}" "$rev" "$REL" >> "$OUT/ksu-revisions.txt"
 }
 
+: > "$OUT/ksu-revisions.txt"
 for v in "${VARIANTS[@]}"; do
 	build_variant "$v"
 done

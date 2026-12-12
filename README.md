@@ -9,7 +9,7 @@ A port of Google's Android Common Kernel **6.18** to the **OnePlus 13** (Snapdra
 | **Device** | OnePlus 13 (SM8750) |
 | **Tested ROMs** | ColorOS 16.0.10 CN (stock kernel `6.6.118-android15-8`) and ColorOS 17 |
 | **Kernel** | ACK `android17-6.18-lts` at 6.18.67, built with LLVM 22 |
-| **Root** | KernelSU ([BakaSU](https://github.com/Baka-SU/BakaSU)) built in |
+| **Root** | Optional KernelSU LKM (KowSU, official KernelSU or BakaSU) |
 | **Downloads** | [Releases](https://github.com/palazik/op13_kernel_6.18/releases) |
 
 ## Features
@@ -27,12 +27,12 @@ Everything below works on test-76, on ColorOS 16 and 17.
 - **Memory** — OnePlus' hybridswap and zram tuning, and the UX memory pool (`uxmem_opt`) ColorOS 17 uses
 - **Battery and heat** — the phone suspends normally; testers report good standby drain and no overheating
 - **Performance tuning** (from test-81 on) — the ADIOS I/O scheduler, BBRv3, code tuned for the Oryon cores with AutoFDO, faster LZ4, and f2fs, memory and scheduler tunables ([below](#performance-tuning))
-- **Root** — KernelSU built into the kernel; no `init_boot` patching needed
+- **Root** — Each full build includes three external KernelSU modules alongside the boot image.
 
 ## Known issues
 
 - No bugs reported on test-76.
-- KernelSU modules built for the stock 6.6 kernel (LKM mode) can't load on 6.18. Use the built-in KernelSU instead.
+- KernelSU modules built for the stock 6.6 kernel can't load on 6.18. Use a module from the same build as the kernel.
 
 Each release's notes list what changed and anything known to be broken in that build.
 
@@ -55,7 +55,7 @@ fastboot flash boot boot-full-testNN.img
 
 To go back, flash your stock `boot`.
 
-For root, install the BakaSU manager app from its [releases](https://github.com/Baka-SU/BakaSU/releases), using the version named in the release notes.
+For root with this fork, choose one matching KernelSU module and its manager. The boot image alone does not include KernelSU.
 
 ## Reporting problems
 
@@ -123,7 +123,7 @@ Left out from the fork: ThinLTO (its links ran GitHub's 16 GB runner out of memo
 Builds run in [GitHub Actions](https://github.com/palazik/op13_kernel_6.18/actions), started by hand (`gh workflow run build.yml --ref dev`); about 35 minutes with a warm cache. To build locally on an x86_64 or arm64 Linux host with LLVM 22:
 
 ```bash
-bash scripts/fetch.sh         # all sources at pinned revisions
+bash scripts/fetch.sh         # pinned kernel and drivers, latest KernelSU sources
 bash scripts/get_clang.sh     # optional on x86_64: Google's clang instead of the system's
 bash scripts/build_gki.sh     # kernel
 bash scripts/build_soc.sh     # SoC drivers
@@ -133,7 +133,10 @@ bash scripts/build_extra.sh   # touch drivers
 bash scripts/build_vendor.sh  # all other OnePlus drivers, and WALT
 bash scripts/build_display.sh # the OnePlus 13's display driver
 bash scripts/build_bootimg.sh # boot images
+bash scripts/build_ksu_lkm.sh all # external KernelSU modules
 ```
+
+Both workflows fetch the current default branch of [KowSU](https://github.com/KOWX712/KernelSU), [KernelSU](https://github.com/tiann/KernelSU) and [BakaSU](https://github.com/Baka-SU/BakaSU) at build time. The `build-ksu-lkm` workflow also supports building a single variant. Each artifact with LKMs includes `ksu-revisions.txt` listing the module filename, upstream commit and kernel release. For a repeat build, set `KOWSU_REV`, `KSU_OFFICIAL_REV` or `BAKASU_REV` to the corresponding full commit SHA before running `scripts/fetch.sh`.
 
 Each CI run produces three images in its artifacts. Only `boot-full` is released; the other two are for narrowing problems down:
 
@@ -153,7 +156,7 @@ Each CI run produces three images in its artifacts. Only `boot-full` is released
 - **[JiaqiLi404/android_kernel_618_for_sm8550](https://github.com/JiaqiLi404/android_kernel_618_for_sm8550)** — the Xiaomi 13 Pro (SM8550) 6.18 port this project is based on: its SoC adaptation, driver build approach, kernel changes and boot-image method.
 - **[OnePlusOSS](https://github.com/OnePlusOSS)** — [android_kernel_oneplus_sm8850](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8850), [android_kernel_modules_and_devicetree_oneplus_sm8850](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850) and [android_kernel_modules_and_devicetree_oneplus_sm8750](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750).
 - **[LineageOS/android_kernel_oneplus_sm8650-modules](https://github.com/LineageOS/android_kernel_oneplus_sm8650-modules)** — OnePlus' display extension for the OnePlus 12, used as a reference for the brightness interface.
-- **[Baka-SU/BakaSU](https://github.com/Baka-SU/BakaSU)** — the KernelSU built into the kernel.
+- **[Baka-SU/BakaSU](https://github.com/Baka-SU/BakaSU)** — the BakaSU module.
 - **Qualcomm** — the SoC and techpack drivers.
 - **Google** — [Android Common Kernel](https://android.googlesource.com/kernel/common), [clang](https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86) and [mkbootimg](https://android.googlesource.com/platform/system/tools/mkbootimg).
 - **[JlANBA/op13_kernel_6.18](https://github.com/JlANBA/op13_kernel_6.18)** — the fix that makes `boot-full.img` flashable (a zstd-compressed driver layer that fits the 96 MB boot partition, and GKI's own kernel command line kept), and the official KernelSU module build (`scripts/build_ksu_lkm.sh`).

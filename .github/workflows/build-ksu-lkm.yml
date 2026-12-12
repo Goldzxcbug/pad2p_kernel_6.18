@@ -48,57 +48,7 @@ jobs:
       - name: Fetch ACK 6.18 + ref_8550 + KernelSU LKM sources
         env:
           VARIANT: ${{ inputs.variant || 'all' }}
-        run: |
-          set -e
-          fetch() {
-            local path=$1 url=$2 rev=$3
-            mkdir -p "$path"
-            git -C "$path" init -q
-            git -C "$path" remote add origin "$url"
-            git -C "$path" fetch -q --depth 1 --no-tags origin "$rev"
-            git -C "$path" -c advice.detachedHead=false checkout -q FETCH_HEAD
-            echo "$path: $(git -C "$path" rev-parse --short HEAD)"
-          }
-          fetch_ksu() {
-            local path=$1 url=$2 rev=$3
-            git clone -q --filter=blob:none --no-checkout "$url" "$path"
-            git -C "$path" -c advice.detachedHead=false checkout -q "$rev"
-            echo "$path: $(git -C "$path" rev-parse --short HEAD)"
-          }
-          # Read pinned revisions directly from scripts/fetch.sh so LKMs always match the kernel build
-          COMMON_REV=$(sed -n -E 's#.*"src/common\|[^|]+\|([0-9a-f]+)".*#\1#p' scripts/fetch.sh)
-          REF_REV=$(sed -n -E 's#.*"ref_8550\|[^|]+\|([0-9a-f]+)".*#\1#p' scripts/fetch.sh)
-          KOWSU_URL=$(sed -n -E 's#^KOWSU_URL=(.*)$#\1#p' scripts/fetch.sh)
-          KOWSU_REV=$(sed -n -E 's#^KOWSU_REV=([0-9a-f]+)$#\1#p' scripts/fetch.sh)
-          KSU_OFFICIAL_URL=$(sed -n -E 's#^KSU_OFFICIAL_URL=(.*)$#\1#p' scripts/fetch.sh)
-          KSU_OFFICIAL_REV=$(sed -n -E 's#^KSU_OFFICIAL_REV=([0-9a-f]+)$#\1#p' scripts/fetch.sh)
-          BAKASU_URL=$(sed -n -E 's#^BAKASU_URL=(.*)$#\1#p' scripts/fetch.sh)
-          BAKASU_REV=$(sed -n -E 's#^BAKASU_REV=([0-9a-f]+)$#\1#p' scripts/fetch.sh)
-          [ -n "$COMMON_REV" ] && [ -n "$REF_REV" ] \
-            && [ -n "$KOWSU_URL" ] && [ -n "$KOWSU_REV" ] \
-            && [ -n "$KSU_OFFICIAL_URL" ] && [ -n "$KSU_OFFICIAL_REV" ] \
-            && [ -n "$BAKASU_URL" ] && [ -n "$BAKASU_REV" ] \
-            || { echo "Failed to parse revisions from scripts/fetch.sh"; exit 1; }
-          echo "Pinned: common=$COMMON_REV ref_8550=$REF_REV variant=$VARIANT"
-
-          pids=()
-          fetch src/common https://android.googlesource.com/kernel/common "$COMMON_REV" &
-          pids+=($!)
-          fetch ref_8550 https://github.com/JiaqiLi404/android_kernel_618_for_sm8550.git "$REF_REV" &
-          pids+=($!)
-          if [ "$VARIANT" = all ] || [ "$VARIANT" = kowsu ]; then
-            fetch_ksu src/KernelSU "$KOWSU_URL" "$KOWSU_REV" &
-            pids+=($!)
-          fi
-          if [ "$VARIANT" = all ] || [ "$VARIANT" = kernelsu ]; then
-            fetch_ksu src/KernelSU-Official "$KSU_OFFICIAL_URL" "$KSU_OFFICIAL_REV" &
-            pids+=($!)
-          fi
-          if [ "$VARIANT" = all ] || [ "$VARIANT" = bakasu ]; then
-            fetch_ksu src/BakaSU "$BAKASU_URL" "$BAKASU_REV" &
-            pids+=($!)
-          fi
-          for p in "${pids[@]}"; do wait "$p"; done
+        run: bash scripts/fetch.sh --lkm-only "$VARIANT"
 
       - name: Prepare 6.18 headers & config
         run: |
@@ -117,6 +67,7 @@ jobs:
           name: ksu-lkm-618-${{ inputs.variant || 'all' }}-${{ github.run_number }}
           path: |
             out/ksu-lkm/*.ko
+            out/ksu-lkm/ksu-revisions.txt
             out/ksu-lkm-*.log
             out/gki/.config
           retention-days: 14
