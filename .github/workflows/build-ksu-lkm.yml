@@ -21,6 +21,9 @@ jobs:
   build-ksu-lkm:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      # Match build.yml on push to main, where the manual perf input is absent.
+      OP13_PERF: '0'
     steps:
       - uses: actions/checkout@v4
 
