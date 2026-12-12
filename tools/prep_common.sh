@@ -13,6 +13,11 @@ REF=$ROOT/ref_8550/kernel-6.18
 # restarts and panics restart the phone as on the stock kernel (scripts/build_bootimg.sh).
 LOGGER=${OP13_LOGGER:-0}
 echo "logger: $([ "$LOGGER" = 1 ] && echo "built in (OP13_LOGGER=1)" || echo "off")"
+# The performance tuning (tools/perf_tune.py, perf/; from walunt236/op13_kernel_6.18): ADIOS, BBRv3,
+# the Oryon code generation, -O3 on the hot paths, AutoFDO, LZ4 with NEON, f2fs and
+# scheduler tunables -- with OP13_PERF=1, the default (the workflow's "perf" input)
+PERF=${OP13_PERF:-1}
+echo "performance tuning: $([ "$PERF" = 1 ] && echo "on (OP13_PERF=1)" || echo "off")"
 
 # Backport the IPC exports needed by the modular Rust binderfs.
 IPC_EXPORTS=$ROOT/tools/patches/ipc-export-binderfs.patch
@@ -948,6 +953,42 @@ fi
 rm -f "$C/drivers/kernelsu"
 sed -i '/obj-\$(CONFIG_KSU) += kernelsu\//d' "$C/drivers/Makefile"
 sed -i '/source "drivers\/kernelsu\/Kconfig"/d' "$C/drivers/Kconfig"
+
+# f2fs: the tracepoints the OnePlus 13's io_metrics (oplus_bsp_storage_io_metrics) probes, exported --
+# ACK 6.18 exports none, its build failed at modpost and the OnePlus 15's copy, without the f2fs
+# metrics, was shipped (walunt236/op13_kernel_6.18, f522388)
+FS=$C/fs/f2fs/super.c
+if ! grep -q 'op13: io_metrics' $FS; then
+	python3 -I - "$FS" <<'PY2'
+import sys
+p = sys.argv[1]; t = open(p).read()
+a = "#undef CREATE_TRACE_POINTS\n"
+assert t.count(a) == 1, "f2fs super.c: anchor"
+open(p, "w").write(t.replace(a, a + "/* op13: io_metrics probes these from a module (tools/prep_common.sh) */\n" + "".join(
+    f"EXPORT_TRACEPOINT_SYMBOL_GPL({n});\n" for n in ("f2fs_issue_discard", "f2fs_gc_begin", "f2fs_gc_end",
+    "f2fs_write_checkpoint", "f2fs_sync_file_enter", "f2fs_sync_file_exit"))))
+PY2
+	echo "f2fs: io_metrics' tracepoints exported"
+fi
+
+# binder logs "ioctl %x %lx returned %d" for every ioctl that fails except with -EINTR; -EAGAIN is
+# how a non-blocking BINDER_WRITE_READ says there is no work (4928 lines in 42 minutes, all of them
+# c0306201 returning -11), and joins it. Every other error is logged as before
+# (walunt236/op13_kernel_6.18, e408d28)
+BD=$C/drivers/android/binder.c
+if ! grep -q 'op13: -EAGAIN is no error' $BD; then
+	python3 -I - "$BD" <<'PY2'
+import sys
+p = sys.argv[1]; t = open(p).read()
+a = "\tif (ret && ret != -EINTR)\n\t\tpr_info(\"%d:%d ioctl %x %lx returned %d\\n\", proc->pid, current->pid, cmd, arg, ret);\n"
+assert t.count(a) == 1, "binder.c: anchor"
+open(p, "w").write(t.replace(a, a.replace("ret != -EINTR)", "ret != -EINTR && ret != -EAGAIN)\t/* op13: -EAGAIN is no error (tools/prep_common.sh) */"), 1))
+PY2
+	echo "binder: -EAGAIN not logged as a failed ioctl"
+fi
+
+# the performance tuning (above)
+[ "$PERF" = 1 ] && python3 -I "$ROOT/tools/perf_tune.py" "$C" "$ROOT/perf"
 
 # built-in initramfs (our module layer) unpacked after the bootloader's ramdisks, so it wins
 python3 -I - "$REF" "$C" <<'PY'

@@ -8,7 +8,7 @@ bash "$ROOT/tools/config_gki.sh" "$C" "$O"
 start=$(date +%s)
 # KernelSU (drivers/kernelsu) includes SELinux's generated headers (flask.h, av_permissions.h) from
 # the object tree; in one parallel build nothing orders it after security/selinux, so that first
-{ "${KMAKE[@]}" -j"$J" security/selinux/ && "${KMAKE[@]}" -j"$J" Image modules; } > "$ROOT/out/gki-build.log" 2>&1 || {
+{ "${KMAKE[@]}" "${AFDO[@]}" -j"$J" security/selinux/ && "${KMAKE[@]}" "${AFDO[@]}" -j"$J" Image modules; } > "$ROOT/out/gki-build.log" 2>&1 || {
 	grep -m 30 -E '^ERROR: modpost:|: (fatal )?error: |\*\*\* ' "$ROOT/out/gki-build.log" \
 		|| tail -30 "$ROOT/out/gki-build.log"
 	echo "build_gki: FAILED after $(( $(date +%s) - start )) s"

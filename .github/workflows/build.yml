@@ -19,6 +19,10 @@ on:
         description: Bring-up logger (RAM log, boot deadline, held restarts; tools/prep_common.sh)
         type: boolean
         default: false
+      perf:
+        description: Performance tuning (perf/, tools/perf_tune.py; from walunt236/op13_kernel_6.18)
+        type: boolean
+        default: true
 
 concurrency:
   group: build-${{ github.ref }}
@@ -33,6 +37,7 @@ jobs:
       CCACHE_MAXSIZE: 9G
       CCACHE_COMPRESS: 'true'
       OP13_LOGGER: ${{ inputs.logger && '1' || '0' }}
+      OP13_PERF: ${{ inputs.perf && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -42,6 +47,18 @@ jobs:
             /usr/local/share/boost /usr/share/swift /usr/local/.ghcup
           sudo docker image prune -af > /dev/null || true
           df -h /
+
+      # 32 GB of swap on /mnt (never less than 16): the runner has 16 GB, and lost communication when
+      # a link ran out of it (ThinLTO, test-79)
+      - name: Swap
+        run: |
+          sudo swapoff -a || true
+          avail=$(df --output=avail -BG /mnt | tail -1 | tr -dc 0-9)
+          size=$(( avail - 8 < 32 ? avail - 8 : 32 ))
+          [ "$size" -ge 16 ] || { echo "::error::only ${avail}G free on /mnt, no room for 16G of swap"; exit 1; }
+          sudo fallocate -l "${size}G" /mnt/op13.swap && sudo chmod 600 /mnt/op13.swap
+          sudo mkswap -q /mnt/op13.swap && sudo swapon /mnt/op13.swap
+          free -h; df -h /mnt
 
       - name: Restore host tools (pahole, bindgen)
         uses: actions/cache@v4
@@ -147,22 +164,29 @@ jobs:
         continue-on-error: true
         run: bash scripts/build_display.sh
 
-      - name: Boot image
-        id: bootimg
-        continue-on-error: true
-        run: bash scripts/build_bootimg.sh
-
-      - name: Build KernelSU LKMs (KowSU / Official / BakaSU)
-        id: ksu_lkm
-        continue-on-error: true
-        run: bash scripts/build_ksu_lkm.sh all
-
+      # saved before the boot image: a runner lost in its relink (ThinLTO, test-79) took every
+      # compile of the run with it
       - name: Save ccache
         if: always()
         uses: actions/cache/save@v4
         with:
           path: .ccache
           key: ccache-${{ github.run_id }}
+
+      # memory printed every two minutes, so a lost runner's log still says whether it was memory
+      - name: Boot image
+        id: bootimg
+        continue-on-error: true
+        run: |
+          (while sleep 120; do echo "mem: $(free -m | awk '/^Mem/{print "used " $3 "M avail " $7 "M"} /^Swap/{print "swap " $3 "M"}' | paste -sd' ')" \
+            "top: $(ps -eo rss=,comm= --sort=-rss | head -2 | awk '{printf "%s %dM; ", $2, $1/1024}')"; done) &
+          trap "kill $! 2>/dev/null" EXIT
+          bash scripts/build_bootimg.sh
+
+      - name: Build KernelSU LKMs (KowSU / Official / BakaSU)
+        id: ksu_lkm
+        continue-on-error: true
+        run: bash scripts/build_ksu_lkm.sh all
 
       - name: Collect
         if: always()
@@ -233,5 +257,7 @@ jobs:
           for ko in android17-6.18_kernelsu-kowsu.ko android17-6.18_kernelsu-official.ko android17-6.18_kernelsu-bakasu.ko; do
             [ -f "dist/$ko" ] || { echo "::error::no $ko"; fail=1; }
           done
+          # no OnePlus driver silently from the OnePlus 15 tree unless reviewed (scripts/check_op15_fallback.sh)
+          bash scripts/check_op15_fallback.sh || fail=1
           [ -z "$fail" ] && echo "every step built; boot-full.img and KernelSU LKMs are there"
           [ -z "$fail" ]

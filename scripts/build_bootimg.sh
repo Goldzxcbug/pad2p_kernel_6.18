@@ -26,6 +26,8 @@ LOGGER=${OP13_LOGGER:-0}
 # are disabled by default and enabled only when OP13_LOGGER=1.
 RAMOOPS="printk.devkmsg=on log_buf_len=16M op13_ramoops=0x240000@0x880000000 ramoops.mem_address=0x880000000 ramoops.mem_size=0x240000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x200000 ramoops.record_size=0 ramoops.ftrace_size=0 ramoops.mem_type=0 ramoops.ecc=0 loglevel=7 ramoops.console_pin=98304"
 BASE="sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0"
+# the performance tuning (OP13_PERF=1): hardware-tag KASAN and the usercopy checks off at boot
+if [ "${OP13_PERF:-1}" = 1 ]; then BASE="$BASE kasan=off hardened_usercopy=off"; fi
 [ "$LOGGER" = 1 ] && BASE="$BASE $RAMOOPS"
 # driver_async_probe: the touch screen's drivers (scripts/build_extra.sh) probe in the background, so
 # the batch loader does not wait on a touch controller that takes long or never answers. That alone
@@ -76,7 +78,11 @@ done
 # -22", test-70). Nothing else uses them.
 # And qcom_dynamic_ramoops: disabled for daily use (no ramoops persistent logging; also conflicts
 # with built-in ramoops when OP13_LOGGER=1).
-for d in qcom-dload-mode governor_msm_adreno_tz governor_gpubw_mon qcom_dynamic_ramoops; do rm -f "$K/$d.ko"; done
+# And oplus_bsp_memleak_detect, a debug module: the OnePlus 13's does not build on 6.18 (mm/slab.h
+# internals), and the OnePlus 15's carries 6.12 copies of the slab allocator's structures (which 6.18
+# changed: sheaves, barn) and hooks kmalloc_slab when it loads (kmalloc_debug=1): slab corruption.
+# Nothing depends on it (walunt236/op13_kernel_6.18, 53d169b)
+for d in qcom-dload-mode governor_msm_adreno_tz governor_gpubw_mon qcom_dynamic_ramoops oplus_bsp_memleak_detect; do rm -f "$K/$d.ko"; done
 # modules the boot cannot do without: a techpack that failed to link leaves them out without stopping
 # its build (test-26 lost securemsm and msm_drm that way, and with them KeyMint and the display);
 # dwc3-msm and usb_f_gsi: USB, adb
@@ -172,7 +178,7 @@ relink() {	# relink <initramfs> <image>
 	"$C/scripts/config" --file "$O/.config" --set-str INITRAMFS_SOURCE "$1" -d INITRAMFS_FORCE \
 		-e RD_ZSTD -e INITRAMFS_COMPRESSION_ZSTD
 	"${KMAKE[@]}" olddefconfig > /dev/null
-	"${KMAKE[@]}" -j"$J" Image > "$B/relink.log" 2>&1 || { tail -30 "$B/relink.log"; exit 1; }
+	"${KMAKE[@]}" "${AFDO[@]}" -j"$J" Image > "$B/relink.log" 2>&1 || { tail -30 "$B/relink.log"; exit 1; }
 	# the exports and their CRCs must stay what the modules were built against
 	cmp -s <(awk -F'\t' '$3 == "vmlinux"' "$B/Module.symvers.before" | sort) <(sort "$O/vmlinux.symvers") \
 		|| { echo "build_bootimg: the relinked kernel's exports differ from the modules' build"; exit 1; }
