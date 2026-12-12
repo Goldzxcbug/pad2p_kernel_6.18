@@ -83,14 +83,7 @@ jobs:
           # run 45375007648); 1.30 from its release tag
           # (pahole and bindgen are kept in ~/host-tools between runs: built once, not every time)
           T=$HOME/host-tools
-          if [ ! -x "$T/bin/pahole" ]; then
-            git clone -q --depth 1 --branch v1.30 --recurse-submodules --shallow-submodules \
-              https://github.com/acmel/dwarves /tmp/dwarves
-            cmake -S /tmp/dwarves -B /tmp/dwarves/build -DCMAKE_BUILD_TYPE=Release -D__LIB=lib \
-              -DBUILD_SHARED_LIBS=OFF -DCMAKE_INSTALL_PREFIX="$T" > /dev/null
-            make -C /tmp/dwarves/build -j"$(nproc)" > /dev/null
-            make -C /tmp/dwarves/build install > /dev/null
-          fi
+          bash scripts/install_pahole.sh "$T"
           echo "$T/bin" >> "$GITHUB_PATH"
           export PATH=$T/bin:$PATH
           pahole --version
