@@ -33,6 +33,198 @@ T = os.path.abspath(args[0])
 # directory), and the Bazel definitions build the copy, so each one is fixed, each with its anchor
 # exactly once
 FIXES = [
+    # Multi-bus smart PA layouts (e.g. OPD2413 has AW882XX on both i2c-4 and i2c-9 at
+    # 0x34/0x35/0x36) collide when proc entries only use the 7-bit I2C address, causing
+    # proc_register() WARNINGs. Include the I2C adapter number (still matching SELinux's
+    # genfscon "/audio_pa_i2c_aging/pa_.*") and guard proc_mkdir() against concurrent probes.
+    (
+        "vendor/oplus/kernel/audio/codecs/aw882xx/aw882xx.c",
+        'static struct proc_dir_entry *fpga_audio_pa_proc_dir = NULL;\n'
+        'static int aw882xx_proc_init(struct aw882xx *aw882xx)\n'
+        '{\n'
+        '\tconst char *proc_path = "audio_pa_i2c_aging";\n'
+        '\tchar pa_name[10] = {0};\n'
+        '\n'
+        '\taw_pr_info("%s: enter", __func__);\n'
+        '\n'
+        '\tif (fpga_audio_pa_proc_dir == NULL) {\n'
+        '\t\tfpga_audio_pa_proc_dir = proc_mkdir(proc_path, NULL);\n'
+        '\t}\n'
+        '\n'
+        '\tsnprintf(pa_name, 10, "pa_0x%x", aw882xx->i2c->addr);\n'
+        '\taw_pr_info("%s: pa_name=%s", __func__, pa_name);\n'
+        '\tproc_create_data((const char*)pa_name, S_IRUGO, fpga_audio_pa_proc_dir,\n'
+        '\t\t\t\t&aw882xx_i2c_test_fops, aw882xx->i2c);\n'
+        '\n'
+        '\treturn 0;\n'
+        '}\n',
+        'static DEFINE_MUTEX(fpga_audio_pa_proc_lock);\n'
+        'static struct proc_dir_entry *fpga_audio_pa_proc_dir = NULL;\n'
+        'static int aw882xx_proc_init(struct aw882xx *aw882xx)\n'
+        '{\n'
+        '\tconst char *proc_path = "audio_pa_i2c_aging";\n'
+        '\tchar pa_name[24] = {0};\n'
+        '\n'
+        '\taw_pr_info("%s: enter", __func__);\n'
+        '\n'
+        '\tmutex_lock(&fpga_audio_pa_proc_lock);\n'
+        '\tif (fpga_audio_pa_proc_dir == NULL)\n'
+        '\t\tfpga_audio_pa_proc_dir = proc_mkdir(proc_path, NULL);\n'
+        '\tmutex_unlock(&fpga_audio_pa_proc_lock);\n'
+        '\tif (!fpga_audio_pa_proc_dir)\n'
+        '\t\treturn -ENOMEM;\n'
+        '\n'
+        '\tsnprintf(pa_name, sizeof(pa_name), "pa_%d_0x%x",\n'
+        '\t\t aw882xx->i2c->adapter->nr, aw882xx->i2c->addr);\n'
+        '\taw_pr_info("%s: pa_name=%s", __func__, pa_name);\n'
+        '\tproc_create_data((const char *)pa_name, S_IRUGO, fpga_audio_pa_proc_dir,\n'
+        '\t\t\t\t&aw882xx_i2c_test_fops, aw882xx->i2c);\n'
+        '\n'
+        '\treturn 0;\n'
+        '}\n',
+        'fpga_audio_pa_proc_lock',
+    ),
+    # Linux 6.18 kernel_read() requires proc_read_iter (seq_read_iter); plain .proc_read fails
+    # with "kernel read not supported for file /game_opt/game_pid". Convert game_pid to single_open
+    # + seq_read_iter so both userland cat and in-kernel HMBird II auto-attach can read it cleanly.
+    (
+        "vendor/oplus/kernel/cpu/game_opt/task_util.c",
+        'static ssize_t game_pid_proc_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)\n'
+        '{\n'
+        '\tchar page[128] = {0};\n'
+        '\tint len;\n'
+        '\n'
+        '\traw_spin_lock(&g_lock);\n'
+        '\tlen = snprintf(page, sizeof(page), "game_pid=%d child_num=%d ui_assist_num=%d\\n",\n'
+        '\t\tgame_pid, child_num, ui_assist_num);\n'
+        '\traw_spin_unlock(&g_lock);\n'
+        '\n'
+        '\treturn simple_read_from_buffer(buf, count, ppos, page, len);\n'
+        '}\n'
+        '\n'
+        'static const struct proc_ops game_pid_proc_ops = {\n'
+        '\t.proc_write\t\t= game_pid_proc_write,\n'
+        '\t.proc_read\t\t= game_pid_proc_read,\n'
+        '\t.proc_lseek\t\t= default_llseek,\n'
+        '};\n',
+        'static int game_pid_proc_show(struct seq_file *m, void *v)\n'
+        '{\n'
+        '\tpid_t gp;\n'
+        '\tint cn, uan;\n'
+        '\n'
+        '\traw_spin_lock(&g_lock);\n'
+        '\tgp = game_pid;\n'
+        '\tcn = child_num;\n'
+        '\tuan = ui_assist_num;\n'
+        '\traw_spin_unlock(&g_lock);\n'
+        '\n'
+        '\tseq_printf(m, "game_pid=%d child_num=%d ui_assist_num=%d\\n", gp, cn, uan);\n'
+        '\treturn 0;\n'
+        '}\n'
+        '\n'
+        'static int game_pid_proc_open(struct inode *inode, struct file *file)\n'
+        '{\n'
+        '\treturn single_open(file, game_pid_proc_show, NULL);\n'
+        '}\n'
+        '\n'
+        'static const struct proc_ops game_pid_proc_ops = {\n'
+        '\t.proc_open\t\t= game_pid_proc_open,\n'
+        '\t.proc_write\t\t= game_pid_proc_write,\n'
+        '\t.proc_read\t\t= seq_read,\n'
+        '\t.proc_read_iter\t\t= seq_read_iter,\n'
+        '\t.proc_lseek\t\t= seq_lseek,\n'
+        '\t.proc_release\t\t= single_release,\n'
+        '};\n',
+        'game_pid_proc_show',
+    ),
+    (
+        "vendor/oplus/kernel/audio/codecs/tfa98xx-v6/tfa98xx_v6.c",
+        'static struct proc_dir_entry *fpga_audio_pa_proc_dir = NULL;\n'
+        'static int tfa98xx_proc_init(struct tfa98xx *tfa98xx)\n'
+        '{\n'
+        '\tconst char *proc_path = "audio_pa_i2c_aging";\n'
+        '\tchar pa_name[10] = {0};\n'
+        '\n'
+        '\tpr_info("%s: enter\\n", __func__);\n'
+        '\n'
+        '\tif (fpga_audio_pa_proc_dir == NULL) {\n'
+        '\t\tfpga_audio_pa_proc_dir = proc_mkdir(proc_path, NULL);\n'
+        '\t}\n'
+        '\n'
+        '\tsnprintf(pa_name, 10, "pa_0x%x", tfa98xx->i2c->addr);\n'
+        '\tpr_info("%s: pa_name=%s\\n", __func__, pa_name);\n'
+        '\tproc_create_data((const char*)pa_name, S_IRUGO, fpga_audio_pa_proc_dir,\n'
+        '\t\t\t\t&tfa98xx_i2c_test_fops, tfa98xx->i2c);\n'
+        '\n'
+        '\treturn 0;\n'
+        '}\n',
+        'static DEFINE_MUTEX(fpga_audio_pa_proc_lock);\n'
+        'static struct proc_dir_entry *fpga_audio_pa_proc_dir = NULL;\n'
+        'static int tfa98xx_proc_init(struct tfa98xx *tfa98xx)\n'
+        '{\n'
+        '\tconst char *proc_path = "audio_pa_i2c_aging";\n'
+        '\tchar pa_name[24] = {0};\n'
+        '\n'
+        '\tpr_info("%s: enter\\n", __func__);\n'
+        '\n'
+        '\tmutex_lock(&fpga_audio_pa_proc_lock);\n'
+        '\tif (fpga_audio_pa_proc_dir == NULL)\n'
+        '\t\tfpga_audio_pa_proc_dir = proc_mkdir(proc_path, NULL);\n'
+        '\tmutex_unlock(&fpga_audio_pa_proc_lock);\n'
+        '\tif (!fpga_audio_pa_proc_dir)\n'
+        '\t\treturn -ENOMEM;\n'
+        '\n'
+        '\tsnprintf(pa_name, sizeof(pa_name), "pa_%d_0x%x",\n'
+        '\t\t tfa98xx->i2c->adapter->nr, tfa98xx->i2c->addr);\n'
+        '\tpr_info("%s: pa_name=%s\\n", __func__, pa_name);\n'
+        '\tproc_create_data((const char *)pa_name, S_IRUGO, fpga_audio_pa_proc_dir,\n'
+        '\t\t\t\t&tfa98xx_i2c_test_fops, tfa98xx->i2c);\n'
+        '\n'
+        '\treturn 0;\n'
+        '}\n',
+        'fpga_audio_pa_proc_lock',
+    ),
+    # An unplugged UFCS policy engine can sleep indefinitely between handshakes.
+    # TASK_IDLE still works with wake_up(), and kthread_stop must end this wait.
+    (
+        "vendor/oplus/kernel/charger/**/v2/ufcs/ufcs_policy_engine.c",
+        "\t\twait_event(class->sm_wq, class->sm_task_wakeup);\n"
+        "\t\tclass->sm_task_wakeup = false;\n",
+        "\t\twait_event_idle(class->sm_wq, kthread_should_stop() ||\n"
+        "\t\t\t\tREAD_ONCE(class->sm_task_wakeup));\n"
+        "\t\tif (kthread_should_stop())\n"
+        "\t\t\tbreak;\n"
+        "\t\tWRITE_ONCE(class->sm_task_wakeup, false);\n",
+        "wait_event_idle(class->sm_wq, kthread_should_stop() ||",
+    ),
+    *[
+        (
+            "vendor/oplus/kernel/charger/**/v2/ufcs/ufcs_intf.c",
+            f"\tclass->sm_task_wakeup = {value};\n",
+            f"\tWRITE_ONCE(class->sm_task_wakeup, {value});\n",
+            f"WRITE_ONCE(class->sm_task_wakeup, {value});",
+        )
+        for value in ("true", "false")
+    ],
+    # A successful zero-cycle reading is valid. Keep the vendor's handling of
+    # missing cells in a dual-gauge pack, and report genuine errors separately.
+    (
+        "vendor/oplus/kernel/charger/**/v2/mms/oplus_mms_gauge.c",
+        '\tif ((rc < 0) || (main_cc <= 0)) {\n'
+        '\t\tchg_err("get battery cc error, rc=%d\\n", rc);\n',
+        '\tif (rc < 0 || main_cc < 0) {\n'
+        '\t\tchg_err("get battery cc error, rc=%d cc=%d\\n", rc, main_cc);\n',
+        'if (rc < 0 || main_cc < 0)',
+    ),
+    (
+        "vendor/oplus/kernel/charger/**/v2/mms/oplus_mms_gauge.c",
+        '\t\tif ((rc < 0) || (sub_cc <= 0)) {\n'
+        '\t\t\tchg_err("get sub battery cc error, rc=%d\\n", rc);\n',
+        '\t\tif (rc < 0 || sub_cc < 0)\n'
+        '\t\t\tchg_err("get sub battery cc error, rc=%d cc=%d\\n", rc, sub_cc);\n'
+        '\t\tif (rc < 0 || sub_cc <= 0) {\n',
+        'if (rc < 0 || sub_cc < 0)',
+    ),
     # the charger's plc made /proc/charger/plc at probe with proc_mkdir("charger/plc", NULL), while
     # /proc/charger is oplus_chg_comm.c's. On 6.18 plc probes first: __xlate_proc_name warned "name
     # 'charger/plc'" and the entry was not made anyway. Without /proc/charger it now logs a line and

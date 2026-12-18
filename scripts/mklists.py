@@ -72,7 +72,14 @@ def main(argv):
     bringup = {canon(l) for l in open(bh) if l.strip() and not l.startswith("#")} if os.path.isfile(bh) else set()
     held_full = (new & bringup) if not hold else set()
     late_names = set(LATE) | new
-    have = {canon(f): f for f in os.listdir(rd) if f.endswith(".ko")}
+    have = {}
+    for f in sorted(os.listdir(rd)):
+        if not f.endswith(".ko"):
+            continue
+        key = canon(f)
+        if key in have:
+            sys.exit(f"mklists: ambiguous module name {key}: {have[key]} and {f}")
+        have[key] = f
     blocked = {canon(line.split()[1]) for line in read_list(f"{stock}/modules.blocklist")
                if line.startswith("blocklist ")}
     deps = {}

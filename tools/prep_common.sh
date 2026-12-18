@@ -279,6 +279,122 @@ PY
 	echo "selinux: non-module kernel_load checks bypassed for 6.6-era sepolicy"
 fi
 
+# HMBird II SELinux compatibility rules for 6.6-era vendor sepolicy (e.g. ColorOS 16 on OPD2413):
+# vendor_sepolicy lacks hal_gameopt_oplus_aidl -> bpfloader / oplus_hmbird_proc rules needed by
+# BpfControl::getBpfStatus(), and kernel -> property_socket / opluscvt_socket / cpufreq rules
+# needed for built-in 6.18 oplusHmbirdBpfManager auto-start and game_pid auto-attach.
+SS=$C/security/selinux/ss/services.c
+if ! grep -q 'selinux_k618_patch_hmbird' $SS; then
+	python3 -I - "$SS" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+anchor = """int security_load_policy(void *data, size_t len,
+\t\t\t struct selinux_load_state *load_state)"""
+helper = """static void selinux_k618_allow(struct policydb *p, const char *src,
+\t\t\t       const char *tgt, const char *cls,
+\t\t\t       const char *const *perms)
+{
+\tstruct type_datum *st, *tt;
+\tstruct class_datum *cd;
+\tstruct perm_datum *pd;
+\tstruct avtab_key key;
+\tstruct avtab_datum datum;
+\tstruct avtab_node *node;
+\tu32 mask = 0;
+\tint i;
+
+\tst = symtab_search(&p->p_types, src);
+\ttt = symtab_search(&p->p_types, tgt);
+\tcd = symtab_search(&p->p_classes, cls);
+\tif (!st || !tt || !cd)
+\t\treturn;
+
+\tfor (i = 0; perms[i]; i++) {
+\t\tpd = symtab_search(&cd->permissions, perms[i]);
+\t\tif (!pd && cd->comdatum)
+\t\t\tpd = symtab_search(&cd->comdatum->permissions, perms[i]);
+\t\tif (pd && pd->value >= 1 && pd->value <= 32)
+\t\t\tmask |= 1U << (pd->value - 1);
+\t}
+\tif (!mask)
+\t\treturn;
+
+\tmemset(&key, 0, sizeof(key));
+\tkey.source_type = st->value;
+\tkey.target_type = tt->value;
+\tkey.target_class = cd->value;
+\tkey.specified = AVTAB_ALLOWED;
+
+\tnode = avtab_search_node(&p->te_avtab, &key);
+\tif (node) {
+\t\tnode->datum.u.data |= mask;
+\t} else {
+\t\tdatum.u.data = mask;
+\t\tavtab_insert_nonunique(&p->te_avtab, &key, &datum);
+\t}
+}
+
+static void selinux_k618_patch_hmbird(struct policydb *p)
+{
+\tstatic const char *const dir_r[] = { "search", "read", "open", "getattr", NULL };
+\tstatic const char *const file_r[] = { "read", "open", "getattr", NULL };
+\tstatic const char *const file_rw[] = { "read", "write", "open", "getattr", NULL };
+\tstatic const char *const sock_w[] = { "write", NULL };
+\tstatic const char *const sock_rw[] = { "read", "write", NULL };
+\tstatic const char *const usock_cli[] = {
+\t\t"connectto", "read", "write", "getattr", "getopt", "setopt", NULL
+\t};
+\tstatic const char *const usock_rw[] = {
+\t\t"read", "write", "getattr", "getopt", "setopt", NULL
+\t};
+\tstatic const char *const prop_set[] = { "set", NULL };
+\tstatic const char *const proc_sig[] = { "signal", NULL };
+
+\tif (!symtab_search(&p->p_types, "oplus_hmbird_proc"))
+\t\treturn;
+
+\t/* ColorOS gameopt-service / oiface -> HMBird II */
+\tselinux_k618_allow(p, "hal_gameopt_oplus_aidl", "bpfloader", "dir", dir_r);
+\tselinux_k618_allow(p, "hal_gameopt_oplus_aidl", "bpfloader", "file", file_r);
+\tselinux_k618_allow(p, "hal_gameopt_oplus_aidl", "oplus_hmbird_proc", "dir", dir_r);
+\tselinux_k618_allow(p, "hal_gameopt_oplus_aidl", "oplus_hmbird_proc", "file", file_rw);
+\tselinux_k618_allow(p, "oiface", "bpfloader", "unix_stream_socket", usock_cli);
+\tselinux_k618_allow(p, "bpfloader", "oiface", "unix_stream_socket", usock_rw);
+\tselinux_k618_allow(p, "bpfloader", "hal_gameopt_oplus_aidl", "process", proc_sig);
+
+\t/* Kernel built-in HMBird II boot-start (ctl.start) and game_pid auto-attach */
+\tselinux_k618_allow(p, "kernel", "property_socket", "sock_file", sock_w);
+\tselinux_k618_allow(p, "kernel", "init", "unix_stream_socket", usock_cli);
+\tselinux_k618_allow(p, "kernel", "ctl_start_prop", "property_service", prop_set);
+\tselinux_k618_allow(p, "kernel", "opluscvt_socket", "sock_file", sock_rw);
+\tselinux_k618_allow(p, "kernel", "opluscvt_socket", "unix_stream_socket", usock_cli);
+\tselinux_k618_allow(p, "kernel", "bpfloader", "unix_stream_socket", usock_cli);
+\tselinux_k618_allow(p, "bpfloader", "kernel", "unix_stream_socket", usock_rw);
+\tselinux_k618_allow(p, "kernel", "proc", "file", file_r);
+\tselinux_k618_allow(p, "kernel", "sysfs_devices_system_cpu", "file", file_rw);
+
+\tpr_info("SELinux: k618 applied HMBird II compatibility rules\\n");
+}
+
+""" + anchor
+call_old = """\trc = policydb_read(&newpolicy->policydb, fp);
+\tif (rc)
+\t\tgoto err_sidtab;"""
+call_new = """\trc = policydb_read(&newpolicy->policydb, fp);
+\tif (rc)
+\t\tgoto err_sidtab;
+
+\tselinux_k618_patch_hmbird(&newpolicy->policydb);"""
+assert t.count(anchor) == 1, "security_load_policy anchor"
+assert t.count(call_old) == 1, "policydb_read call anchor"
+t = t.replace(anchor, helper, 1).replace(call_old, call_new, 1)
+open(p, "w").write(t)
+PY
+	grep -q 'selinux_k618_patch_hmbird' $SS || { echo "selinux hmbird rules: edit failed"; exit 1; }
+	echo "selinux: HMBird II policydb compatibility rules added"
+fi
+
 # vendor SMMU fault handlers on domains that already carry the DMA API's cookie. Only where the
 # handler shares the cookie's union (IOMMU_COOKIE_FAULT_HANDLER): android17-6.18-lts keeps it in
 # fields of its own and report_iommu_fault() calls it whenever one is set -- nothing to do there
@@ -1205,6 +1321,89 @@ for p in "$ROOT"/src/hmbird/patches/hmbird-ii/*.patch; do
 	git -C "$C" apply "$p"
 	echo "HMBird: $(basename "$p")"
 done
+
+# Distill base BTF (.BTF.base) for in-tree modules too, not only KBUILD_EXTMOD: build_bootimg.sh
+# relinks vmlinux with the initramfs layer and cmdline, which can shift vmlinux's BTF type count.
+# Without .BTF.base, in-tree modules like clk_scmi.ko keep stale split-BTF IDs after relink, causing
+# userspace libbpf (oplusHmbirdBpfManager) to abort module BTF scanning with -EINVAL before finding
+# oplus_bsp_sched_ext's kfuncs. resolve_btfids already gates --distill_base on obj->base_btf.
+BTF_MK=$C/scripts/Makefile.btf
+if ! grep -q 'op13: distill_base for all modules' "$BTF_MK"; then
+	python3 -I - "$BTF_MK" <<'PY2'
+import sys
+p = sys.argv[1]; t = open(p).read()
+old = "resolve-btfids-flags-$(if $(KBUILD_EXTMOD),y) += --distill_base\n"
+new = "# op13: distill_base for all modules (tools/prep_common.sh)\nresolve-btfids-flags-$(CONFIG_DEBUG_INFO_BTF_MODULES) += --distill_base\n"
+assert t.count(old) == 1, "Makefile.btf: distill_base anchor"
+open(p, "w").write(t.replace(old, new, 1))
+PY2
+	echo "BTF: --distill_base enabled for all modules"
+fi
+
+# 6.12 sched_ext kfunc compatibility aliases for ColorOS 16 HMBird II BPF objects (libhmbird_v1/v2.so):
+# Linux 6.13 renamed scx_bpf_dispatch() -> scx_bpf_dsq_insert() and scx_bpf_consume() ->
+# scx_bpf_dsq_move_to_local() with identical signatures and semantics. Keep thin __bpf_kfunc aliases
+# in the same BTF kfunc sets so prebuilt 6.12-ABI HMBird BPF skeletons load on 6.18.
+SCX_EXT=$C/kernel/sched/ext.c
+if ! grep -q 'op13: 6.12 sched_ext kfunc aliases' "$SCX_EXT"; then
+	python3 -I - "$SCX_EXT" <<'PY2'
+import sys
+p = sys.argv[1]; t = open(p).read()
+def edit(old, new, label):
+	global t
+	assert t.count(old) == 1, f"ext.c: {label} anchor"
+	t = t.replace(old, new, 1)
+
+edit(
+"""__bpf_kfunc_end_defs();
+
+BTF_KFUNCS_START(scx_kfunc_ids_enqueue_dispatch)
+BTF_ID_FLAGS(func, scx_bpf_dsq_insert, KF_RCU)
+BTF_ID_FLAGS(func, scx_bpf_dsq_insert_vtime, KF_RCU)
+BTF_KFUNCS_END(scx_kfunc_ids_enqueue_dispatch)""",
+"""/* op13: 6.12 sched_ext kfunc aliases (tools/prep_common.sh) */
+__bpf_kfunc void scx_bpf_dispatch(struct task_struct *p, u64 dsq_id, u64 slice,
+				  u64 enq_flags)
+{
+	scx_bpf_dsq_insert(p, dsq_id, slice, enq_flags);
+}
+
+__bpf_kfunc_end_defs();
+
+BTF_KFUNCS_START(scx_kfunc_ids_enqueue_dispatch)
+BTF_ID_FLAGS(func, scx_bpf_dsq_insert, KF_RCU)
+BTF_ID_FLAGS(func, scx_bpf_dsq_insert_vtime, KF_RCU)
+BTF_ID_FLAGS(func, scx_bpf_dispatch, KF_RCU)
+BTF_KFUNCS_END(scx_kfunc_ids_enqueue_dispatch)""",
+"scx_bpf_dispatch",
+)
+
+edit(
+"""__bpf_kfunc_end_defs();
+
+BTF_KFUNCS_START(scx_kfunc_ids_dispatch)
+BTF_ID_FLAGS(func, scx_bpf_dispatch_nr_slots)
+BTF_ID_FLAGS(func, scx_bpf_dispatch_cancel)
+BTF_ID_FLAGS(func, scx_bpf_dsq_move_to_local)""",
+"""__bpf_kfunc bool scx_bpf_consume(u64 dsq_id)
+{
+	return scx_bpf_dsq_move_to_local(dsq_id);
+}
+
+__bpf_kfunc_end_defs();
+
+BTF_KFUNCS_START(scx_kfunc_ids_dispatch)
+BTF_ID_FLAGS(func, scx_bpf_dispatch_nr_slots)
+BTF_ID_FLAGS(func, scx_bpf_dispatch_cancel)
+BTF_ID_FLAGS(func, scx_bpf_dsq_move_to_local)
+BTF_ID_FLAGS(func, scx_bpf_consume)""",
+"scx_bpf_consume",
+)
+
+open(p, "w").write(t)
+PY2
+	echo "sched_ext: 6.12 kfunc aliases (scx_bpf_dispatch, scx_bpf_consume) added"
+fi
 
 # the performance tuning (above)
 [ "$PERF" = 1 ] && python3 -I "$ROOT/tools/perf_tune.py" "$C" "$ROOT/perf"

@@ -8,3 +8,4 @@
 *.img
 __pycache__/
 /vendor/
+/.ccache

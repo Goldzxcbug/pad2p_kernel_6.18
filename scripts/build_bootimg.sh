@@ -11,7 +11,8 @@
 # No OS version or patch level in the header: the stock boot.img has none (init_boot carries them),
 # and a different one would be a version change to the TEE.
 #
-# Output: out/boot/boot.img, plus what the lists left out in out/boot/*.txt.
+# Output: out/boot/boot-full.img, matching symbols in out/boot/full, and
+# optionally boot.img (BUILD_MINIMAL_BOOT=1).
 set -e
 . "$(dirname "$0")/env.sh"
 B=$ROOT/out/boot
@@ -47,7 +48,11 @@ echo "build_bootimg: logger $([ "$LOGGER" = 1 ] && echo on || echo off)"
 # that only looks testable
 [ -f "$S/Module.symvers" ] && [ "$(find "$S" -name '*.ko' | wc -l)" -ge 50 ] \
 	|| { echo "build_bootimg: the SoC modules are missing (see the SoC build): no image"; exit 1; }
-rm -rf "$B" && mkdir -p "$T/rd/lib/modules" "$T/mods/lib/modules/$REL/kernel" "$B/helpers"
+# Rebuild only generated files. Keep local partition backups, diagnostic logs
+# and the content-verified AVB tool cache across rebuilds.
+rm -rf "$T" "$B"/{helpers,full,ak3-stage}
+rm -f "$B"/{boot-full.img,boot.img,diag-nolayer.img,boot.img.avb.txt,boot-full.img.avb.txt,AnyKernel3-pad2p.zip,vendor-dropped.txt}
+mkdir -p "$T/rd/lib/modules" "$T/mods/lib/modules/$REL/kernel" "$B/helpers"
 
 # the batch loader (a module) and its helper (a static program: the first-stage ramdisk has no libc)
 # (not the reference's k618_probe, which writes the log onto the rawdump partition: no image writes
@@ -82,7 +87,9 @@ done
 # internals), and the OnePlus 15's carries 6.12 copies of the slab allocator's structures (which 6.18
 # changed: sheaves, barn) and hooks kmalloc_slab when it loads (kmalloc_debug=1): slab corruption.
 # Nothing depends on it (walunt236/op13_kernel_6.18, 53d169b)
-DROP="qcom-dload-mode governor_msm_adreno_tz governor_gpubw_mon qcom_dynamic_ramoops $(mods_drop)"
+# Both PM8008 drivers have the same internal module name. Keep the QPNP
+# qcom_pm8008-regulator.ko specified in OPD2413's vendor_dlkm.load.
+DROP="qcom-pm8008-regulator qcom-dload-mode governor_msm_adreno_tz governor_gpubw_mon qcom_dynamic_ramoops $(mods_drop)"
 for d in $DROP; do rm -f "$K/$d.ko"; done
 # modules the boot cannot do without: a techpack that failed to link leaves them out without stopping
 # its build (test-26 lost securemsm and msm_drm that way, and with them KeyMint and the display);
@@ -155,7 +162,7 @@ for try in 1 2 3 4; do
 done
 
 # CRC filtering can remove modules that built successfully. Check the final tablet layer.
-for m in qca_cld3_peach_v2 oplus_bsp_pogo_keyboard oplus_bsp_mm_osvelte; do
+for m in qca_cld3_peach_v2 oplus_bsp_pogo_keyboard oplus_bsp_mm_osvelte qcom_pm8008-regulator; do
 	[ -s "$K/$m.ko" ] || { echo "build_bootimg: missing OPD2413 driver $m.ko"; exit 1; }
 done
 
@@ -165,6 +172,51 @@ done
 cp -a "$T/rd" "$T/rd-full"
 mkdir -p "$B/full"
 python3 -I "$ROOT/scripts/mklists.py" "$T/rd-full/lib/modules" "$ST" "$B/full" "$NEW"
+# Stripping and signing change file hashes but preserve the ELF build ID.
+# Record which compiled modules actually made the final CRC-checked layer.
+build_id() { llvm-readelf -n "$1" | awk '/Build ID:/ {print $3}'; }
+for src in "$S/coresight-funnel.ko" "$ROOT/out/vendormods/"{oplus_chg_v2,ufcs_class,qca_cld3_peach_v2,oplus_bsp_pogo_keyboard,oplus_bsp_mm_osvelte,oplus_audio_aw882xx}.ko \
+	"$ROOT/out/waltmods/oplus_bsp_sched_ext.ko"; do
+	mod=$(basename "$src")
+	id=$(build_id "$src")
+	[ -n "$id" ] && [ "$id" = "$(build_id "$T/rd-full/lib/modules/$mod")" ] \
+		|| { echo "build_bootimg: $mod missing or mismatched in boot-full" >&2; exit 1; }
+	printf '%s\t%s\n' "$id" "$(realpath --relative-to="$ROOT" "$src")"
+done > "$B/full/module-build-ids.tsv"
+
+# Every module carrying split .BTF in boot-full must also carry .BTF.base so the kernel relocates
+# its split BTF cleanly against the relinked vmlinux (otherwise libbpf aborts scanning module BTFs).
+if grep -q '^CONFIG_DEBUG_INFO_BTF_MODULES=y' "$O/.config"; then
+	python3 -I - "$T/rd-full/lib/modules" <<'PY'
+import os, struct, sys
+
+def has_sections(path):
+    data = open(path, "rb").read()
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
+    shstr_off = struct.unpack_from("<Q", data, e_shoff + e_shstrndx * e_shentsize + 24)[0]
+    names = set()
+    for i in range(e_shnum):
+        sh_name = struct.unpack_from("<I", data, e_shoff + i * e_shentsize)[0]
+        end = data.index(b"\0", shstr_off + sh_name)
+        names.add(data[shstr_off + sh_name:end])
+    return b".BTF" in names, b".BTF.base" in names
+
+missing = []
+btf_cnt = 0
+for f in sorted(os.listdir(sys.argv[1])):
+    if not f.endswith(".ko"):
+        continue
+    has_btf, has_base = has_sections(os.path.join(sys.argv[1], f))
+    if has_btf:
+        btf_cnt += 1
+        if not has_base:
+            missing.append(f)
+if missing:
+    sys.exit(f"build_bootimg: {len(missing)} modules have .BTF without .BTF.base: {', '.join(missing[:10])}")
+print(f"build_bootimg: BTF.base check passed ({btf_cnt} modules)")
+PY
+fi
 
 # the layer, built into the kernel: INITRAMFS_SOURCE set and the Image relinked (INITRAMFS_FORCE
 # stays off, or the phone's own ramdisks would not be unpacked at all)
@@ -249,6 +301,21 @@ avb_footer() {	# avb_footer <image>
 }
 relink "$B/initramfs-full.cpio" "$B/boot-full.img"
 avb_footer "$B/boot-full.img"
+# A minimal relink replaces vmlinux and the restore below changes .config.
+# Preserve the full image's symbol file and build inputs while they match.
+cp "$O/vmlinux.unstripped" "$B/full/vmlinux"
+cp "$O/.config" "$B/full/kernel.config"
+# prep_common.sh adjusts the copy exposed through /proc/config.gz for VINTF.
+cp "$O/kernel/config_data.gz" "$B/full/config.gz"
+cp "$B/relink.log" "$B/full/relink.log"
+cp "$B/crc.txt" "$B/full/crc.txt"
+build_id "$B/full/vmlinux" > "$B/full/build-id.txt"
+test -s "$B/full/build-id.txt"
+(
+	cd "$B"
+	sha256sum boot-full.img full/vmlinux full/kernel.config full/config.gz full/build-id.txt \
+		full/module-build-ids.tsv Module.symvers.before full/crc.txt > full/SHA256SUMS
+)
 if [ "${BUILD_MINIMAL_BOOT:-0}" = 1 ]; then
 	relink "$B/initramfs.cpio" "$B/boot.img"
 	avb_footer "$B/boot.img"

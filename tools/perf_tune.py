@@ -93,6 +93,15 @@ def codegen():
         sys.exit("perf_tune: the compiler refuses the Oryon tuning flags (LLVM 22 needed)")
     polly = POLLY if clang_takes("-O3", *POLLY.split()) else ""
     if not polly:
+        # Some distributions package Polly as a separate LLVM pass plugin.
+        resource = subprocess.check_output(["clang", "-print-resource-dir"], text=True).strip()
+        plugin = os.path.realpath(os.path.join(resource, "../../LLVMPolly.so"))
+        flag = f"-fpass-plugin={plugin}"
+        if os.path.isfile(plugin) and clang_takes("-O3", flag, *POLLY.split()):
+            polly = f"{flag} {POLLY}"
+    if polly:
+        print(f"perf_tune: Polly enabled: {polly}")
+    else:
         print("perf_tune: the compiler has no Polly: its loop optimisations left out")
     # arch/arm64/Makefile: for the kernel and every module built against it
     edit("arch/arm64/Makefile", "CC_FLAGS_NO_FPU\t:= -mgeneral-regs-only\n",
@@ -126,14 +135,23 @@ def codegen():
     mark = "# op13 perf: -O3 (tools/perf_tune.py)\n"
     for d in sorted(set(o3) | set(whole)):
         rel = f"{d}/Makefile"
-        if mark in read(rel):
+        t = read(rel)
+        if mark in t:
+            # Refresh only our generated flags when switching toolchains.
+            if d in ("lib/zstd", "lib/crc", "lib/crypto"):
+                before, _, after = t.partition(mark)
+                updated, count = re.subn(r"^ccflags-y \+= " + re.escape(O3) + r".*$",
+                                         f"ccflags-y += {whole[d].strip()}", after, flags=re.M)
+                if count != 1:
+                    sys.exit(f"perf_tune: unexpected generated flags in {rel}")
+                if updated != after:
+                    write(rel, before + mark + updated)
             continue
         for o in o3.get(d, []):
             path(f"{d}/{o}.c")
         lines = [f"CFLAGS_{o}.o += {O3}" for o in o3.get(d, [])]
         if d in whole:
             lines.append(f"ccflags-y += {whole[d].strip()}")
-        t = read(rel)
         write(rel, t + ("" if t.endswith("\n") else "\n") + mark + "\n".join(lines) + "\n")
     # lib/lz4 has its own -O3
     edit("lib/lz4/Makefile", "ccflags-y += -O3\n", f"ccflags-y += {O3}\n")

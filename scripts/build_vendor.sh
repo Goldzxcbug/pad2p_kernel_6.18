@@ -528,7 +528,12 @@ FIXES
 [ -z "$fixbad" ] || { echo "build_vendor: a OnePlus 13 driver fix did not land (above)"; exit 1; }
 echo "build_vendor: fix check: the OnePlus 13 tree has its driver fixes"
 if [ -d "$ROOT/src/touch-drivers" ]; then
-	cp -r "$ROOT/src/touch-drivers" "$P1/tree/vendor/qcom/opensource/touch-drivers" && rm -rf "$P1/tree/vendor/qcom/opensource/touch-drivers/.git"
+	# The source may be a symlink to a shared checkout. Always populate a
+	# private directory before applying fixes and generating Kbuild files.
+	touch_tree="$P1/tree/vendor/qcom/opensource/touch-drivers"
+	mkdir "$touch_tree"
+	(set -o pipefail
+	 tar -C "$ROOT/src/touch-drivers" --exclude=./.git -cf - . | tar -C "$touch_tree" -xf -)
 	BZL_MACROS=$ROOT/src/mods8750/kernel_platform/oplus/bazel python3 -I "$ROOT/scripts/bzl_eval.py" "$P1/tree" \
 		"$P1/touch.json" vendor/qcom/opensource/touch-drivers
 	python3 -I - "$P1/modules.json" "$P1/touch.json" <<'PY'

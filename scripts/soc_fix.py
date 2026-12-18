@@ -16,6 +16,79 @@ FROM_KERNEL = [
 
 # (file, old, new)
 EDITS = [
+    # Like ACK 6.18 coresight_get_enable_clocks(), leave the PrimeCell bus clock
+    # to AMBA. Only platform funnels own apb_pclk. Keep the optional ATCLK
+    # independent and unwind it if probe or runtime resume fails.
+    ("drivers/hwtracing/coresight/coresight-funnel.c",
+     "\tdrvdata->pclk = coresight_get_enable_apb_pclk(dev);\n"
+     "\tif (IS_ERR(drvdata->pclk))\n"
+     "\t\treturn -ENODEV;\n",
+     "\t/* AMBA owns apb_pclk from probe through runtime PM and remove. */\n"
+     "\tif (!dev_is_amba(dev)) {\n"
+     "\t\tdrvdata->pclk = coresight_get_enable_apb_pclk(dev);\n"
+     "\t\tif (IS_ERR(drvdata->pclk)) {\n"
+     "\t\t\tret = PTR_ERR(drvdata->pclk);\n"
+     "\t\t\tgoto out_disable_clk;\n"
+     "\t\t}\n"
+     "\t}\n"),
+    ("drivers/hwtracing/coresight/coresight-funnel.c",
+     "\tif (ret && !IS_ERR_OR_NULL(drvdata->pclk))\n"
+     "\t\tclk_disable_unprepare(drvdata->pclk);\n",
+     "\tif (ret && !IS_ERR_OR_NULL(drvdata->pclk)) {\n"
+     "\t\tclk_disable_unprepare(drvdata->pclk);\n"
+     "\t\tclk_put(drvdata->pclk);\n"
+     "\t}\n"),
+    ("drivers/hwtracing/coresight/coresight-funnel.c",
+     "\tstruct funnel_drvdata *drvdata = dev_get_drvdata(dev);\n\n"
+     "\tif (drvdata && !IS_ERR(drvdata->atclk))\n"
+     "\t\tclk_prepare_enable(drvdata->atclk);\n\n"
+     "\tif (drvdata && !IS_ERR_OR_NULL(drvdata->pclk))\n"
+     "\t\tclk_prepare_enable(drvdata->pclk);\n"
+     "\treturn 0;\n",
+     "\tstruct funnel_drvdata *drvdata = dev_get_drvdata(dev);\n"
+     "\tint ret;\n\n"
+     "\tif (!drvdata)\n"
+     "\t\treturn 0;\n"
+     "\tret = clk_prepare_enable(drvdata->pclk);\n"
+     "\tif (ret || IS_ERR(drvdata->atclk))\n"
+     "\t\treturn ret;\n"
+     "\tret = clk_prepare_enable(drvdata->atclk);\n"
+     "\tif (ret)\n"
+     "\t\tclk_disable_unprepare(drvdata->pclk);\n"
+     "\treturn ret;\n"),
+    # GPU CoreSight consumers can veto direct-complete on their supplier.
+    # With only runtime callbacks 6.18 treats the funnel as no_pm_callbacks,
+    # allowing smart suspend to mark it active without a matching clock enable.
+    ("drivers/hwtracing/coresight/coresight-funnel.c",
+     "static const struct dev_pm_ops funnel_dev_pm_ops = {\n",
+     "#ifdef CONFIG_PM_SLEEP\n"
+     "static int funnel_prepare(struct device *dev)\n"
+     "{\n"
+     "\t/* Allow direct-complete, but preserve the runtime state if a\n"
+     "\t * consumer needs system resume. Only runtime PM gates the clocks.\n"
+     "\t */\n"
+     "\treturn pm_runtime_suspended(dev);\n"
+     "}\n"
+     "#endif\n\n"
+     "static const struct dev_pm_ops funnel_dev_pm_ops = {\n"
+     "#ifdef CONFIG_PM_SLEEP\n"
+     "\t.prepare = funnel_prepare,\n"
+     "#endif\n"),
+    # Probe already unwound both clocks. Do not queue runtime suspend with
+    # stale driver data and a released pclk on the platform error path.
+    ("drivers/hwtracing/coresight/coresight-funnel.c",
+     "\tret = funnel_probe(&pdev->dev, res);\n"
+     "\tpm_runtime_put(&pdev->dev);\n"
+     "\tif (ret)\n"
+     "\t\tpm_runtime_disable(&pdev->dev);\n",
+     "\tret = funnel_probe(&pdev->dev, res);\n"
+     "\tif (ret) {\n"
+     "\t\tpm_runtime_disable(&pdev->dev);\n"
+     "\t\tpm_runtime_set_suspended(&pdev->dev);\n"
+     "\t\tpm_runtime_put_noidle(&pdev->dev);\n"
+     "\t} else {\n"
+     "\t\tpm_runtime_put(&pdev->dev);\n"
+     "\t}\n"),
     # the OnePlus 13's alert slider (oplus_bsp_tri_key) registers as TRI_STATE_KEY_FOR_SEC too, a
     # client the OnePlus 13's own 6.6 header has after POGOPIN and the SM8850 one does not. Every user
     # of the enum (SoC, techpacks, OnePlus modules) is built from this header, so it is added here

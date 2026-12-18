@@ -11,10 +11,20 @@ J=${JOBS:-$(nproc)}
 # out without an error (walunt236/op13_kernel_6.18, 2ee7f34)
 export LC_ALL=C.UTF-8
 
-# the compiler: Google's clang-r584948c (22.0.1) when scripts/get_clang.sh fetched it, else LLVM 22
+# the compiler: Google's clang-r584948c (22.0.1) or a local LLVM 22 in toolchain/, else LLVM 22
 # from apt.llvm.org (what CI installs), else whatever clang is on PATH
-for CLANG_DIR in "$ROOT/toolchain/clang-r584948c/bin" /usr/lib/llvm-22/bin; do
-	[ -x "$CLANG_DIR/clang" ] && { PATH=$CLANG_DIR:$PATH; break; }
+for CLANG_DIR in "$ROOT/toolchain/clang-r584948c/bin" "$ROOT/toolchain/llvm-22.1.8/bin" /usr/lib/llvm-22/bin; do
+	if [ -x "$CLANG_DIR/clang" ]; then
+		PATH=$CLANG_DIR:$PATH
+		if [ -z "${LIBCLANG_PATH:-}" ] && [ -d "${CLANG_DIR%/bin}/lib" ]; then
+			export LIBCLANG_PATH="${CLANG_DIR%/bin}/lib"
+		fi
+		break
+	fi
+done
+# optional local CI-aligned host tools (pahole 1.30, bindgen 0.72.1) and pinned Rust 1.91.1
+for TOOL_DIR in "$ROOT/toolchain/host-tools/bin" "$ROOT/toolchain/rust-1.91.1/bin"; do
+	[ -d "$TOOL_DIR" ] && PATH=$TOOL_DIR:$PATH
 done
 # ccache in front of clang only (as `clang` on PATH: ccache finds the real one behind it)
 if [ "${USE_CCACHE:-1}" = 1 ] && command -v ccache > /dev/null; then
