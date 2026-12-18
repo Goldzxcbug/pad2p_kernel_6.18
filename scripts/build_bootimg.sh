@@ -82,7 +82,8 @@ done
 # internals), and the OnePlus 15's carries 6.12 copies of the slab allocator's structures (which 6.18
 # changed: sheaves, barn) and hooks kmalloc_slab when it loads (kmalloc_debug=1): slab corruption.
 # Nothing depends on it (walunt236/op13_kernel_6.18, 53d169b)
-for d in qcom-dload-mode governor_msm_adreno_tz governor_gpubw_mon qcom_dynamic_ramoops oplus_bsp_memleak_detect; do rm -f "$K/$d.ko"; done
+DROP="qcom-dload-mode governor_msm_adreno_tz governor_gpubw_mon qcom_dynamic_ramoops $(mods_drop)"
+for d in $DROP; do rm -f "$K/$d.ko"; done
 # modules the boot cannot do without: a techpack that failed to link leaves them out without stopping
 # its build (test-26 lost securemsm and msm_drm that way, and with them KeyMint and the display);
 # dwc3-msm and usb_f_gsi: USB, adb
@@ -93,6 +94,8 @@ done
 vendor_n=$(ls "$K" | wc -l)
 canon() { basename "$1" .ko | tr '-' '_'; }
 declare -A HAVE
+# Do not reintroduce excluded modules via modules_install.
+for d in $DROP; do HAVE[${d//-/_}]=1; done
 for f in "$K"/*.ko; do HAVE[$(canon "$f")]=1; done
 gki_n=0
 while read -r f; do
@@ -149,6 +152,11 @@ for try in 1 2 3 4; do
 	echo "build_bootimg: new drivers left out for their symbol versions:$drop" | tee -a "$B/vendor-dropped.txt"
 	for d in $drop; do rm -f "$K/$d.ko"; done
 	[ $try = 4 ] && { echo "build_bootimg: symbol versions still differ: no image"; exit 1; }
+done
+
+# CRC filtering can remove modules that built successfully. Check the final tablet layer.
+for m in qca_cld3_peach_v2 oplus_bsp_pogo_keyboard oplus_bsp_mm_osvelte; do
+	[ -s "$K/$m.ko" ] || { echo "build_bootimg: missing OPD2413 driver $m.ko"; exit 1; }
 done
 
 # boot-full.img: boot.img's layer with every driver build_vendor.sh brought over loaded too -- at the

@@ -62,24 +62,30 @@ $C/scripts/config --file "$O/.config" $args -d STATIC_USERMODEHELPER \
 	-e RUST -e GENDWARFKSYMS -d MODULE_SIG_SHA1 -e MODULE_SIG_SHA256 --set-val LOG_BUF_SHIFT 18 \
 	--set-val IP_SET_MAX 65534 \
 	-d HWMON -d CORESIGHT -e PID_IN_CONTEXTIDR -e CMDLINE_EXTEND \
-	-e USB_CONFIGFS_RNDIS \
+	-e USB_CONFIGFS_RNDIS -e NOMOUNT -e FGETPRIORITY \
 	--set-str LOCALVERSION "$KNAME" -d LOCALVERSION_AUTO
-# The performance tuning's configuration (perf/gki.conf, OP13_PERF=1, the default): module BTF off
-# among it, so MODULE_ALLOW_BTF_MISMATCH is not checked then
+# The performance tuning's configuration (perf/gki.conf, OP13_PERF=1, the default)
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PERF=${OP13_PERF:-1}
+# memcomp (OP13_MEMCOMP=1, perf/memcomp): no zram, so perf/gki.conf's zram switches cannot take: set
+# and checked without them, and perf/memcomp/gki.conf after it
+PCONF=$ROOT/perf/gki.conf
+if [ "${OP13_MEMCOMP:-0}" = 1 ]; then
+	[ "$PERF" = 1 ] || { echo "config_gki: memcomp comes with the performance tuning (OP13_PERF=1)"; exit 1; }
+	PCONF=$O/../perf-gki.memcomp.conf
+	{ grep -vE '^[[:space:]]*-[-a-z]+[[:space:]]+ZRAM_' "$ROOT/perf/gki.conf"; cat "$ROOT/perf/memcomp/gki.conf"; } > "$PCONF"
+fi
 PERF_SW=
-[ "$PERF" = 1 ] && PERF_SW=$(grep -vE '^[[:space:]]*(#|$)' "$ROOT/perf/gki.conf" | tr '\n' ' ')
+[ "$PERF" = 1 ] && PERF_SW=$(grep -vE '^[[:space:]]*(#|$)' "$PCONF" | tr '\n' ' ')
 [ -n "$PERF_SW" ] && $C/scripts/config --file "$O/.config" $PERF_SW
 $M olddefconfig >> "$O/../gki-config.log" 2>&1
-CHECK="MEMCG_V1 RUST ASHMEM MODVERSIONS GENDWARFKSYMS DEBUG_INFO_DWARF5 DEBUG_INFO_BTF MODULE_ALLOW_BTF_MISMATCH MODULE_SIG_SHA256 CMDLINE_EXTEND USB_CONFIGFS_RNDIS USB_F_RNDIS $CONTAINER_OPTS"
-[ "$PERF" = 1 ] && CHECK=$(echo " $CHECK " | sed -e 's/ MODULE_ALLOW_BTF_MISMATCH / /')
+CHECK="MEMCG_V1 RUST ASHMEM MODVERSIONS GENDWARFKSYMS DEBUG_INFO_DWARF5 DEBUG_INFO_BTF MODULE_ALLOW_BTF_MISMATCH MODULE_SIG_SHA256 CMDLINE_EXTEND NOMOUNT FGETPRIORITY USB_CONFIGFS_RNDIS USB_F_RNDIS $CONTAINER_OPTS"
 for c in $CHECK; do
 	grep -q "^CONFIG_$c=y" "$O/.config" || { echo "config_gki: CONFIG_$c did not take"; exit 1; }
 done
 if [ "$PERF" = 1 ]; then
 	# every switch that did not take, then stop
-	bad=$(grep -vE '^[[:space:]]*(#|$)' "$ROOT/perf/gki.conf" | while read -r op name val; do
+	bad=$(grep -vE '^[[:space:]]*(#|$)' "$PCONF" | while read -r op name val; do
 		case "$op" in
 		-e) grep -q "^CONFIG_$name=y" "$O/.config" ;;
 		-d) ! grep -qE "^CONFIG_$name=[ym]" "$O/.config" ;;
@@ -102,4 +108,4 @@ for c in HWMON CORESIGHT; do
 	grep -q "^# CONFIG_$c is not set" "$O/.config" || { echo "config_gki: CONFIG_$c still on"; exit 1; }
 done
 grep -q '^CONFIG_PID_IN_CONTEXTIDR=y' "$O/.config" || { echo "config_gki: CONFIG_PID_IN_CONTEXTIDR did not take"; exit 1; }
-echo "config_gki: ok ($(grep '^CONFIG_MODULE_SIG_HASH' "$O/.config")$([ "$PERF" = 1 ] && echo ", perf/gki.conf: $(grep -cvE '^[[:space:]]*(#|$)' "$ROOT/perf/gki.conf") switches"))"
+echo "config_gki: ok ($(grep '^CONFIG_MODULE_SIG_HASH' "$O/.config")$([ "$PERF" = 1 ] && echo ", perf/gki.conf: $(grep -cvE '^[[:space:]]*(#|$)' "$ROOT/perf/gki.conf") switches")$([ "${OP13_MEMCOMP:-0}" = 1 ] && echo ", memcomp"))"

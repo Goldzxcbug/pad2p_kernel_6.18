@@ -3,13 +3,17 @@
 tools/prep_common.sh with OP13_PERF=1 (its configuration: perf/gki.conf, tools/config_gki.sh).
 From walunt236/op13_kernel_6.18 (opt/apply_inject.py), on 6.18.67:
 
-- ADIOS (I/O scheduler) and BBRv3 (TCP congestion control), perf/patches
-- code generation for the OnePlus 13's Oryon cores (-mtune=oryon-1, armv8.6-a), -O3 on the hot
+- ADIOS (I/O scheduler) and BBRv3 (TCP congestion control), and later kernels' fast paths backported
+  to 6.18.67 (folio_zero_user, CONT_PTE vmap, MGLRU, page freeing, pipe, poll, pid, namei, file locks,
+  bio cache, zs_free, AccECN), perf/patches and perf/backports
+- memcomp in place of zram (OP13_MEMCOMP=1; experimental), perf/memcomp
+- SLUB per-CPU sheaves for the hot caches, and Oryon as BBML2 without TLB conflict aborts
+- code generation for the OnePlus 13's Oryon cores (-mcpu=oryon-1), -O3 on the hot
   paths of the kernel and of 17 vendor modules, 16-byte function alignment, AutoFDO without
   machine-function splitting (not the fork's ThinLTO: GitHub's runner ran out of memory linking it)
 - LZ4 decompression with NEON (EROFS, zram), perf/lz4armv8.S
 - f2fs (background GC merged, ATGC, urgent GC every 50 ms, fsync threshold), dentry cache pressure,
-  DAMON reclaim age, NEXT_BUDDY/LB_MIN, a larger SELinux AVC cache
+  NEXT_BUDDY/LB_MIN, a larger SELinux AVC cache
 
 Each change is checked against its anchor (exactly one hit) and skipped once made. Idempotent."""
 
@@ -57,10 +61,12 @@ def clang_takes(*flags):
     return r.returncode == 0
 
 
-# ---- ADIOS and BBRv3 ----
-def patches():
-    for p in sorted(os.listdir(os.path.join(PERF, "patches"))):
-        pp = os.path.join(PERF, "patches", p)
+# ---- ADIOS and BBRv3 (perf/patches); later kernels' fast paths (perf/backports); memcomp ----
+def patches(d):
+    for p in sorted(os.listdir(os.path.join(PERF, d))):
+        if not p.endswith(".patch"):
+            continue
+        pp = os.path.join(PERF, d, p)
         git = ["git", "-C", C, "apply"]
         if subprocess.run(git + ["--reverse", "--check", pp], capture_output=True).returncode == 0:
             continue
@@ -77,11 +83,10 @@ O3 = "-O3 -mno-global-merge"	# LLVM's GlobalMerge at -O3 breaks the per-CPU vari
 
 
 def codegen():
-    tune = ("-mtune=oryon-1 -march=armv8.6-a+crc+lse+rcpc+rng+ssbs -fno-semantic-interposition "
-            "-fno-math-errno -falign-loops=32 -mllvm -enable-ext-tsp-block-placement=1 "
-            "-mllvm -inline-threshold=300 -mllvm -inlinehint-threshold=500 -mllvm -unroll-threshold=300 "
+    tune = ("-mcpu=oryon-1 -Xclang -target-feature -Xclang -spe -fno-semantic-interposition "
+            "-fno-math-errno -falign-loops=16 -mllvm -enable-ext-tsp-block-placement=1 "
             "-mllvm -partial-unrolling-threshold=16 -mllvm -enable-load-pre -mllvm -enable-constraint-elimination "
-            "-mllvm -align-all-nofallthru-blocks=5 -mllvm -enable-misched=true -mllvm -misched-postra=true "
+            "-mllvm -enable-misched=true -mllvm -misched-postra=true "
             "-mllvm -enable-aarch64-lsr-cost-opt -mllvm -enable-aarch64-or-like-select "
             "-mllvm -enable-loop-distribute -mllvm -vectorizer-min-trip-count=2")
     if not clang_takes(*tune.split()):
@@ -100,7 +105,8 @@ def codegen():
         "drivers/android": ["binder", "binder_alloc"],
         "kernel/sched": ["fair", "core"],
         "mm": ["slub", "page_alloc", "memory", "filemap", "memcontrol", "memcontrol-v1", "rmap",
-               "pgtable-generic", "vmscan", "vmstat", "mmap_lock", "swap", "vmalloc", "mprotect"],
+               "pgtable-generic", "vmscan", "vmstat", "mmap_lock", "swap", "vmalloc", "mprotect",
+               "vma", "mmap", "huge_memory", "madvise", "zsmalloc"],
         "fs/f2fs": ["data", "node", "file", "compress"],
         "fs": ["dcache", "namei", "file", "seq_file", "file_table", "read_write"],
         "net/core": ["dev", "skbuff"],
@@ -112,7 +118,7 @@ def codegen():
         "kernel": ["softirq", "workqueue", "seccomp"],
         "kernel/futex": ["core", "waitwake"],
         "arch/arm64/kernel": ["syscall", "ptrace"],
-        "arch/arm64/mm": ["fault"],
+        "arch/arm64/mm": ["fault", "contpte"],
         "net/ipv4/netfilter": ["ip_tables"],
     }
     whole = {"lib/zstd": f"{O3} {polly}", "lib": O3, "lib/crc": f"{O3} {polly}",
@@ -232,8 +238,6 @@ def tunables():
          "\tf2fs_apply_options(fc, sb);\n\n"
          "\tif (F2FS_OPTION(sbi).fs_mode == FS_MODE_LFS)\n\t\tclear_opt(sbi, ATGC);\t/* op13 perf */\n\n"
          "\terr = f2fs_sanity_check_options(sbi, false);\n")
-    edit("mm/damon/reclaim.c", "static unsigned long min_age __read_mostly = 120000000;",
-         "static unsigned long min_age __read_mostly = 30000000;\t/* op13 perf */")
     for feat in ("NEXT_BUDDY", "LB_MIN"):
         edit("kernel/sched/features.h", f"SCHED_FEAT({feat}, false)", f"SCHED_FEAT({feat}, true)")
     # SELinux's access vector cache: 512 slots -> 32768
@@ -312,15 +316,315 @@ def fault_retry():
          "\treturn ret | (retry_by_vma_lock ? VM_FAULT_RETRY_VMA : 0);\n}\n")
 
 
+# ---- SLUB sheaves (walunt236, opt/common_fix.py) ----
+# 6.18 gives only vma and maple_node per-CPU sheaves; the busiest caches get them too (dentry, filp,
+# skbuff_head_cache, anon_vma and its chains, zsmalloc's handles, LSM file blobs, vmap_area, pid,
+# radix-tree nodes): batched frees and allocations past the slab freelists. A sheaf cache is never
+# merged, and slub_debug ignores the setting
+def sheaves():
+    edit("fs/file_table.c",
+         "\t\t.freeptr_offset = offsetof(struct file, f_freeptr),\n"
+         "\t};\n"
+         "\n"
+         '\tfilp_cachep = kmem_cache_create("filp", sizeof(struct file), &args,\n'
+         "\t\t\t\tSLAB_HWCACHE_ALIGN | SLAB_PANIC |\n"
+         "\t\t\t\tSLAB_ACCOUNT | SLAB_TYPESAFE_BY_RCU);\n"
+         "\n"
+         "\targs.freeptr_offset = offsetof(struct backing_file, bf_freeptr);\n",
+         "\t\t.freeptr_offset = offsetof(struct file, f_freeptr),\n"
+         "\t\t.sheaf_capacity = 32,\t/* op13 perf: sheaves for filp (tools/perf_tune.py) */\n"
+         "\t};\n"
+         "\n"
+         '\tfilp_cachep = kmem_cache_create("filp", sizeof(struct file), &args,\n'
+         "\t\t\t\tSLAB_HWCACHE_ALIGN | SLAB_PANIC |\n"
+         "\t\t\t\tSLAB_ACCOUNT | SLAB_TYPESAFE_BY_RCU);\n"
+         "\n"
+         "\targs.freeptr_offset = offsetof(struct backing_file, bf_freeptr);\n"
+         "\targs.sheaf_capacity = 0;\t/* op13 perf: bfilp stays default (tools/perf_tune.py) */\n")
+
+    edit("fs/dcache.c",
+         "\tdentry_cache = KMEM_CACHE_USERCOPY(dentry,\n"
+         "\t\tSLAB_RECLAIM_ACCOUNT|SLAB_PANIC|SLAB_ACCOUNT,\n"
+         "\t\td_shortname.string);\n",
+         "\t/* op13 perf: sheaves for dentry (tools/perf_tune.py) */\n"
+         "\tstruct kmem_cache_args args = {\n"
+         "\t\t.align = __alignof__(struct dentry),\n"
+         "\t\t.useroffset = offsetof(struct dentry, d_shortname.string),\n"
+         "\t\t.usersize = sizeof_field(struct dentry, d_shortname.string),\n"
+         "\t\t.sheaf_capacity = 32,\n"
+         "\t};\n"
+         "\n"
+         '\tdentry_cache = kmem_cache_create("dentry", sizeof(struct dentry), &args,\n'
+         "\t\tSLAB_RECLAIM_ACCOUNT|SLAB_PANIC|SLAB_ACCOUNT);\n")
+
+    edit("net/core/skbuff.c",
+         '\tnet_hotdata.skbuff_cache = kmem_cache_create_usercopy("skbuff_head_cache",\n'
+         "\t\t\t\t\t      sizeof(struct sk_buff),\n"
+         "\t\t\t\t\t      0,\n"
+         "\t\t\t\t\t      SLAB_HWCACHE_ALIGN|SLAB_PANIC|\n"
+         "\t\t\t\t\t\tFLAG_SKB_NO_MERGE,\n"
+         "\t\t\t\t\t      offsetof(struct sk_buff, cb),\n"
+         "\t\t\t\t\t      sizeof_field(struct sk_buff, cb),\n"
+         "\t\t\t\t\t      NULL);\n",
+         "\t/* op13 perf: sheaves for skbuff_head_cache (tools/perf_tune.py) */\n"
+         "\tstruct kmem_cache_args args = {\n"
+         "\t\t.useroffset = offsetof(struct sk_buff, cb),\n"
+         "\t\t.usersize = sizeof_field(struct sk_buff, cb),\n"
+         "\t\t.sheaf_capacity = 32,\n"
+         "\t};\n"
+         "\n"
+         '\tnet_hotdata.skbuff_cache = kmem_cache_create("skbuff_head_cache",\n'
+         "\t\t\t\t\t      sizeof(struct sk_buff),\n"
+         "\t\t\t\t\t      &args,\n"
+         "\t\t\t\t\t      SLAB_HWCACHE_ALIGN|SLAB_PANIC|\n"
+         "\t\t\t\t\t\tFLAG_SKB_NO_MERGE);\n")
+
+    edit("mm/rmap.c",
+         "\tanon_vma_cachep = kmem_cache_create(\"anon_vma\", sizeof(struct anon_vma),\n"
+         "\t\t\t0, SLAB_TYPESAFE_BY_RCU|SLAB_PANIC|SLAB_ACCOUNT,\n"
+         "\t\t\tanon_vma_ctor);\n"
+         "\tanon_vma_chain_cachep = KMEM_CACHE(anon_vma_chain,\n"
+         "\t\t\tSLAB_PANIC|SLAB_ACCOUNT);\n",
+         "\t/* op13 perf: sheaves for anon_vma / anon_vma_chain (tools/perf_tune.py) */\n"
+         "\tstruct kmem_cache_args anon_vma_args = {\n"
+         "\t\t.ctor = anon_vma_ctor,\n"
+         "\t\t.sheaf_capacity = 32,\n"
+         "\t};\n"
+         "\tstruct kmem_cache_args anon_vma_chain_args = {\n"
+         "\t\t.align = __alignof__(struct anon_vma_chain),\n"
+         "\t\t.sheaf_capacity = 32,\n"
+         "\t};\n"
+         "\n"
+         "\tanon_vma_cachep = kmem_cache_create(\"anon_vma\", sizeof(struct anon_vma),\n"
+         "\t\t\t&anon_vma_args, SLAB_TYPESAFE_BY_RCU|SLAB_PANIC|SLAB_ACCOUNT);\n"
+         "\tanon_vma_chain_cachep = kmem_cache_create(\"anon_vma_chain\",\n"
+         "\t\t\tsizeof(struct anon_vma_chain), &anon_vma_chain_args,\n"
+         "\t\t\tSLAB_PANIC|SLAB_ACCOUNT);\n")
+
+    edit("mm/zsmalloc.c",
+         "static int create_cache(struct zs_pool *pool)\n"
+         "{\n"
+         "\tchar *name;\n"
+         "\n"
+         "\tname = kasprintf(GFP_KERNEL, \"zs_handle-%s\", pool->name);\n"
+         "\tif (!name)\n"
+         "\t\treturn -ENOMEM;\n"
+         "\tpool->handle_cachep = kmem_cache_create(name, ZS_HANDLE_SIZE,\n"
+         "\t\t\t\t\t\t0, 0, NULL);\n",
+         "static int create_cache(struct zs_pool *pool)\n"
+         "{\n"
+         "\tstruct kmem_cache_args zs_handle_args = {\n"
+         "\t\t.sheaf_capacity = 32,\n"
+         "\t};\n"
+         "\tchar *name;\n"
+         "\n"
+         "\tname = kasprintf(GFP_KERNEL, \"zs_handle-%s\", pool->name);\n"
+         "\tif (!name)\n"
+         "\t\treturn -ENOMEM;\n"
+         "\tpool->handle_cachep = kmem_cache_create(name, ZS_HANDLE_SIZE,\n"
+         "\t\t\t\t\t\t&zs_handle_args, 0);\n")
+
+    edit("security/security.c",
+         "\t/*\n"
+         "\t * Create any kmem_caches needed for blobs\n"
+         "\t */\n"
+         "\tif (blob_sizes.lbs_file)\n"
+         "\t\tlsm_file_cache = kmem_cache_create(\"lsm_file_cache\",\n"
+         "\t\t\t\t\t\t   blob_sizes.lbs_file, 0,\n"
+         "\t\t\t\t\t\t   SLAB_PANIC, NULL);\n",
+         "\t/*\n"
+         "\t * Create any kmem_caches needed for blobs\n"
+         "\t */\n"
+         "\tif (blob_sizes.lbs_file) {\n"
+         "\t\tstruct kmem_cache_args lsm_file_args = {\n"
+         "\t\t\t.sheaf_capacity = 32,\n"
+         "\t\t};\n"
+         "\n"
+         "\t\tlsm_file_cache = kmem_cache_create(\"lsm_file_cache\",\n"
+         "\t\t\t\t\t\t   blob_sizes.lbs_file,\n"
+         "\t\t\t\t\t\t   &lsm_file_args,\n"
+         "\t\t\t\t\t\t   SLAB_PANIC);\n"
+         "\t}\n")
+
+    edit("mm/vmalloc.c",
+         "void __init vmalloc_init(void)\n"
+         "{\n"
+         "\tstruct shrinker *vmap_node_shrinker;\n"
+         "\tstruct vmap_area *va;\n"
+         "\tstruct vmap_node *vn;\n"
+         "\tstruct vm_struct *tmp;\n"
+         "\tint i;\n"
+         "\n"
+         "\t/*\n"
+         "\t * Create the cache for vmap_area objects.\n"
+         "\t */\n"
+         "\tvmap_area_cachep = KMEM_CACHE(vmap_area, SLAB_PANIC);\n",
+         "void __init vmalloc_init(void)\n"
+         "{\n"
+         "\tstruct shrinker *vmap_node_shrinker;\n"
+         "\tstruct vmap_area *va;\n"
+         "\tstruct vmap_node *vn;\n"
+         "\tstruct vm_struct *tmp;\n"
+         "\tint i;\n"
+         "\tstruct kmem_cache_args vmap_area_args = {\n"
+         "\t\t.align = __alignof__(struct vmap_area),\n"
+         "\t\t.sheaf_capacity = 32,\n"
+         "\t};\n"
+         "\n"
+         "\t/*\n"
+         "\t * Create the cache for vmap_area objects.\n"
+         "\t */\n"
+         "\tvmap_area_cachep = kmem_cache_create(\"vmap_area\",\n"
+         "\t\t\t\t\t     sizeof(struct vmap_area),\n"
+         "\t\t\t\t\t     &vmap_area_args, SLAB_PANIC);\n")
+
+    edit("kernel/pid.c",
+         "void __init pid_idr_init(void)\n"
+         "{\n"
+         "\t/* Verify no one has done anything silly: */\n"
+         "\tBUILD_BUG_ON(PID_MAX_LIMIT >= PIDNS_ADDING);\n"
+         "\n"
+         "\t/* bump default and minimum pid_max based on number of cpus */\n"
+         "\tinit_pid_ns.pid_max = min(pid_max_max, max_t(int, init_pid_ns.pid_max,\n"
+         "\t\t\t\t  PIDS_PER_CPU_DEFAULT * num_possible_cpus()));\n"
+         "\tpid_max_min = max_t(int, pid_max_min,\n"
+         "\t\t\t\tPIDS_PER_CPU_MIN * num_possible_cpus());\n"
+         "\tpr_info(\"pid_max: default: %u minimum: %u\\n\", init_pid_ns.pid_max, pid_max_min);\n"
+         "\n"
+         "\tidr_init(&init_pid_ns.idr);\n"
+         "\n"
+         "\tinit_pid_ns.pid_cachep = kmem_cache_create(\"pid\",\n"
+         "\t\t\tstruct_size_t(struct pid, numbers, 1),\n"
+         "\t\t\t__alignof__(struct pid),\n"
+         "\t\t\tSLAB_HWCACHE_ALIGN | SLAB_PANIC | SLAB_ACCOUNT,\n"
+         "\t\t\tNULL);\n",
+         "void __init pid_idr_init(void)\n"
+         "{\n"
+         "\tstruct kmem_cache_args pid_args = {\n"
+         "\t\t.align = __alignof__(struct pid),\n"
+         "\t\t.sheaf_capacity = 32,\n"
+         "\t};\n"
+         "\n"
+         "\t/* Verify no one has done anything silly: */\n"
+         "\tBUILD_BUG_ON(PID_MAX_LIMIT >= PIDNS_ADDING);\n"
+         "\n"
+         "\t/* bump default and minimum pid_max based on number of cpus */\n"
+         "\tinit_pid_ns.pid_max = min(pid_max_max, max_t(int, init_pid_ns.pid_max,\n"
+         "\t\t\t\t  PIDS_PER_CPU_DEFAULT * num_possible_cpus()));\n"
+         "\tpid_max_min = max_t(int, pid_max_min,\n"
+         "\t\t\t\tPIDS_PER_CPU_MIN * num_possible_cpus());\n"
+         "\tpr_info(\"pid_max: default: %u minimum: %u\\n\", init_pid_ns.pid_max, pid_max_min);\n"
+         "\n"
+         "\tidr_init(&init_pid_ns.idr);\n"
+         "\n"
+         "\tinit_pid_ns.pid_cachep = kmem_cache_create(\"pid\",\n"
+         "\t\t\tstruct_size_t(struct pid, numbers, 1),\n"
+         "\t\t\t&pid_args,\n"
+         "\t\t\tSLAB_HWCACHE_ALIGN | SLAB_PANIC | SLAB_ACCOUNT);\n")
+
+    edit("lib/radix-tree.c",
+         "\tint ret;\n"
+         "\n"
+         "\tBUILD_BUG_ON(RADIX_TREE_MAX_TAGS + __GFP_BITS_SHIFT > 32);\n"
+         "\tBUILD_BUG_ON(ROOT_IS_IDR & ~GFP_ZONEMASK);\n"
+         "\tBUILD_BUG_ON(XA_CHUNK_SIZE > 255);\n"
+         "\tradix_tree_node_cachep = kmem_cache_create(\"radix_tree_node\",\n"
+         "\t\t\tsizeof(struct radix_tree_node), 0,\n"
+         "\t\t\tSLAB_PANIC | SLAB_RECLAIM_ACCOUNT,\n"
+         "\t\t\tradix_tree_node_ctor);\n",
+         "\tint ret;\n"
+         "\tstruct kmem_cache_args radix_tree_node_args = {\n"
+         "\t\t.ctor = radix_tree_node_ctor,\n"
+         "\t\t.sheaf_capacity = 16,\n"
+         "\t};\n"
+         "\n"
+         "\tBUILD_BUG_ON(RADIX_TREE_MAX_TAGS + __GFP_BITS_SHIFT > 32);\n"
+         "\tBUILD_BUG_ON(ROOT_IS_IDR & ~GFP_ZONEMASK);\n"
+         "\tBUILD_BUG_ON(XA_CHUNK_SIZE > 255);\n"
+         "\tradix_tree_node_cachep = kmem_cache_create(\"radix_tree_node\",\n"
+         "\t\t\tsizeof(struct radix_tree_node),\n"
+         "\t\t\t&radix_tree_node_args,\n"
+         "\t\t\tSLAB_PANIC | SLAB_RECLAIM_ACCOUNT);\n")
+
+
+# ---- BBML2 (walunt236, opt/common_fix.py) ----
+# With rodata=full (Android's default) the linear map is 4 KB pages: TLB pressure on page cache, slab
+# and network buffers. On CPUs with BBML2 that never raise TLB conflict aborts, 6.18 maps it with
+# blocks and splits them in place when permissions change. Every one of the OnePlus 13's Oryon cores
+# reports ID_AA64MMFR2_EL1.BBM = 2; Qualcomm has not attested "no conflict aborts", so the list's
+# Oryon entry is walunt236's experiment (boot, loading ~600 modules, splits the map a lot: it
+# would show there)
+def bbml2():
+    edit("arch/arm64/kernel/cpufeature.c",
+         "\t\tMIDR_ALL_VERSIONS(MIDR_AMPERE1A),\n\t\t{}\n\t};\n\n\t/* Does our cpu guarantee to never raise TLB conflict aborts? */\n",
+         "\t\tMIDR_ALL_VERSIONS(MIDR_AMPERE1A),\n"
+         "\t\tMIDR_ALL_VERSIONS(MIDR_QCOM_ORYON_X1),\t/* op13 perf: BBM=2 on all cores, no abort attestation (tools/perf_tune.py) */\n"
+         "\t\t{}\n\t};\n\n\t/* Does our cpu guarantee to never raise TLB conflict aborts? */\n")
+
+
+# ---- memcomp (walunt236's opt/memcomp; OP13_MEMCOMP=1, the workflow's memcomp input) ----
+# Reclaimed anonymous and shmem pages compressed into zsmalloc and mapped back through a swap entry
+# type of their own, with no block device: in place of zram (perf/memcomp/gki.conf turns zram off,
+# env.sh's mods_drop leaves out OnePlus' zram modules). nakixii's series ported to 6.18 with Android's
+# vendor hooks, a reclaim policy in place of OnePlus' zram_opt, a direct LZ4 path and cold-page LZ4HC
+# recompression. Experimental: off unless asked for. In walunt236's order: after the fault retry,
+# before the backports
+def memcomp():
+    if os.environ.get("OP13_MEMCOMP", "0") != "1":
+        return
+    patches("memcomp")
+    if "\nconfig MEMCOMP\n" not in read("mm/Kconfig"):
+        sys.exit("perf_tune: memcomp: mm/Kconfig has no MEMCOMP")
+    path("mm/memcomp.c")
+    t = read("mm/Makefile")
+    if "# op13 perf: memcomp -O3" not in t:
+        write("mm/Makefile", t + ("" if t.endswith("\n") else "\n") + f"# op13 perf: memcomp -O3 (tools/perf_tune.py)\nCFLAGS_memcomp.o += {O3}\n")
+
+
+# ---- the bootloader's command-line overrides (walunt236, opt/common_fix.py, e12d862) ----
+# With CMDLINE_EXTEND the bootloader's arguments come after gki_defconfig's, and OnePlus' bring two that
+# undo the kernel's: nohugevmalloc (88 vmalloc areas of 2 MB or more, ~805 MB with f2fs' 52 MB segment
+# tables, back on 4 KB pages) and stack_depot_disable=off (gki_defconfig's =on turned back: a 16 MB
+# order-12 hash table taken from memblock at boot). The first is ignored, the second can only disable
+def bootloader_args():
+    edit("mm/vmalloc.c",
+         "static int __init set_nohugevmalloc(char *str)\n{\n\tvmap_allow_huge = false;\n\treturn 0;\n}\n",
+         "static int __init set_nohugevmalloc(char *str)\n{\n"
+         "\t/* op13 perf: the bootloader's nohugevmalloc ignored (tools/perf_tune.py) */\n"
+         "\tpr_info(\"vmalloc: ignoring nohugevmalloc (vmap_allow_huge=%d)\\n\", vmap_allow_huge);\n"
+         "\treturn 0;\n}\n")
+    edit("lib/stackdepot.c",
+         "static int __init disable_stack_depot(char *str)\n{\n\treturn kstrtobool(str, &stack_depot_disabled);\n}\n",
+         "static int __init disable_stack_depot(char *str)\n{\n"
+         "\t/* op13 perf: =on only; the bootloader's later =off ignored (tools/perf_tune.py) */\n"
+         "\tbool val;\n\tint ret = kstrtobool(str, &val);\n\n"
+         "\tif (!ret && val)\n\t\tstack_depot_disabled = true;\n\treturn ret;\n}\n")
+
+
+# ---- hot text on a 64 KB boundary (walunt236, opt/common_fix.py, 63d87b8) ----
+# AutoFDO puts hot functions in .text.hot; starting it on a contiguous-PTE (16 pages) boundary keeps it
+# from straddling one more 64 KB iTLB block than it needs. At most 60 KB more Image
+def hot_text():
+    edit("include/asm-generic/vmlinux.lds.h",
+         "\t\tTEXT_UNLIKELY\t\t\t\t\t\t\\\n\t\t. = ALIGN(PAGE_SIZE);\t\t\t\t\t\\\n\t\tTEXT_HOT\t\t\t\t\t\t\\\n",
+         "\t\tTEXT_UNLIKELY\t\t\t\t\t\t\\\n\t\t. = ALIGN(PAGE_SIZE * 16);\t/* op13 perf: 64 KB, CONT_PTE (tools/perf_tune.py) */\t\\\n\t\tTEXT_HOT\t\t\t\t\t\t\\\n")
+
+
 def main(argv):
     global C, PERF
     C, PERF = os.path.abspath(argv[1]), os.path.abspath(argv[2])
-    patches()
+    patches("patches")
     codegen()
     autofdo()
     lz4()
     tunables()
     fault_retry()
+    memcomp()
+    patches("backports")
+    sheaves()
+    bbml2()
+    bootloader_args()
+    hot_text()
     print(f"perf_tune: {len(changed)} changes" + (f" ({', '.join(sorted(set(changed)))})" if changed else ""))
     return 0
 

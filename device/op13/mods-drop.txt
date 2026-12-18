@@ -1,0 +1,55 @@
+# Modules omitted on OPD2413, neither built (scripts/build_vendor.sh) nor in the image
+# (scripts/build_bootimg.sh): walunt236's opt/mods-drop.txt (scripts/env.sh's mods_drop reads this list,
+# and perf/memcomp/mods-drop.txt with memcomp). Not its oplus_bsp_sched_ext: HMBird II's driver here.
+
+# the integrated Wi-Fi platform driver: the OnePlus 13's Wi-Fi is on PCIe (cnss2)
+icnss2
+# the kernel's lock torture test
+oplus_lock_torture
+# other Qualcomm chipsets' clocks, pins and interconnects (the OnePlus 13 is sun): the stock lists
+# load them into memory for nothing
+cambistmclkcc-tuna
+camcc-kera
+camcc-tuna
+debugcc-kera
+debugcc-tuna
+dispcc-tuna
+evacc-tuna
+gcc-kera
+gcc-tuna
+gpucc-kera
+gpucc-tuna
+phy-qcom-ufs-qmp-v4-niobe
+pinctrl-kera
+pinctrl-tuna
+qnoc-kera
+qnoc-tuna
+videocc-tuna
+# tuna's TCSR clocks (the OnePlus 13 uses tcsrcc-sun); the OnePlus 13's source does not build on
+# 6.18 (TCSR_PCIE_1_CLKREF_EN undefined)
+tcsrcc-tuna
+# GKI modules for hardware the phone does not have: kheaders, MACsec, CAN, 6LoWPAN, IEEE 802.15.4
+kheaders
+macsec
+can_dev
+vcan
+slcan
+can
+can_raw
+can_bcm
+can_gw
+6lowpan
+nhc_dest
+nhc_fragment
+nhc_hop
+nhc_ipv6
+nhc_mobility
+nhc_routing
+nhc_udp
+ieee802154_6lowpan
+ieee802154
+ieee802154_socket
+mac802154
+# OnePlus' memory-leak debugging module (left out of the image already, build_bootimg.sh): the
+# OnePlus 13's does not build on 6.18, the OnePlus 15's carries 6.12's slab structures
+oplus_bsp_memleak_detect

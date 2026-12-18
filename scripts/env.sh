@@ -38,6 +38,16 @@ KMAKE=(make -C "$C" O="$O" ARCH=arm64 LLVM=1 LLVM_IAS=1 LOCALVERSION= KCPPFLAGS=
 AFDO=()
 if [ "${OP13_PERF:-1}" = 1 ]; then AFDO=(CLANG_AUTOFDO_PROFILE="$ROOT/perf/kernel.afdo"); fi
 
+# mods_drop: the modules left out (device/op13/mods-drop.txt; with memcomp, OP13_MEMCOMP=1, also
+# perf/memcomp/mods-drop.txt), by name
+mods_drop() {
+	local f=("$ROOT/device/op13/mods-drop.txt")
+	[ "${OP13_MEMCOMP:-0}" = 1 ] && f+=("$ROOT/perf/memcomp/mods-drop.txt")
+	# OPD2413 uses peach_v2. An explicit empty override builds all variants.
+	printf '%s ' "${OP13_SKIP_WLAN_VARIANTS-qca_cld3_kiwi_v2 qca_cld3_peach}"
+	cat "${f[@]}" | grep -vE '^[[:space:]]*(#|$)' | tr '\n' ' '
+}
+
 # soc_autoconf OUT: the vendor configuration as code built outside the SoC tree must see it -- the SoC
 # build's evaluated options (src/soc/gen/autoconf_vendor.h; the kernel's own autoconf.h has none of
 # them), less the other chipsets' selectors and less KGSL's own governors (KGSL builds those itself).

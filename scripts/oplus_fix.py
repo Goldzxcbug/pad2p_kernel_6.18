@@ -194,6 +194,24 @@ EDITS = [
     ("sys-memstat.c",
      "\tdir_entry = mtrack_procs[MTRACK_ASHMEM];\n\tif (dir_entry)\n\t\tcreate_ashmem_procfs(dir_entry);\n",
      "\t/* op13: no ashmem statistics on 6.18's Rust ashmem (scripts/oplus_fix.py) */\n"),
+    # ... nor anywhere else: 6.18's Rust ashmem exports is_ashmem_file(), so lowmem-dbg.c (iter_ashmem,
+    # under low memory) and proc-memstat.c took file->private_data, a Rust object, for the C struct
+    # ashmem_area and dereferenced its "file" and "size": a panic. Its accessors take a mutex, and
+    # these run inside iterate_fd() (a spinlock): ashmem files are never ashmem to mm_osvelte
+    # (Shaosu, JlANBA/op13_kernel_6.18 3fe9816)
+    ("mm_osvelte/memstat.h",
+     "extern inline int is_ashmem_file(struct file *file);\n"
+     "#ifndef CONFIG_ASHMEM\n"
+     "static inline int is_ashmem_file(struct file *file)\n"
+     "{\n"
+     "\treturn false;\n"
+     "}\n"
+     "#endif /* CONFIG_ASHMEM */\n",
+     "/* op13: 6.18's ashmem is Rust, its private_data no struct ashmem_area (scripts/oplus_fix.py) */\n"
+     "static inline int is_ashmem_file(struct file *file)\n"
+     "{\n"
+     "\treturn false;\n"
+     "}\n"),
     # android_vh_do_futex gained the futex address first (6.12 ACK); the handler does not use it
     ("futex.c",
      "static void android_vh_do_futex_handler(void *unused, int cmd,",
@@ -833,6 +851,24 @@ EDITS = [
     ("sched/sched_assist/sa_common.h",
      "bool task_is_runnable(struct task_struct *task);\n",
      "bool oplus_task_is_runnable(struct task_struct *task);\t/* op13 */\n"),
+    # sched_ext (HMBird II): its tasks have priorities in the fair range too, and sched_assist and
+    # locking_strategy must not treat them as fair-class tasks (their UX and locking lists handed them
+    # to pick_next_task_fair(): __rb_erase_color NULL dereference). From Shaosu's HMBird II port
+    # (JlANBA/op13_hmbird_II_6.18)
+    ("sched/sched_assist/sa_common.h",
+     "static inline bool test_task_is_fair(struct task_struct *task)\n{\n"
+     "\tDEBUG_BUG_ON(!task);\n\n"
+     "\t/* valid CFS priority is MAX_RT_PRIO..MAX_PRIO-1 */\n",
+     "#ifdef CONFIG_SCHED_CLASS_EXT\n"
+     "extern const struct sched_class ext_sched_class;\n"
+     "#endif\n"
+     "static inline bool test_task_is_fair(struct task_struct *task)\n{\n"
+     "\tDEBUG_BUG_ON(!task);\n\n"
+     "#ifdef CONFIG_SCHED_CLASS_EXT\n"
+     "\tif (unlikely(task->sched_class == &ext_sched_class))\n"
+     "\t\treturn false;\n"
+     "#endif\n"
+     "\t/* valid CFS priority is MAX_RT_PRIO..MAX_PRIO-1 */\n"),
     ("sched/sched_assist/sa_balance.c",
      "if (!task_is_runnable(task))",
      "if (!oplus_task_is_runnable(task))"),

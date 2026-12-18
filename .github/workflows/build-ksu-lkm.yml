@@ -3,6 +3,14 @@ name: build-ksu-lkm
 on:
   workflow_dispatch:
     inputs:
+      perf:
+        description: Match the target kernel performance configuration
+        type: boolean
+        default: true
+      memcomp:
+        description: Match a kernel using memcomp instead of zram (requires perf)
+        type: boolean
+        default: false
       variant:
         description: KernelSU LKM variant to build
         type: choice
@@ -22,8 +30,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      # Match build.yml on push to main, where the manual perf input is absent.
-      OP13_PERF: '0'
+      OP13_PERF: ${{ inputs.perf && '1' || '0' }}
+      OP13_MEMCOMP: ${{ inputs.memcomp && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -76,5 +84,6 @@ jobs:
             out/ksu-lkm-*.log
             out/gki/.config
             out/gki-config.log
+            src/pins.lock
           include-hidden-files: true
           retention-days: 14

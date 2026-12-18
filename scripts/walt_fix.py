@@ -105,6 +105,65 @@ EDITS = [
      "\tboost_util = walt_cl_boost_util(wg_cpu->cpu, boost_util, wg_cpu->walt_load.ed_active);\n"
      "#endif\n\n"
      "\tif (boost_util && boost_util >= *cur_util) {\n"),
+    # sched_ext (HMBird II): reset WALT enqueue/dequeue tracking when a task enters SCX, and do not
+    # panic on prev_on_rq / prev_on_rq_cpu mismatch while SCX is enabling/disabling (WALT already
+    # handles double_enqueue / double_dequeue accounting cleanly).
+    ("walt.c",
+     "\tmemset(wts->prev_window_cpu, 0, sizeof(u32) * WALT_NR_CPUS);\n"
+     "\twts->enqueue_after_migration = 0;\n}\n#endif\n",
+     "\tmemset(wts->prev_window_cpu, 0, sizeof(u32) * WALT_NR_CPUS);\n"
+     "\twts->enqueue_after_migration = 0;\n"
+     "\twts->prev_on_rq = 0;\n"
+     "\twts->prev_on_rq_cpu = -1;\n}\n#endif\n"),
+    ("walt.c",
+     "\t/* catch double enqueue */\n"
+     "\tif (wts->prev_on_rq == 1) {\n"
+     "\t\tWALT_BUG(WALT_BUG_UPSTREAM, p, \"double enqueue detected: task_cpu=%d new_cpu=%d\\n\",\n"
+     "\t\t\t task_cpu(p), cpu_of(rq));\n"
+     "\t\tdouble_enqueue = true;\n"
+     "\t}\n",
+     "\t/* catch double enqueue */\n"
+     "\tif (wts->prev_on_rq == 1) {\n"
+     "\t\tif (!scx_enabled())\n"
+     "\t\t\tWALT_BUG(WALT_BUG_UPSTREAM, p, \"double enqueue detected: task_cpu=%d new_cpu=%d\\n\",\n"
+     "\t\t\t\t task_cpu(p), cpu_of(rq));\n"
+     "\t\tdouble_enqueue = true;\n"
+     "\t}\n"),
+    ("walt.c",
+     "\tif ((p->se.sched_delayed && wts->prev_on_rq == 1)) {\n"
+     "\t\tWALT_BUG(WALT_BUG_UPSTREAM, p,\n"
+     "\t\t\t\"missed the delayed dequeue: task_cpu=%d deq_cpu=%d\\n\",\n"
+     "\t\t\ttask_cpu(p), cpu_of(rq));\n"
+     "\t}\n",
+     "\tif ((p->se.sched_delayed && wts->prev_on_rq == 1)) {\n"
+     "\t\tif (!scx_enabled())\n"
+     "\t\t\tWALT_BUG(WALT_BUG_UPSTREAM, p,\n"
+     "\t\t\t\t\"missed the delayed dequeue: task_cpu=%d deq_cpu=%d\\n\",\n"
+     "\t\t\t\ttask_cpu(p), cpu_of(rq));\n"
+     "\t}\n"),
+    ("walt.c",
+     "\tif (wts->prev_on_rq_cpu >= 0 && wts->prev_on_rq_cpu != cpu_of(rq) &&\n"
+     "\t\t\twalt_flag_test(p, WALT_INIT_BIT))\n"
+     "\t\tWALT_BUG(WALT_BUG_UPSTREAM, p, \"dequeue cpu %d not same as enqueue %d\\n\",\n"
+     "\t\t\t cpu_of(rq), wts->prev_on_rq_cpu);\n",
+     "\tif (wts->prev_on_rq_cpu >= 0 && wts->prev_on_rq_cpu != cpu_of(rq) &&\n"
+     "\t\t\twalt_flag_test(p, WALT_INIT_BIT) && !scx_enabled())\n"
+     "\t\tWALT_BUG(WALT_BUG_UPSTREAM, p, \"dequeue cpu %d not same as enqueue %d\\n\",\n"
+     "\t\t\t cpu_of(rq), wts->prev_on_rq_cpu);\n"),
+    ("walt.c",
+     "\t/* catch double deq */\n"
+     "\tif (wts->prev_on_rq == 2) {\n"
+     "\t\tWALT_BUG(WALT_BUG_UPSTREAM, p, \"double dequeue detected: task_cpu=%d deq_cpu=%d\\n\",\n"
+     "\t\t\t task_cpu(p), cpu_of(rq));\n"
+     "\t\tdouble_dequeue = true;\n"
+     "\t}\n",
+     "\t/* catch double deq */\n"
+     "\tif (wts->prev_on_rq == 2) {\n"
+     "\t\tif (!scx_enabled())\n"
+     "\t\t\tWALT_BUG(WALT_BUG_UPSTREAM, p, \"double dequeue detected: task_cpu=%d deq_cpu=%d\\n\",\n"
+     "\t\t\t\t task_cpu(p), cpu_of(rq));\n"
+     "\t\tdouble_dequeue = true;\n"
+     "\t}\n"),
 ]
 
 

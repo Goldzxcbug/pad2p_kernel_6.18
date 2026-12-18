@@ -1,0 +1,14 @@
+# With memcomp (OP13_MEMCOMP=1; walunt236's opt/memcomp/mods-drop.txt), besides device/op13/mods-drop.txt:
+# OnePlus' zram and the three modules on it. hybridswap_zram is OnePlus' zram (it cannot back anonymous
+# pages next to memcomp); without it ColorOS' init.kernel.post_boot-memory.sh finds no
+# /sys/block/zram0/disksize and neither mkswaps nor swapons. What zram_opt does (separate kswapd and
+# direct-reclaim swappiness, no anonymous reclaim when zram is nearly full, no throttling of RT/UX
+# tasks' direct reclaim) memcomp's reclaim policy patch takes over; exit_mm_optimize and fg_protect are
+# off on CPH2653_17.0.1.202 anyway (enable=0). And zram itself: GKI no longer builds it (ZRAM=n), and
+# the stock lists' zram.ko would have build_vendor.sh build the SoC repository's 6.12 copy (the old
+# crypto_comp interface: it does not build on 6.18)
+zram
+oplus_bsp_hybridswap_zram
+oplus_bsp_zram_opt
+oplus_exit_mm_optimize
+oplus_bsp_fg_protect

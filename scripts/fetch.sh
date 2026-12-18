@@ -6,10 +6,17 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
 # path | url | revision [| mirror: the same commit elsewhere, tried when url does not answer]
-INPUTS=(
-	# ACK android17-6.18-lts (6.18.67; before: 6.18.65, c22205f6c5bc; android17-6.18 at 6.18.32, ff4a6c3bb0f4)
-	"src/common|https://android.googlesource.com/kernel/common|3a182c7628ca5d85d08438b5772e0033a5a6b35a"
+GKI_INPUTS=(
+	"src/hmbird|https://github.com/JlANBA/op13_hmbird_II_6.18.git|32a0b0273db9384a32d97da8629c2b2e2e248566"
+	"src/fgetpriority|https://github.com/aerath-stuff/fgetpriority.git|a02e9b38495a9e6fddc6452e6ea7fc273e871c67"
+	# ACK android17-6.18-lts (6.18.68, test-93)
+	"src/common|https://android.googlesource.com/kernel/common|32ad3c73f56946fe24e5d5c8a52c197b171d0692"
 	"ref_8550|https://github.com/JiaqiLi404/android_kernel_618_for_sm8550.git|c3956156ce7c4193c451dfda531fad72d35bfebb"
+)
+INPUTS=(
+	# AnyKernel3 master scripts and the separate 64-bit tool binaries.
+	"src/AnyKernel3|https://github.com/osm0sis/AnyKernel3.git|41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1"
+	"src/AnyKernel3-arm64|https://github.com/osm0sis/AnyKernel3.git|cc7d2cee9b1b4298f6ab8666eb4486dea342748c"
 	"src/soc|https://github.com/OnePlusOSS/android_kernel_oneplus_sm8850.git|fc30e54174d254ff7f33622a9278e4435f6718d2"
 	"src/mods8850|https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850.git|5ab2a689ff87d7d28c511f1762cf41c1b90d965a"
 	"src/mods8750|https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750.git|d50b305f7da9e14715a25120a4ac7b1a4b8b97c3"
@@ -24,8 +31,17 @@ INPUTS=(
 fetch() {
 	local path=$1 url=$2 rev=$3 mirror=$4
 	if [ -d "$path/.git" ] && git -C "$path" rev-parse -q --verify HEAD > /dev/null; then
-		echo "$path: present ($(git -C "$path" rev-parse --short HEAD))"
-		return
+		local head
+		head=$(git -C "$path" rev-parse HEAD)
+		if [ "$head" = "$rev" ] || { [ "$path" = src/soc ] && [ "$(git -C "$path" rev-parse HEAD^)" = "$rev" ]; }; then
+			echo "$path: present ($head)"
+			return
+		fi
+		# Never apply a new patch set on top of an old prepared tree.
+		if [ -n "$(git -C "$path" status --porcelain)" ]; then
+			echo "fetch: $path at $head has local changes. Move it aside before fetching $rev." >&2
+			exit 1
+		fi
 	fi
 	mkdir -p "$path"
 	git -C "$path" init -q
@@ -63,9 +79,9 @@ fetch_sparse() {
 	echo "$path: $(git -C "$path" rev-parse --short HEAD) (sparse)"
 }
 
-# Resolve the upstream default branch on every fetch, even for existing checkouts.
+# Resolve branch inputs on each fetch, even for existing checkouts.
 # Keep full history and tags for Kbuild's version code and name.
-fetch_ksu_repo() {
+fetch_versioned_repo() {
 	local path=$1 url=$2 rev=$3
 	if [ ! -d "$path/.git" ]; then
 		git init -q "$path"
@@ -88,33 +104,53 @@ if [ "$1" = --lkm-only ]; then
 	esac
 fi
 
+mkdir -p src
 pids=()
+resolved=(src/nomount)
+# NoMount computes its version using the commit count. Keep its history and tags.
+fetch_versioned_repo src/nomount https://github.com/maxsteeel/nomount.git 950d2ca6193d26fcd460e39397c31758e04d06ae &
+pids+=($!)
+inputs=("${GKI_INPUTS[@]}")
 if [ "$1" != --lkm-only ]; then
+	inputs+=("${INPUTS[@]}")
+	resolved+=(src/msm8750)
 	fetch_sparse src/msm8750 https://github.com/OnePlusOSS/android_kernel_oneplus_sm8750.git \
 		6028f47faddaa27700f8dd3a1d83906ea8f27170 &
 	pids+=($!)
 fi
 if [ "$variant" = all ] || [ "$variant" = kowsu ]; then
-	fetch_ksu_repo src/KernelSU https://github.com/KOWX712/KernelSU.git "${KOWSU_REV:-HEAD}" &
+	resolved+=(src/KernelSU)
+	fetch_versioned_repo src/KernelSU https://github.com/KOWX712/KernelSU.git "${KOWSU_REV:-HEAD}" &
 	pids+=($!)
 fi
 if [ "$variant" = all ] || [ "$variant" = kernelsu ]; then
-	fetch_ksu_repo src/KernelSU-Official https://github.com/tiann/KernelSU.git "${KSU_OFFICIAL_REV:-HEAD}" &
+	resolved+=(src/KernelSU-Official)
+	fetch_versioned_repo src/KernelSU-Official https://github.com/tiann/KernelSU.git "${KSU_OFFICIAL_REV:-HEAD}" &
 	pids+=($!)
 fi
 if [ "$variant" = all ] || [ "$variant" = bakasu ]; then
-	fetch_ksu_repo src/BakaSU https://github.com/Baka-SU/BakaSU.git "${BAKASU_REV:-HEAD}" &
+	resolved+=(src/BakaSU)
+	fetch_versioned_repo src/BakaSU https://github.com/Baka-SU/BakaSU.git "${BAKASU_REV:-HEAD}" &
 	pids+=($!)
 fi
-for item in "${INPUTS[@]}"; do
+for item in "${inputs[@]}"; do
 	IFS='|' read -r path url rev mirror <<< "$item"
-	if [ "$1" = --lkm-only ] && [ "$path" != src/common ] && [ "$path" != ref_8550 ]; then
-		continue
-	fi
 	fetch "$path" "$url" "$rev" "$mirror" &
 	pids+=($!)
 done
-for p in "${pids[@]}"; do wait "$p"; done
+failed=0
+for p in "${pids[@]}"; do wait "$p" || failed=1; done
+[ "$failed" = 0 ] || exit 1
+# Record only this build's inputs, even when other variants are cached.
+{
+	for item in "${inputs[@]}"; do
+		IFS='|' read -r path url rev mirror <<< "$item"
+		printf '%s\t%s\n' "$path" "$rev"
+	done
+	for path in "${resolved[@]}"; do
+		printf '%s\t%s\n' "$path" "$(git -C "$path" rev-parse HEAD)"
+	done
+} > src/pins.lock
 if [ "$1" = --lkm-only ]; then exit 0; fi
 
 # the reference's 6.18 SoC integration (6.12 -> 6.18 fixes, plus kalama, which sun does not use)

@@ -17,6 +17,10 @@ echo "logger: $([ "$LOGGER" = 1 ] && echo "built in (OP13_LOGGER=1)" || echo "of
 # the Oryon code generation, -O3 on the hot paths, AutoFDO, LZ4 with NEON, f2fs and
 # scheduler tunables -- with OP13_PERF=1, the default (the workflow's "perf" input)
 PERF=${OP13_PERF:-1}
+if [ "${OP13_MEMCOMP:-0}" = 1 ] && [ "$PERF" != 1 ]; then
+	echo "prep_common: memcomp requires OP13_PERF=1" >&2
+	exit 1
+fi
 echo "performance tuning: $([ "$PERF" = 1 ] && echo "on (OP13_PERF=1)" || echo "off")"
 
 # Backport the IPC exports needed by the modular Rust binderfs.
@@ -109,7 +113,7 @@ edit("ss/policydb.c", "\tif (p->allow_unknown)\n\t\tconfig |= ALLOW_UNKNOWN;\n",
      "\t\tconfig |= POLICYDB_CONFIG_ANDROID_NETLINK_ROUTE;\n"
      "\tif (p->android_netlink_getneigh)\n"
      "\t\tconfig |= POLICYDB_CONFIG_ANDROID_NETLINK_GETNEIGH;\n")
-# at the end: the KernelSU module reads status_page and status_lock, whose offsets stay
+# at the end: KernelSU reads status_page and status_lock, whose offsets stay
 edit("include/security.h", "\tstruct mutex policy_mutex;\n} __randomize_layout;\n",
      "\tstruct mutex policy_mutex;\n"
      "\tbool android_netlink_route;\t/* k618: Android's netlink flags (last: no offset moves) */\n"
@@ -1153,6 +1157,54 @@ open(p, "w").write(t.replace(a, a.replace("ret != -EINTR)", "ret != -EINTR && re
 PY2
 	echo "binder: -EAGAIN not logged as a failed ioctl"
 fi
+
+# NoMount built in (src/nomount, scripts/fetch.sh pins it) as fs/nomount, wired the way its
+# kernel/setup.sh does (a link, its Makefile line, its Kconfig in the file systems menu); CONFIG_NOMOUNT
+# in tools/config_gki.sh. The link keeps NoMount's own git tree, which its Makefile reads its version from
+NM_SRC=$ROOT/src/nomount/kernel/src
+[ -f "$NM_SRC/Kconfig" ] || { echo "NoMount: $NM_SRC missing (scripts/fetch.sh)"; exit 1; }
+ln -sfn ../../nomount/kernel/src "$C/fs/nomount"
+[ -f "$C/fs/nomount/Kconfig" ] || { echo "NoMount: fs/nomount link broken"; exit 1; }
+grep -q 'nomount/' "$C/fs/Makefile" || printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> "$C/fs/Makefile"
+if ! grep -q 'source "fs/nomount/Kconfig"' "$C/fs/Kconfig"; then
+	# before the last endmenu (the file systems menu)
+	n=$(grep -n '^endmenu' "$C/fs/Kconfig" | tail -1 | cut -d: -f1)
+	sed -i "${n}i source \"fs/nomount/Kconfig\"" "$C/fs/Kconfig"
+fi
+[ "$(grep -c 'source "fs/nomount/Kconfig"' "$C/fs/Kconfig")" = 1 ] || { echo "NoMount: Kconfig edit failed"; exit 1; }
+echo "NoMount: $(git -C "$ROOT/src/nomount" describe --tags) as fs/nomount"
+
+# fgetpriority built in (src/fgetpriority, scripts/fetch.sh; Shaosu's integration, JlANBA/op13_kernel_6.18
+# 1e72ba2) as drivers/fgetpriority; CONFIG_FGETPRIORITY in tools/config_gki.sh. An app asking for
+# another user's priority (getpriority/setpriority/ioprio_* with PRIO_USER / IOPRIO_WHO_USER) is told no
+# such user has processes: those calls told apps which other apps were installed and running (root
+# managers among them). At boot it redirects the four syscalls' calls to find_user(), kprobes failing that
+FGP_SRC=$ROOT/src/fgetpriority/kernel
+[ -f "$FGP_SRC/Kconfig" ] || { echo "fgetpriority: $FGP_SRC missing (scripts/fetch.sh)"; exit 1; }
+ln -sfn ../../fgetpriority/kernel "$C/drivers/fgetpriority"
+[ -f "$C/drivers/fgetpriority/Kconfig" ] || { echo "fgetpriority: drivers/fgetpriority link broken"; exit 1; }
+grep -q 'fgetpriority/' "$C/drivers/Makefile" || printf '\nobj-$(CONFIG_FGETPRIORITY) += fgetpriority/\n' >> "$C/drivers/Makefile"
+if ! grep -q 'source "drivers/fgetpriority/Kconfig"' "$C/drivers/Kconfig"; then
+	n=$(grep -n '^endmenu' "$C/drivers/Kconfig" | tail -1 | cut -d: -f1)
+	sed -i "${n}i source \"drivers/fgetpriority/Kconfig\"" "$C/drivers/Kconfig"
+fi
+[ "$(grep -c 'source "drivers/fgetpriority/Kconfig"' "$C/drivers/Kconfig")" = 1 ] || { echo "fgetpriority: Kconfig edit failed"; exit 1; }
+echo "fgetpriority: $(git -C "$ROOT/src/fgetpriority" rev-parse --short HEAD) as drivers/fgetpriority"
+
+# HMBird II's GKI patches (src/hmbird, scripts/fetch.sh pins it; Shaosu's): the BPF verifier treats
+# struct rq's donor/curr/idle as RCU-protected task pointers and, after 8 rounds of an iterator loop,
+# widens its scalars even when marked precise -- OnePlus' HMBird programs read the run queue's tasks
+# and loop over CPUs, and 6.18's verifier refused them; fair.c's vendor pick and newidle hooks
+# (OnePlus' sched_assist, written for 6.6) no longer hand a sched_ext task to the fair class, nor
+# retry for ever while sched_ext tasks are queued. Both only matter once a sched_ext scheduler is
+# loaded. Applied once (a patch that applies in reverse is in)
+for p in "$ROOT"/src/hmbird/patches/hmbird-ii/*.patch; do
+	[ -f "$p" ] || { echo "HMBird: no patches in src/hmbird (scripts/fetch.sh)"; exit 1; }
+	git -C "$C" apply --reverse --check "$p" 2> /dev/null && continue
+	git -C "$C" apply --check "$p" || { echo "HMBird: $(basename "$p") does not apply"; exit 1; }
+	git -C "$C" apply "$p"
+	echo "HMBird: $(basename "$p")"
+done
 
 # the performance tuning (above)
 [ "$PERF" = 1 ] && python3 -I "$ROOT/tools/perf_tune.py" "$C" "$ROOT/perf"

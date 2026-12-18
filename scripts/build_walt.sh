@@ -24,19 +24,28 @@ set -e
 W=$ROOT/out/walt
 OUTM=$ROOT/out/waltmods
 LOG=$ROOT/out/walt-log
+# `build_walt.sh hmbird`: HMBird II's oplus_bsp_sched_ext alone (below), next to the WALT a full run
+# built -- build_vendor.sh runs it after its second chances: it links against oplus_locking_strategy
+# (g_opt_enable), which the OnePlus 13's tree builds only there, after WALT (test-88 had it undefined)
+MODE=${1:-}
 [ -f "$S/Module.symvers" ] || { echo "build_walt: build the SoC modules first"; exit 1; }
-rm -rf "$W" "$OUTM" "$LOG" && mkdir -p "$W/inc/linux" "$OUTM" "$LOG"
-: > "$ROOT/out/waltmods.list"
-cp -r "$S/kernel/sched/walt" "$W/walt"
-python3 -I "$ROOT/scripts/vendor_fix618.py" "$W/walt"
-python3 -I "$ROOT/scripts/walt_fix.py" "$W/walt"
-# its trace header names its directory from the kernel's include/trace (../../kernel/sched/walt): here
-sed -i -E "s#(define[[:space:]]+TRACE_INCLUDE_PATH[[:space:]]+)\.[^[:space:]]*#\1$W/walt#" "$W"/walt/*.h
 CONF=$W/soc-autoconf.h
-soc_autoconf "$CONF"
-OMRG=$(find "$ROOT/out/vendor" -path '*cpu/oplus_omrg/oplus_omrg.h' 2>/dev/null | head -1)
-[ -n "$OMRG" ] && ln -sfn "$OMRG" "$W/inc/linux/oplus_omrg.h"
-SYMS="$S/Module.symvers $(find "$ROOT/out/vendor" "$ROOT/out/oplus" "$ROOT/out/extra" -name Module.symvers 2>/dev/null | tr '\n' ' ') $(ls "$ROOT"/out/tp-log/*.symvers 2>/dev/null | tr '\n' ' ')"
+if [ "$MODE" = hmbird ]; then
+	[ -f "$W/walt/Module.symvers" ] && [ -f "$CONF" ] || { echo "build_walt: hmbird: no WALT built"; exit 1; }
+else
+	rm -rf "$W" "$OUTM" "$LOG" && mkdir -p "$W/inc/linux" "$OUTM" "$LOG"
+	: > "$ROOT/out/waltmods.list"
+	cp -r "$S/kernel/sched/walt" "$W/walt"
+	python3 -I "$ROOT/scripts/vendor_fix618.py" "$W/walt"
+	python3 -I "$ROOT/scripts/walt_fix.py" "$W/walt"
+	# its trace header names its directory from the kernel's include/trace (../../kernel/sched/walt): here
+	sed -i -E "s#(define[[:space:]]+TRACE_INCLUDE_PATH[[:space:]]+)\.[^[:space:]]*#\1$W/walt#" "$W"/walt/*.h
+	soc_autoconf "$CONF"
+	OMRG=$(find "$ROOT/out/vendor" -path '*cpu/oplus_omrg/oplus_omrg.h' 2>/dev/null | head -1)
+	[ -n "$OMRG" ] && ln -sfn "$OMRG" "$W/inc/linux/oplus_omrg.h"
+fi
+# (and the late SoC modules', there in hmbird mode)
+SYMS="$S/Module.symvers $(find "$ROOT/out/vendor" "$ROOT/out/oplus" "$ROOT/out/extra" "$ROOT/out/soc-late" -name Module.symvers 2>/dev/null | tr '\n' ' ') $(ls "$ROOT"/out/tp-log/*.symvers 2>/dev/null | tr '\n' ' ')"
 # OnePlus' options for WALT (modules.bzl's copts) and its headers by OnePlus' paths
 # (and the CPU close loop's callbacks: the OnePlus 13's WALT has them, its oplus_bsp_close_loop uses them)
 COPTS="-DCONFIG_OPLUS_ADD_CORE_CTRL_MASK -DCONFIG_OPLUS_FEATURE_SCHED_ASSIST -DCONFIG_OPLUS_SCHED_HALT_MASK_PRT -DCONFIG_OPLUS_FEATURE_FRAME_BOOST -DCONFIG_OPLUS_FEATURE_SCHED_EXT -DCONFIG_OPLUS_FEATURE_GEAS -DCONFIG_OPLUS_FEATURE_CPU_CLOSE_LOOP"
@@ -53,7 +62,7 @@ echo "build_walt: OnePlus' scheduler headers from $CPU"
 # 15's sources (sa_fair.h: android_rvh_replace_next_task_fair_handler(), the per-task struct). WALT
 # was built against those with the OnePlus 13's sched_assist loaded (test-62): its call of the
 # OnePlus 13's handler, which took two more arguments, corrupted its stack at the first pick
-oplus_overlay "$W/oinc" "${CPU%/kernel/cpu}"
+[ "$MODE" = hmbird ] || oplus_overlay "$W/oinc" "${CPU%/kernel/cpu}"
 INCS="-nostdinc -I$W/oinc -I$S/include -I$W/inc -I$CPU/sched -I$CPU -idirafter $C"
 # kmake <dir> <log> <extra symbols>
 kmake() {
@@ -64,6 +73,43 @@ kmake() {
 	set -e
 	return $rc
 }
+
+# oplus_bsp_sched_ext: HMBird II, OnePlus' sched_ext scheduler driver (src/hmbird: OnePlus' OnePlus 15
+# release ported to 6.18 and ColorOS 17 by Shaosu), in place of the OnePlus 13's (a /proc-only stub).
+# The scheduler itself is ColorOS' plugin, libhmbirdm.so, which its oplusHmbirdBpfManager loads on a
+# 6.12 or 6.18 kernel; without it this module stays idle. Its sources include the kernel's
+# kernel/sched/sched.h one directory above themselves: a link there. Built in hmbird mode (above), with
+# WALT on (CONFIG_SCHED_WALT, as its Kbuild) and against OnePlus' scheduler headers above
+hmbird() {
+	HB=$W/oplus_bsp_sched_ext
+	rm -rf "$HB"
+	cp -r "$ROOT/src/hmbird/vendor_ext/oplus_bsp_sched_ext" "$HB"
+	ln -sfn "$C/kernel" "$W/kernel"
+	python3 -I "$ROOT/scripts/vendor_fix618.py" "$HB"
+	# its Kbuild's object list; its include paths (its author's build tree) are this build's
+	sed -i '/^ccflags-y/,$d' "$HB/Kbuild"
+	echo "ccflags-y += -I\$(src) -I\$(src)/hmbird_II -I\$(src)/hmbird_CameraScene -I$CPU -I$CPU/sched/sched_assist -I$CPU/sched/frame_boost -I$W/walt -DCONFIG_OPLUS_SYSTEM_KERNEL_QCOM=1 -DCONFIG_SCHED_WALT=1 $COPTS" >> "$HB/Kbuild"
+	grep -q '^oplus_bsp_sched_ext-y' "$HB/Kbuild" || { echo "build_walt: src/hmbird's Kbuild has no object list"; exit 1; }
+	if kmake "$HB" "$LOG/oplus_bsp_sched_ext.log" "$SYMS $W/walt/Module.symvers" && [ -f "$HB/oplus_bsp_sched_ext.ko" ]; then
+		# the OnePlus 13's stub, built by build_vendor.sh, makes way
+		rm -f "$ROOT/out/vendormods/oplus_bsp_sched_ext.ko"
+		sed -i '/^oplus_bsp_sched_ext$/d' "$ROOT/out/vendormods.list" 2> /dev/null || true
+		cp "$HB/oplus_bsp_sched_ext.ko" "$OUTM/"
+		echo oplus_bsp_sched_ext >> "$ROOT/out/waltmods.list"
+		echo "build_walt: oplus_bsp_sched_ext: built (HMBird II, $(git -C "$ROOT/src/hmbird" rev-parse --short HEAD))"
+	else
+		echo "build_walt: oplus_bsp_sched_ext: FAILED (HMBird II; the OnePlus 13's stub stays)"
+		grep -E ': (fatal )?error: |^ERROR: modpost|WARNING: modpost: .*undefined' "$LOG/oplus_bsp_sched_ext.log" | sed -E "s|$W/||" | sort -u | head -40 || true
+		rc=1
+	fi
+}
+
+if [ "$MODE" = hmbird ]; then
+	rc=0
+	hmbird
+	echo "build_walt: $(ls "$OUTM" | tr '\n' ' ')"
+	exit $rc
+fi
 
 # sched-walt: its objects as its registry entry lists them
 OBJS=$(python3 -I - "$S/kernel/sched/walt/modules.bzl" <<'PY'

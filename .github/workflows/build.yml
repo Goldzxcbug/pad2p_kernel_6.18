@@ -23,6 +23,10 @@ on:
         description: Performance tuning (perf/, tools/perf_tune.py; from walunt236/op13_kernel_6.18)
         type: boolean
         default: true
+      memcomp:
+        description: memcomp in place of zram (perf/memcomp, from walunt236; experimental, needs perf)
+        type: boolean
+        default: false
 
 concurrency:
   group: build-${{ github.ref }}
@@ -37,7 +41,8 @@ jobs:
       CCACHE_MAXSIZE: 9G
       CCACHE_COMPRESS: 'true'
       OP13_LOGGER: ${{ inputs.logger && '1' || '0' }}
-      OP13_PERF: ${{ inputs.perf && '1' || '0' }}
+      OP13_PERF: ${{ (github.event_name == 'push' || inputs.perf) && '1' || '0' }}
+      OP13_MEMCOMP: ${{ inputs.memcomp && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -76,7 +81,7 @@ jobs:
           echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list > /dev/null
           sudo apt-get update -qq
           sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev libdw-dev zlib1g-dev cmake cpio lz4 zstd \
-            ccache kmod python3 clang-22 lld-22 llvm-22
+            ccache kmod python3 clang-22 lld-22 llvm-22 zip unzip qemu-user-static
           /usr/lib/llvm-22/bin/clang --version | head -1
           # pahole (the kernel's BTF): Ubuntu 24.04's 1.25 stops at 4096 per-CPU variables and writes
           # BTF 6.18's resolve_btfids refuses ("load BTF from vmlinux.unstripped: Invalid argument",
@@ -181,6 +186,21 @@ jobs:
         continue-on-error: true
         run: bash scripts/build_ksu_lkm.sh all
 
+      # the AnyKernel3 zip (scripts/build_ak3.sh: boot-full's kernel into the tablet's own boot, so its AVB
+      # footer and patch level stay the ROM's), then flashed onto fake boot partitions with its own
+      # AnyKernel3 steps (scripts/test_ak3.sh): a stock-like boot and boot-full itself. The zip's tools are
+      # arm64 and run under qemu-user on the runner
+      - name: AnyKernel3 zip
+        id: ak3
+        if: steps.bootimg.outcome == 'success'
+        continue-on-error: true
+        run: |
+          export QEMU_AARCH64=$(command -v qemu-aarch64-static)
+          test -x "$QEMU_AARCH64"
+          bash scripts/build_ak3.sh
+          bash scripts/test_ak3.sh out/boot/AnyKernel3-pad2p.zip
+          bash scripts/test_ak3.sh out/boot/AnyKernel3-pad2p.zip out/boot/boot-full.img
+
       - name: Collect
         if: always()
         run: |
@@ -208,18 +228,21 @@ jobs:
           cp out/soc-kconfig/.config dist/logs/soc.config 2>/dev/null || true
           cp out/boot/*.img dist/ 2>/dev/null || true
           cp out/ksu-lkm/*.ko out/ksu-lkm/ksu-revisions.txt dist/ 2>/dev/null || true
+          cp out/boot/*.zip dist/ 2>/dev/null || true
+          cp src/pins.lock dist/logs/ 2>/dev/null || true
           cp out/boot/*.txt out/boot/*.log out/boot/depmod.err dist/logs/ 2>/dev/null || true
           cp -r out/boot/stage/rd/lib/modules dist/layer-modules 2>/dev/null && rm -f dist/layer-modules/*.ko || true
           echo "soc modules: $(ls dist/soc/*.ko 2>/dev/null | wc -l), techpack modules: $(ls dist/tp/*.ko 2>/dev/null | wc -l)"
           du -sh dist/*
 
-      - name: Upload standalone boot-full.img and KernelSU LKMs
+      - name: Upload boot-full.img, AnyKernel3 and KernelSU LKMs
         uses: actions/upload-artifact@v4
         if: always()
         with:
           name: boot-full-${{ github.run_number }}
           path: |
             out/boot/boot-full.img
+            out/boot/AnyKernel3-pad2p.zip
             out/ksu-lkm/*.ko
             out/ksu-lkm/ksu-revisions.txt
           if-no-files-found: ignore
@@ -244,14 +267,18 @@ jobs:
           for s in "SoC modules=${{ steps.soc.outcome }}" "techpack modules=${{ steps.tp.outcome }}" \
               "OnePlus boot modules=${{ steps.oplus.outcome }}" "OnePlus extra modules=${{ steps.extra.outcome }}" \
               "OnePlus drivers and WALT=${{ steps.vendor.outcome }}" "display driver=${{ steps.display.outcome }}" \
-              "boot image=${{ steps.bootimg.outcome }}" "KernelSU LKM=${{ steps.ksu_lkm.outcome }}"; do
+              "boot image=${{ steps.bootimg.outcome }}" "AnyKernel3=${{ steps.ak3.outcome }}" "KernelSU LKM=${{ steps.ksu_lkm.outcome }}"; do
             [ "${s#*=}" = success ] || { echo "::error::${s%%=*}: ${s#*=}"; fail=1; }
           done
           [ -f dist/boot-full.img ] || { echo "::error::no boot-full.img"; fail=1; }
+          [ -s dist/AnyKernel3-pad2p.zip ] || { echo "::error::no AnyKernel3-pad2p.zip"; fail=1; }
           for ko in android17-6.18_kernelsu-kowsu.ko android17-6.18_kernelsu-official.ko android17-6.18_kernelsu-bakasu.ko; do
             [ -f "dist/$ko" ] || { echo "::error::no $ko"; fail=1; }
           done
+          # Do not publish a green build if HMBird fell back to the stock stub or failed CRC checks.
+          [ -s out/waltmods/oplus_bsp_sched_ext.ko ] && [ -s out/boot/stage/rd-full/lib/modules/oplus_bsp_sched_ext.ko ] \
+            || { echo "::error::HMBird II missing from boot-full"; fail=1; }
           # no OnePlus driver silently from the OnePlus 15 tree unless reviewed (scripts/check_op15_fallback.sh)
           bash scripts/check_op15_fallback.sh || fail=1
-          [ -z "$fail" ] && echo "every step built; boot-full.img and KernelSU LKMs are there"
+          [ -z "$fail" ] && echo "every step built; boot-full.img, AnyKernel3 and KernelSU LKMs are there"
           [ -z "$fail" ]

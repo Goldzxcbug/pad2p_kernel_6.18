@@ -53,11 +53,14 @@ mkdir -p "$HAVE"
 for f in $(find "$S" "$ROOT/out/gki-staging" "$ROOT/out/tpmods" "$ROOT/out/oplusmods" "$ROOT/out/extramods" -name '*.ko' 2>/dev/null); do
 	: > "$HAVE/$(basename "$f")"
 done
-# OPD2413 only loads qca_cld3_peach_v2; skip unused Wi-Fi chip variants (each compiles ~1000+ files)
-# unless OP13_SKIP_WLAN_VARIANTS is overridden to empty.
-for m in ${OP13_SKIP_WLAN_VARIANTS-qca_cld3_kiwi_v2 qca_cld3_peach}; do
-	: > "$HAVE/$m.ko"
+# nor the modules left out (device/op13/mods-drop.txt, env.sh's mods_drop), counted as had -- but
+# oplus_lock_torture, whose second chance builds it anyway (build_bootimg.sh leaves it out)
+MODS_DROP=$(mods_drop)
+for d in $MODS_DROP; do
+	[ "$d" = oplus_lock_torture ] && continue
+	: > "$HAVE/$d.ko"
 done
+echo "build_vendor: left out (device/op13/mods-drop.txt): $MODS_DROP" | tee -a "$LOG/summary.txt"
 SYMS="$S/Module.symvers $(ls "$ROOT"/out/tp-log/*.symvers "$ROOT"/out/oplus/*/Module.symvers "$ROOT"/out/extra/*/Module.symvers 2>/dev/null | tr '\n' ' ')"
 # the OnePlus 13 vendor kernel's device-tree bindings (the other chipsets' clocks), after every other
 # header: only those, its linux/ headers are 6.6's
@@ -515,7 +518,12 @@ done <<'FIXES'
 vendor/qcom/opensource/datarmnet-ext/shs/rmnet_shs_main.c|numa_drop_add(&DATARMNETe95ad852b4->
 vendor/qcom/opensource/datarmnet-ext/perf/rmnet_perf_tcp.c|!tcp_hashinfo
 vendor/oplus/kernel/mm/mm_osvelte/lowmem-dbg.c|kill_pid(task_tgid(bad_process), SIGABRT, 1);
+vendor/oplus/kernel/mm/mm_osvelte/memstat.h|op13: 6.18's ashmem is Rust
 vendor/oplus/kernel/dfr/common/shutdown_detect/shutdown_detect.c|!bdev->bd_inode
+vendor/oplus/kernel/cpu/sched/sched_assist/sa_common.h|task->sched_class == &ext_sched_class
+vendor/qcom/opensource/wlan/qca-wifi-host-cmn/qdf/linux/src/qdf_nbuf_frag.c|page_frag_cache_drain(pf_cache);
+vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_cfg80211.c|no link id here (vendor_fix618.py)
+vendor/qcom/opensource/wlan/qcacld-3.0/core/pld/src/pld_pcie.c|enum cnss_driver_status status)
 FIXES
 [ -z "$fixbad" ] || { echo "build_vendor: a OnePlus 13 driver fix did not land (above)"; exit 1; }
 echo "build_vendor: fix check: the OnePlus 13 tree has its driver fixes"
@@ -540,9 +548,8 @@ if [ -d "$ROOT/src/msm8750/drivers" ]; then
 	python3 -I "$REF/k618_fix618.py" "$P1/tree/msm8750" | grep -v 'k618_fix618: 0 files changed' || true
 	python3 -I "$ROOT/scripts/vendor_fix618.py" "$P1/tree/msm8750"
 fi
-# Skip qca_cld3_* in pass 1 (op13 6.6 tree always fails on 6.18); pass 2 (op15 6.12 tree) builds it cleanly.
-SKIP_MODS="qca_cld3_kiwi_v2 qca_cld3_peach qca_cld3_peach_v2" \
-	build "$P1" "$ST/first_stage.load:$ST/vendor_dlkm.load:$ST/system_dlkm.load" \
+# Use the SM8750 qcacld port in vendor_fix618.py.
+build "$P1" "$ST/first_stage.load:$ST/vendor_dlkm.load:$ST/system_dlkm.load" \
 	vendor/oplus vendor/st vendor/nxp vendor/oplus8850 vendor/qcom/opensource msm8750
 
 
@@ -615,16 +622,8 @@ echo "build_vendor: pass 1 built $ok; $n still wanted, from the OnePlus 15's 6.1
 if [ "$n" -gt 0 ]; then
 	P2=$W/op15
 	prepare "$P2" "$ROOT/src/mods8850" 6.12
-	# Wi-Fi comes from this tree (check_op15_fallback.sh): its log floods too (scripts/vendor_fix.py)
-	python3 -I "$ROOT/scripts/vendor_fix.py" --only qcacld "$P2/tree"
-	grep -q "op13: rate-limited" "$P2/tree/vendor/qcom/opensource/wlan/qcacld-3.0/components/pmo/core/src/wlan_pmo_suspend_resume.c" \
-		|| { echo "build_vendor: the OnePlus 15 Wi-Fi's rate limits did not land"; exit 1; }
-	# the OnePlus 13 tree's cnss2.h has this qcacld's update_status prototype (scripts/vendor_fix.py,
-	# kCFI): should the callback change here, that fix must follow
-	grep -A1 '^static void pld_pcie_uevent(struct pci_dev \*pdev,' "$P2/tree/vendor/qcom/opensource/wlan/qcacld-3.0/core/pld/src/pld_pcie.c" \
-		| grep -q 'enum cnss_driver_status status)' \
-		|| { echo "build_vendor: the OnePlus 15 qcacld's pld_pcie_uevent no longer takes enum cnss_driver_status: scripts/vendor_fix.py's cnss2.h fix must follow"; exit 1; }
-	build "$P2" "$W/wanted2.txt" vendor/oplus vendor/qcom/opensource
+	SKIP_MODS="qca_cld3_kiwi_v2 qca_cld3_peach qca_cld3_peach_v2" \
+		build "$P2" "$W/wanted2.txt" vendor/oplus vendor/qcom/opensource
 fi
 
 # WALT (scripts/build_walt.sh: sched-walt, sched-penalty, oplus_bsp_close_loop), here: it links against
@@ -634,7 +633,7 @@ fi
 set +e
 bash "$ROOT/scripts/build_walt.sh" > "$LOG/walt.txt" 2>&1
 set -e
-grep '^build_walt: ' "$LOG/walt.txt" | tee -a "$LOG/summary.txt" || true
+grep -E '^build_walt: |: (fatal )?error: |^ERROR: modpost' "$LOG/walt.txt" | tee -a "$LOG/summary.txt" || true
 WSYMS=
 [ -f "$ROOT/out/waltmods/sched-walt.ko" ] && WSYMS=$(find "$ROOT/out/walt" -name Module.symvers | tr '\n' ' ')
 SYMS="$SYMS $WSYMS"
@@ -703,7 +702,18 @@ for round in 1 2; do
 	[ "$again" -eq 1 ] || break
 done
 
+# HMBird II's oplus_bsp_sched_ext (scripts/build_walt.sh hmbird), with WALT: it links against
+# oplus_locking_strategy (g_opt_enable), which the OnePlus 13's tree builds only in the second chances
+if [ -f "$ROOT/out/waltmods/sched-walt.ko" ]; then
+	set +e
+	bash "$ROOT/scripts/build_walt.sh" hmbird > "$LOG/hmbird.txt" 2>&1
+	set -e
+	grep -E '^build_walt: |: (fatal )?error: |^ERROR: modpost' "$LOG/hmbird.txt" | tee -a "$LOG/summary.txt" || true
+fi
+
 n=$(still_wanted "$LOG/failed.txt")
+# (a member left out, oplus_bsp_hybridswap_zram with memcomp, is not one)
+for d in $MODS_DROP; do sed -i "/^$d\$/d" "$W/sg-held.txt"; done
 # the scheduler group's members held out of pass 2 and still not built
 for m in $(cat "$W/sg-held.txt"); do
 	[ -f "$OUTM/$m.ko" ] || { echo "$m.ko" >> "$LOG/failed.txt"; n=$((n + 1)); }
