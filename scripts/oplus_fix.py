@@ -563,6 +563,20 @@ EDITS = [
      "\t\tif (validate_message(bcdev, resp_msg, len) &&\n\t\t    resp_msg->property_id < pst->prop_count) {\n"
      "\t\t\tpst->prop[resp_msg->property_id] = resp_msg->property_id == OPLUS_USB_TYPE ?\n"
      "\t\t\t\top13_fw_usb_type(resp_msg->value) : resp_msg->value;\t/* op13 */\n"),
+    # qcacld (Wi-Fi): 6.7 dropped wireless_dev's mtx, and the 6.7+ hdd_wiphy_lock() took only the wiphy:
+    # the SoftAP's channel-switch and CSA paths (wlan_hdd_hostapd.c) call hdd_wiphy_lock(NULL, wdev),
+    # so wiphy_lock(NULL): a NULL mutex_lock, a panic when the hotspot changes channel. They lock the
+    # wdev's wiphy instead (from JlANBA/op13_kernel_6.18 dee6b61)
+    ("hdd/inc/wlan_hdd_main.h",
+     "#else\nstatic inline void hdd_wiphy_lock(struct wiphy *wiphy, struct wireless_dev *dev_ptr)\n"
+     "{\n\twiphy_lock(wiphy);\n}\n\n"
+     "static inline void hdd_wiphy_unlock(struct wiphy *wiphy, struct wireless_dev *dev_ptr)\n"
+     "{\n\twiphy_unlock(wiphy);\n}\n#endif",
+     "#else\nstatic inline void hdd_wiphy_lock(struct wiphy *wiphy, struct wireless_dev *dev_ptr)\n"
+     "{\n\tif (!wiphy && dev_ptr)\t/* op13: the wdev's wiphy, 6.7+ (scripts/oplus_fix.py) */\n"
+     "\t\twiphy = dev_ptr->wiphy;\n\tif (wiphy)\n\t\twiphy_lock(wiphy);\n}\n\n"
+     "static inline void hdd_wiphy_unlock(struct wiphy *wiphy, struct wireless_dev *dev_ptr)\n"
+     "{\n\tif (!wiphy && dev_ptr)\n\t\twiphy = dev_ptr->wiphy;\n\tif (wiphy)\n\t\twiphy_unlock(wiphy);\n}\n#endif"),
     ("oplus_adsp_voocphy.c", "#include <../charger_ic/oplus_hal_sm8450.h>", '#include "../charger_ic/oplus_hal_sm8450.h"'),
     ("oplus_adsp_voocphy.c", "#include <../charger_ic/oplus_hal_adsp.h>", '#include "../charger_ic/oplus_hal_adsp.h"'),
     ("oplus_chglib.c", "#include <../voocphy/oplus_voocphy.h>", '#include "../oplus_voocphy.h"'),
