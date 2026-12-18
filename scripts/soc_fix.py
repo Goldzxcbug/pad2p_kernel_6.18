@@ -103,6 +103,22 @@ EDITS = [
      "\tret = ops->unmap_pages(ops, iova, pgsize, pgcount, gather);\n"
      "\tif (ret && gather)\t/* op13: so iommu_iotlb_sync() flushes (scripts/soc_fix.py) */\n"
      "\t\tiommu_iotlb_gather_add_range(gather, iova, ret);\n\tif (ret)\n"),
+    # ColorOS 17.0.2.300's dtbo shrinks the modem's memory and disables its second DSM partition
+    # (dsm_partition_2_region@89300000, the last of modem_pas' memory-regions). A disabled
+    # reserved-memory node is not reserved, so its 10.5 MB go to the page allocator; this driver still
+    # handed it to the modem (qcom_scm_assign_mem) when the modem started, about 9.5 s in, and the next
+    # kernel or GPU access to those pages took a synchronous external abort (analysis: JlANBA). A
+    # disabled region is skipped, and not taken back on stop either
+    ("drivers/remoteproc/qcom_q6v5_pas.c",
+     "\t\t\tdev_err(adsp->dev, \"missing shareable memory-region %d\\n\", offset);\n\t\t\treturn -EINVAL;\n\t\t}\n",
+     "\t\t\tdev_err(adsp->dev, \"missing shareable memory-region %d\\n\", offset);\n\t\t\treturn -EINVAL;\n\t\t}\n"
+     "\t\tif (!of_device_is_available(node)) {\t/* op13: not reserved, Linux's (scripts/soc_fix.py) */\n"
+     "\t\t\tof_node_put(node);\n\t\t\tadsp->region_assign_size[offset] = 0;\n\t\t\tcontinue;\n\t\t}\n"),
+    ("drivers/remoteproc/qcom_q6v5_pas.c",
+     "\tfor (offset = 0; offset < adsp->region_assign_count; ++offset) {\n\t\tperm.vmid = QCOM_SCM_VMID_HLOS;\n",
+     "\tfor (offset = 0; offset < adsp->region_assign_count; ++offset) {\n"
+     "\t\tif (!adsp->region_assign_size[offset])\t/* op13: a disabled region (scripts/soc_fix.py) */\n\t\t\tcontinue;\n"
+     "\t\tperm.vmid = QCOM_SCM_VMID_HLOS;\n"),
     # 6.18's blk-crypto calls the standard key type RAW
     ("drivers/mmc/host/cqhci-crypto.c", "profile->key_types_supported = BLK_CRYPTO_KEY_TYPE_STANDARD;",
      "profile->key_types_supported = BLK_CRYPTO_KEY_TYPE_RAW;"),
