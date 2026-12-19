@@ -619,13 +619,36 @@ def bootloader_args():
          "\tif (!ret && val)\n\t\tstack_depot_disabled = true;\n\treturn ret;\n}\n")
 
 
-# ---- hot text on a 64 KB boundary (walunt236, opt/common_fix.py, 63d87b8) ----
-# AutoFDO puts hot functions in .text.hot; starting it on a contiguous-PTE (16 pages) boundary keeps it
-# from straddling one more 64 KB iTLB block than it needs. At most 60 KB more Image
+# ---- hot text on a 2 MB boundary (walunt236, opt/common_fix.py, 63d87b8 then f622e2f) ----
+# AutoFDO puts hot functions in .text.hot; starting it on a 2 MB (PMD block) boundary keeps it out of
+# .text.unlikely's block, so the hot code sits in as few 2 MB iTLB blocks as it can. At most 2 MB of
+# padding in the Image (zeros: next to nothing compressed)
 def hot_text():
     edit("include/asm-generic/vmlinux.lds.h",
          "\t\tTEXT_UNLIKELY\t\t\t\t\t\t\\\n\t\t. = ALIGN(PAGE_SIZE);\t\t\t\t\t\\\n\t\tTEXT_HOT\t\t\t\t\t\t\\\n",
-         "\t\tTEXT_UNLIKELY\t\t\t\t\t\t\\\n\t\t. = ALIGN(PAGE_SIZE * 16);\t/* op13 perf: 64 KB, CONT_PTE (tools/perf_tune.py) */\t\\\n\t\tTEXT_HOT\t\t\t\t\t\t\\\n")
+         "\t\tTEXT_UNLIKELY\t\t\t\t\t\t\\\n\t\t. = ALIGN(SZ_2M);\t/* op13 perf: 2 MB, a PMD block (tools/perf_tune.py) */\t\\\n\t\tTEXT_HOT\t\t\t\t\t\t\\\n")
+
+
+# ---- binder's debug messages off the hot path (walunt236, opt/common_fix.py, 2959916) ----
+# binder_debug() is an out-of-line varargs function that binder_ioctl and binder_transaction call on
+# every transaction only for it to test the debug mask; the test moves to the call sites (a macro),
+# the message to a noinline slow path. binder_alloc_debug's test gets unlikely()
+def binder_debug():
+    edit("drivers/android/binder.c",
+         "static __printf(2, 3) void binder_debug(int mask, const char *format, ...)\n{\n",
+         "static noinline __printf(2, 3) void __binder_debug(int mask, const char *format, ...)\n{\n")
+    edit("drivers/android/binder.c",
+         "\t\tpr_info_ratelimited(\"%pV\", &vaf);\n\t\tva_end(args);\n\t}\n}\n",
+         "\t\tpr_info_ratelimited(\"%pV\", &vaf);\n\t\tva_end(args);\n\t}\n}\n\n"
+         "/* op13 perf: the mask test at the call sites, the message out of line (tools/perf_tune.py) */\n"
+         "#define binder_debug(mask, x...) \\\n"
+         "\tdo { \\\n"
+         "\t\tif (unlikely(binder_debug_mask & (mask))) \\\n"
+         "\t\t\t__binder_debug(mask, x); \\\n"
+         "\t} while (0)\n")
+    edit("drivers/android/binder_alloc.c",
+         "\t\tif (binder_alloc_debug_mask & mask) \\\n",
+         "\t\tif (unlikely(binder_alloc_debug_mask & (mask))) \\\n")
 
 
 def main(argv):
@@ -643,6 +666,7 @@ def main(argv):
     bbml2()
     bootloader_args()
     hot_text()
+    binder_debug()
     print(f"perf_tune: {len(changed)} changes" + (f" ({', '.join(sorted(set(changed)))})" if changed else ""))
     return 0
 
