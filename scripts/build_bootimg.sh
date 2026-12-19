@@ -81,15 +81,18 @@ done
 # options from it). Loaded first, the SoC's took the name "msm-adreno-tz", KGSL's registration
 # failed with -EINVAL and KGSL turned GPU frequency scaling off ("Failed to add adreno tz governor:
 # -22", test-70). Nothing else uses them.
-# And qcom_dynamic_ramoops: disabled for daily use (no ramoops persistent logging; also conflicts
-# with built-in ramoops when OP13_LOGGER=1).
+# Keep qcom_dynamic_ramoops in daily builds so the stock DT /soc/qcom_ramoops node
+# (ramoops-region) binds to pstore's ramoops driver and preserves /sys/fs/pstore/console-ramoops-0
+# across crashes, matching stock 6.6. Drop it only when OP13_LOGGER=1, where the bring-up
+# command line registers built-in ramoops directly.
 # And oplus_bsp_memleak_detect, a debug module: the OnePlus 13's does not build on 6.18 (mm/slab.h
 # internals), and the OnePlus 15's carries 6.12 copies of the slab allocator's structures (which 6.18
 # changed: sheaves, barn) and hooks kmalloc_slab when it loads (kmalloc_debug=1): slab corruption.
 # Nothing depends on it (walunt236/op13_kernel_6.18, 53d169b)
 # Both PM8008 drivers have the same internal module name. Keep the QPNP
 # qcom_pm8008-regulator.ko specified in OPD2413's vendor_dlkm.load.
-DROP="qcom-pm8008-regulator qcom-dload-mode governor_msm_adreno_tz governor_gpubw_mon qcom_dynamic_ramoops $(mods_drop)"
+DROP="qcom-pm8008-regulator qcom-dload-mode governor_msm_adreno_tz governor_gpubw_mon $(mods_drop)"
+[ "$LOGGER" = 1 ] && DROP="$DROP qcom_dynamic_ramoops"
 for d in $DROP; do rm -f "$K/$d.ko"; done
 # modules the boot cannot do without: a techpack that failed to link leaves them out without stopping
 # its build (test-26 lost securemsm and msm_drm that way, and with them KeyMint and the display);
