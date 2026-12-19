@@ -46,7 +46,15 @@ KMAKE=(make -C "$C" O="$O" ARCH=arm64 LLVM=1 LLVM_IAS=1 LOCALVERSION= KCPPFLAGS=
 # samples for count as cold, so modules built outside the tree do without it. The relink must pass it
 # too, or every object is rebuilt without it
 AFDO=()
-if [ "${OP13_PERF:-1}" = 1 ]; then AFDO=(CLANG_AUTOFDO_PROFILE="$ROOT/perf/kernel.afdo"); fi
+if [ "${OP13_PERF:-1}" = 1 ]; then
+	if [ "${OP13_AFDO:-}" = "none" ]; then
+		:
+	elif [ -n "${OP13_AFDO:-}" ]; then
+		AFDO=(CLANG_AUTOFDO_PROFILE="$OP13_AFDO")
+	else
+		AFDO=(CLANG_AUTOFDO_PROFILE="$ROOT/perf/kernel.afdo")
+	fi
+fi
 
 # mods_drop: the modules left out (device/op13/mods-drop.txt; with memcomp, OP13_MEMCOMP=1, also
 # perf/memcomp/mods-drop.txt), by name
