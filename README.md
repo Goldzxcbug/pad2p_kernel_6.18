@@ -2,7 +2,7 @@
 
 A port of Google's Android Common Kernel **6.18** to the **OnePlus 13** (Snapdragon 8 Elite, SM8750 / `sun`), with all of the phone's vendor drivers rebuilt for 6.18.
 
-**Status:** boots to ColorOS 16 and ColorOS 17, 17.0.2.300 included (from test-96 on), with everything tested working. Latest build: **test-96** (2026-12-18) on 6.18.68, with KernelSU built in, walunt236's later performance work, fgetpriority, 100 W charging on any cable, the OnePlus 13's own Wi-Fi driver, HMBird II's kernel side and NoMount, and an AnyKernel3 zip that flashes the kernel into your own `boot`. It can be flashed as well as run with `fastboot boot`, and boots with SELinux enforcing. Builds are test releases.
+**Status:** boots to ColorOS 16 and ColorOS 17, 17.0.2.300 included (from test-96 on), with everything tested working. Latest build: **test-97** (2026-12-20) on 6.18.68, with KernelSU built in, walunt236's later performance work, fgetpriority, 100 W charging on any cable, the OnePlus 13's own Wi-Fi driver, HMBird II's kernel side and NoMount, and an AnyKernel3 zip that flashes the kernel into your own `boot`. It can be flashed as well as run with `fastboot boot`, and boots with SELinux enforcing. Builds are test releases.
 
 | | |
 |:--|:--|
@@ -36,6 +36,9 @@ Everything below works on test-88.
 ## Known issues
 
 - **Going back to stock `boot` on a ROM older than ColorOS 17.0.2.300 boot-loops into recovery** (test-92 on). test-92's image carries the patch level 2026-12-01; once it has booted, the keystore is at that level, and the ROM's own `boot` is a downgrade. Don't wipe `/data`: make your stock `boot.img` carry the same level with [`scripts/stock_boot.sh`](scripts/stock_boot.sh) (`bash scripts/stock_boot.sh boot.img`, needs python3, curl and openssl) and flash the `boot-spl2026-12-01.img` it writes. It's still the stock kernel, and no ROM update is needed.
+
+- **Standby drain with Wi-Fi on is still about 70–90 mA** (issue #5, test-95). The phone is suspended 93% of the time, but Wi-Fi wakes it often (`wlan_wake_irq`), and the Wi-Fi PCIe device sometimes refuses to suspend (`0000:01:00.0 failed to suspend: -11`).
+- **A CoreSight clock warning floods the kernel log** (issue #5): `qdss already disabled` / `qdss already unprepared` from `funnel_runtime_suspend`, many times a second while the phone is awake. Each warning costs CPU and pushes the rest of the log out of the buffer. Under investigation.
 
 Each release's notes list what changed and anything known to be broken in that build.
 
@@ -145,6 +148,7 @@ Also from the fork: KernelSU built in and every source but the kernel itself at 
 | Charging | 6.18 added two USB charger types (`PD_SPR_AVS`, `PD_PPS_SPR_AVS`) before `APPLE_BRICK_ID` in the kernel's list, so its number moved from 9 to 11. The charger firmware (ADSP) still sends 6.6's numbers, and OnePlus' charger driver reads them as the kernel's: the 100 W brick on a non-OnePlus cable, which the firmware reports as 9, was taken for a plain USB port and charged at 500 mA | The driver turns the firmware's 9 into the kernel's `APPLE_BRICK_ID`, and the build checks the fix is there (test-95) |
 | Boot (ColorOS 17.0.2.300) | 17.0.2.300's dtbo shrinks the modem's memory and disables its second DSM partition (`dsm_partition_2_region@89300000`). A disabled reserved-memory node is not reserved, so its 10.5 MB went to Linux, but the modem loader (`qcom_q6v5_pas`) still handed it to the modem when the modem started, about 9.5 s in: Linux's next access to those pages took a synchronous external abort and the phone stopped at the OnePlus logo | Disabled memory regions are not given to the modem; older ROMs disable none, so nothing changes there (test-96, analysis and fix by [JlANBA](https://github.com/JlANBA/op13_kernel_6.18)) |
 | Wi-Fi hotspot | 6.7 dropped `wireless_dev`'s mutex; qcacld's 6.7+ `hdd_wiphy_lock()` took only the `wiphy` argument, and the hotspot's channel-switch paths pass none: `wiphy_lock(NULL)`, a panic when the hotspot changes channel | The `wdev`'s `wiphy` is locked (test-96, from [JlANBA](https://github.com/JlANBA/op13_kernel_6.18)) |
+| Mobile data | IPA's GSI driver called `BUG()` when a data channel didn't start in time, a kernel panic instead of an error (walunt236) | The start timeout is returned as an error; every caller already handles it (test-97 on) |
 
 ## Building
 
