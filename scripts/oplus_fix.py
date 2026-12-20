@@ -577,6 +577,15 @@ EDITS = [
      "\t\twiphy = dev_ptr->wiphy;\n\tif (wiphy)\n\t\twiphy_lock(wiphy);\n}\n\n"
      "static inline void hdd_wiphy_unlock(struct wiphy *wiphy, struct wireless_dev *dev_ptr)\n"
      "{\n\tif (!wiphy && dev_ptr)\n\t\twiphy = dev_ptr->wiphy;\n\tif (wiphy)\n\t\twiphy_unlock(wiphy);\n}\n#endif"),
+    # IPA (GSI): a channel that has not started by GSI_START_CMD_TIMEOUT_MS hit GSI_ASSERT(), which is
+    # BUG(): a panic, with gsi_ctx->mlock still held. Every caller (ipa_dp.c and the rest) handles an
+    # error from gsi_start_channel(), so the lock is let go and the error returned (walunt236 ce4522d,
+    # JlANBA/op13_kernel_6.18 6d4a847)
+    ("gsi/gsi.c",
+     "\t\tgsi_dump_ch_info(chan_hdl);\n\t\tGSI_ASSERT();\n\t}\n\n\tGSIDBG(\"GSI Channel=%lu Start success\\n\", chan_hdl);\n",
+     "\t\tgsi_dump_ch_info(chan_hdl);\n"
+     "\t\tmutex_unlock(&gsi_ctx->mlock);\t/* op13: an error, not BUG() (scripts/oplus_fix.py) */\n"
+     "\t\treturn -GSI_STATUS_ERROR;\n\t}\n\n\tGSIDBG(\"GSI Channel=%lu Start success\\n\", chan_hdl);\n"),
     ("oplus_adsp_voocphy.c", "#include <../charger_ic/oplus_hal_sm8450.h>", '#include "../charger_ic/oplus_hal_sm8450.h"'),
     ("oplus_adsp_voocphy.c", "#include <../charger_ic/oplus_hal_adsp.h>", '#include "../charger_ic/oplus_hal_adsp.h"'),
     ("oplus_chglib.c", "#include <../voocphy/oplus_voocphy.h>", '#include "../oplus_voocphy.h"'),
