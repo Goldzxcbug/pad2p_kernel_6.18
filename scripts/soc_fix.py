@@ -103,6 +103,35 @@ EDITS = [
      "\tret = ops->unmap_pages(ops, iova, pgsize, pgcount, gather);\n"
      "\tif (ret && gather)\t/* op13: so iommu_iotlb_sync() flushes (scripts/soc_fix.py) */\n"
      "\t\tiommu_iotlb_gather_add_range(gather, iova, ret);\n\tif (ret)\n"),
+    # ColorOS 17.0.2.300's dtbo shrinks the modem's memory and disables its second DSM partition
+    # (dsm_partition_2_region@89300000, the last of modem_pas' memory-regions). A disabled
+    # reserved-memory node is not reserved, so its 10.5 MB go to the page allocator; this driver still
+    # handed it to the modem (qcom_scm_assign_mem) when the modem started, about 9.5 s in, and the next
+    # kernel or GPU access to those pages took a synchronous external abort. Disabled memory-region
+    # nodes are skipped, and what was never assigned (size 0) is not taken back on stop
+    # (JlANBA/op13_kernel_6.18 dee6b61, his analysis and fix)
+    ("drivers/remoteproc/qcom_q6v5_pas.c",
+     "\t\tif (!node) {\n"
+     "\t\t\tdev_err(adsp->dev, \"missing shareable memory-region %d\\n\", offset);\n"
+     "\t\t\treturn -EINVAL;\n"
+     "\t\t}\n\n"
+     "\t\tret = of_address_to_resource(node, 0, &r);\n",
+     "\t\tif (!node) {\n"
+     "\t\t\tdev_err(adsp->dev, \"missing shareable memory-region %d\\n\", offset);\n"
+     "\t\t\treturn -EINVAL;\n"
+     "\t\t}\n\n"
+     "\t\tif (!of_device_is_available(node)) {\n"
+     "\t\t\tof_node_put(node);\n"
+     "\t\t\tcontinue;\n"
+     "\t\t}\n\n"
+     "\t\tret = of_address_to_resource(node, 0, &r);\n"),
+    ("drivers/remoteproc/qcom_q6v5_pas.c",
+     "\tfor (offset = 0; offset < adsp->region_assign_count; ++offset) {\n"
+     "\t\tperm.vmid = QCOM_SCM_VMID_HLOS;\n",
+     "\tfor (offset = 0; offset < adsp->region_assign_count; ++offset) {\n"
+     "\t\tif (!adsp->region_assign_size[offset])\n"
+     "\t\t\tcontinue;\n"
+     "\t\tperm.vmid = QCOM_SCM_VMID_HLOS;\n"),
     # 6.18's blk-crypto calls the standard key type RAW
     ("drivers/mmc/host/cqhci-crypto.c", "profile->key_types_supported = BLK_CRYPTO_KEY_TYPE_STANDARD;",
      "profile->key_types_supported = BLK_CRYPTO_KEY_TYPE_RAW;"),
