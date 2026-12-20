@@ -312,8 +312,25 @@ EDITS = [
      "\t} else {\n"
      "\t\tqcom_scm_set_download_mode(QCOM_DOWNLOAD_NODUMP);\n"
      "\t\tqcom_scm_disable_sdi();\n"
+     "\t\tif (oops_in_progress)\n"
+     "\t\t\treboot_mode = REBOOT_WARM;\n"
      "\t}\n\n"
      "\tif ((reboot_mode == REBOOT_WARM &&\n"),
+    # Clear XBL's default TCSR 0x20 (MINIDUMP) cookie at probe when download_mode is off so
+    # unexpected panics/watchdog bites warm-reboot into Android (preserving ramoops in pstore)
+    # instead of stalling in 05c6:900e CrashDump (where forced hard-reset wipes DRAM).
+    ("drivers/firmware/qcom/qcom_scm.c",
+     "\tif (download_mode)\n"
+     "\t\tqcom_scm_set_download_mode(QCOM_DOWNLOAD_FULLDUMP);\n",
+     "\tif (download_mode)\n"
+     "\t\tqcom_scm_set_download_mode(QCOM_DOWNLOAD_FULLDUMP);\n"
+     "\telse\n"
+     "\t\tqcom_scm_set_download_mode(QCOM_DOWNLOAD_NODUMP);\n"),
+    # Do not let qcom_wdt_core's restart handler (prio 255) force a watchdog bite on panic before
+    # qcom_scm_do_restart (prio 130) can clear DLOAD/SDI and issue a clean warm reset for pstore.
+    ("drivers/soc/qcom/qcom_wdt_core.c",
+     "\tif (WDOG_BITE_ON_PANIC && wdog_dd->in_panic) {\n",
+     "\tif (0 && WDOG_BITE_ON_PANIC && wdog_dd->in_panic) {\n"),
     # Always clear Qualcomm's DLOAD cookie and disable SDI on clean shutdown/reboot (without loading
     # qcom-dload-mode.ko in first stage, which hangs boot on OPD2413), before halting the SPMI PMIC
     # arbiter so normal restarts do not drop into 05c6:900e crashdump mode.

@@ -24,9 +24,10 @@ GKI_MODS="MTD MTD_BLKDEVS MTD_BLOCK MTD_OOPS MTD_BLOCK2MTD MTD_OF_PARTS QCOM_PMI
 # against the kernel's exported rndis_* symbols cleanly without modpost duplicate-symbol errors.
 GKI_SELECTED="SND_SOC_HDMI_CODEC"
 # Droidspaces container support (aligned with sm8750_Droidspaces fastbuild_6.6.89.yml:
-# standard + native 6.18 NTSYNC + TMPFS_XATTR/POSIX_ACL) and Anland foreground scheduling
-# (UNIX_DIAG + PROC_CHILDREN). PID_NS safety guards for sched_assist/midas are in scripts/oplus_fix.py.
+# standard + native 6.18 NTSYNC + TMPFS_XATTR/POSIX_ACL). The WALT bridge uses
+# task and group clamps. PID_NS safety guards for sched_assist/midas are in scripts/oplus_fix.py.
 CONTAINER_OPTS="NAMESPACES PID_NS IPC_NS USER_NS SYSVIPC POSIX_MQUEUE DEVTMPFS
+	UCLAMP_TASK UCLAMP_TASK_GROUP
 	NETFILTER_XT_MATCH_ADDRTYPE NETFILTER_XT_TARGET_LOG NETFILTER_XT_MATCH_RECENT
 	NETFILTER_XT_SET IP6_NF_NAT IP6_NF_TARGET_MASQUERADE IP_NF_TARGET_TTL IP6_NF_TARGET_HL
 	IP_SET IP_SET_BITMAP_IP IP_SET_BITMAP_IPMAC IP_SET_BITMAP_PORT
@@ -58,7 +59,7 @@ for c in $CONTAINER_OPTS; do args="$args -e $c"; done
 # builds hwmon.c). android17-6.18-lts' gki_defconfig builds HWMON in and the kernel's CoreSight as
 # modules: duplicate exports for the SoC's hwmon and two coresight.ko.
 $C/scripts/config --file "$O/.config" $args -d STATIC_USERMODEHELPER \
-	-e DEBUG_INFO_BTF -e MODULE_ALLOW_BTF_MISMATCH -e MEMCG_V1 -e RD_ZSTD \
+	-e DEBUG_INFO_BTF -e MODULE_ALLOW_BTF_MISMATCH -e MEMCG_V1 -e RD_ZSTD -e BPF_UNPRIV_DEFAULT_OFF \
 	-e RUST -e GENDWARFKSYMS -d MODULE_SIG_SHA1 -e MODULE_SIG_SHA256 --set-val LOG_BUF_SHIFT 18 \
 	--set-val IP_SET_MAX 65534 \
 	-d HWMON -d CORESIGHT -e PID_IN_CONTEXTIDR -e CMDLINE_EXTEND \
@@ -79,7 +80,7 @@ PERF_SW=
 [ "$PERF" = 1 ] && PERF_SW=$(grep -vE '^[[:space:]]*(#|$)' "$PCONF" | tr '\n' ' ')
 [ -n "$PERF_SW" ] && $C/scripts/config --file "$O/.config" $PERF_SW
 $M olddefconfig >> "$O/../gki-config.log" 2>&1
-CHECK="MEMCG_V1 RD_ZSTD RUST ASHMEM MODVERSIONS GENDWARFKSYMS DEBUG_INFO_DWARF5 DEBUG_INFO_BTF MODULE_ALLOW_BTF_MISMATCH MODULE_SIG_SHA256 CMDLINE_EXTEND NOMOUNT FGETPRIORITY USB_CONFIGFS_RNDIS USB_F_RNDIS $CONTAINER_OPTS"
+CHECK="BPF_UNPRIV_DEFAULT_OFF MEMCG_V1 RD_ZSTD RUST ASHMEM MODVERSIONS GENDWARFKSYMS DEBUG_INFO_DWARF5 DEBUG_INFO_BTF MODULE_ALLOW_BTF_MISMATCH MODULE_SIG_SHA256 CMDLINE_EXTEND NOMOUNT FGETPRIORITY USB_CONFIGFS_RNDIS USB_F_RNDIS $CONTAINER_OPTS"
 for c in $CHECK; do
 	grep -q "^CONFIG_$c=y" "$O/.config" || { echo "config_gki: CONFIG_$c did not take"; exit 1; }
 done

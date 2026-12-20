@@ -1,0 +1,81 @@
+diff --git a/drivers/soc/qcom/Makefile b/drivers/soc/qcom/Makefile
+--- a/drivers/soc/qcom/Makefile
++++ b/drivers/soc/qcom/Makefile
+@@ -2,6 +2,7 @@
+ CFLAGS_rpmh-rsc.o := -I$(src)
+ CFLAGS_qcom_aoss.o := -I$(src)
+ obj-$(CONFIG_QCOM_AOSS_QMP) +=	qcom_aoss.o
++obj-$(CONFIG_ARCH_QCOM) += erhai-uart.o
+ obj-$(CONFIG_QCOM_GENI_SE) +=	qcom-geni-se.o
+ obj-$(CONFIG_QCOM_COMMAND_DB) += cmd-db.o
+ obj-$(CONFIG_QCOM_GSBI)	+=	qcom_gsbi.o
+diff --git a/drivers/soc/qcom/erhai-uart.c b/drivers/soc/qcom/erhai-uart.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/soc/qcom/erhai-uart.c
+@@ -0,0 +1,65 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Erhai boots the vendor DT with serial0 enabled but blacklists the GKI
++ * serial driver to leave ttyHS to msm_geni_serial. An unbound debug UART
++ * blocks five interconnect suppliers and keeps the boot DDR vote at max.
++ */
++#include <linux/init.h>
++#include <linux/of.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++
++static bool __init erhai_serial_blacklisted(void)
++{
++	char *cmdline __free(kfree) = kstrdup(saved_command_line, GFP_KERNEL);
++	char *args, *param, *val;
++
++	if (!cmdline)
++		return false;
++
++	args = skip_spaces(cmdline);
++	while (*args) {
++		args = next_arg(args, &param, &val);
++		if (!val && !strcmp(param, "--"))
++			break;
++		if (val && !strcmp(param, "initcall_blacklist") &&
++		    parse_option_str(val, "qcom_geni_serial_init"))
++			return true;
++	}
++	return false;
++}
++
++static int __init erhai_disable_unused_uart(void)
++{
++	/* The property must outlive init memory and remain writable by OF. */
++	static struct property disabled = {
++		.name = "status",
++		.value = "disabled",
++		.length = sizeof("disabled"),
++	};
++	struct device_node *np;
++	const char *model;
++	int ret = 0;
++
++	if (!IS_ENABLED(CONFIG_KALLSYMS) || !of_machine_is_compatible("qcom,sun") ||
++	    of_property_read_string(of_root, "model", &model) ||
++	    !strstr(model, ",erhai-") || !erhai_serial_blacklisted())
++		return 0;
++
++	np = of_find_node_by_path("/soc/qcom,qupv3_1_geni_se@ac0000/qcom,qup_uart@a9c000");
++	if (!np)
++		return 0;
++
++	if (of_device_is_available(np) && of_alias_get_id(np, "serial") == 0 &&
++	    of_device_is_compatible(np, "qcom,geni-debug-uart")) {
++		ret = of_update_property(np, &disabled);
++		if (ret)
++			pr_warn("erhai: cannot disable %pOF: %d\n", np, ret);
++		else
++			pr_info("erhai: disabled unused debug UART %pOF\n", np);
++	}
++	of_node_put(np);
++	return ret;
++}
++/* Before of_platform_default_populate_init() creates supplier links. */
++postcore_initcall(erhai_disable_unused_uart);

@@ -1,0 +1,97 @@
+--- a/vendor/oplus/kernel/charger/v2/oplus_chg_vooc.c
++++ b/vendor/oplus/kernel/charger/v2/oplus_chg_vooc.c
+@@ -16,6 +16,7 @@
+ #include <linux/delay.h>
+ #include <linux/slab.h>
+ #include <linux/regmap.h>
++#include <linux/reboot.h>
+ #include <linux/list.h>
+ #include <linux/power_supply.h>
+ #ifndef CONFIG_DISABLE_OPLUS_FUNCTION
+@@ -137,6 +138,7 @@
+ 
+ struct oplus_chg_vooc {
+ 	struct device *dev;
++	struct notifier_block reboot_nb;
+ 	struct oplus_chg_ic_dev *vooc_ic;
+ 	struct oplus_mms *vooc_topic;
+ 	struct oplus_mms *wired_topic;
+@@ -6817,6 +6819,8 @@
+ #include "config/dynamic_cfg/oplus_vooc_cfg.h"
+ #endif
+ 
++static int oplus_vooc_reboot(struct notifier_block *nb, unsigned long action, void *data);
++
+ static int oplus_vooc_probe(struct platform_device *pdev)
+ {
+ 	struct oplus_chg_vooc *chip;
+@@ -6855,9 +6859,16 @@
+ 	INIT_DELAYED_WORK(&chip->fw_update_work, oplus_vooc_fw_update_work);
+ 	INIT_DELAYED_WORK(&chip->fw_update_work_fix,
+ 			  oplus_vooc_fw_update_fix_work);
+-	rc = oplus_vooc_proc_init(chip);
++	chip->reboot_nb.notifier_call = oplus_vooc_reboot;
++	rc = register_reboot_notifier(&chip->reboot_nb);
+ 	if (rc < 0)
+ 		goto proc_init_err;
++
++	rc = oplus_vooc_proc_init(chip);
++	if (rc < 0) {
++		unregister_reboot_notifier(&chip->reboot_nb);
++		goto proc_init_err;
++	}
+ 
+ 	init_completion(&chip->pdsvooc_check_ack);
+ 	init_completion(&chip->vooc_wait_bc12);
+@@ -6942,6 +6953,7 @@
+ {
+ 	struct oplus_chg_vooc *chip = platform_get_drvdata(pdev);
+ 
++	unregister_reboot_notifier(&chip->reboot_nb);
+ #if IS_ENABLED(CONFIG_OPLUS_DYNAMIC_CONFIG_CHARGER)
+ 	oplus_vooc_unreg_debug_config(chip);
+ #endif
+@@ -6985,15 +6997,17 @@
+ #endif
+ }
+ 
+-static void oplus_vooc_shutdown(struct platform_device *pdev)
+-{
+-	int rc = 0;
+-	struct oplus_chg_vooc *chip = platform_get_drvdata(pdev);
+-
+-	if (chip == NULL || chip->vooc_ic == NULL) {
+-		chg_err("chip or vooc is NULL\n");
+-		return;
+-	}
++/*
++ * Reset both charge pumps and restore the USB switch before device_shutdown()
++ * can suspend their GENI I2C adapters. The blocking notifier may sleep.
++ */
++static int oplus_vooc_reboot(struct notifier_block *nb, unsigned long action, void *data)
++{
++	struct oplus_chg_vooc *chip = container_of(nb, struct oplus_chg_vooc, reboot_nb);
++	int rc;
++
++	if (!chip->vooc_ic)
++		return NOTIFY_DONE;
+ 
+ 	if (chip->config.voocphy_support != ADSP_VOOCPHY && chip->wired_online) {
+ 		oplus_vooc_set_shutdown_mode(chip->vooc_ic);
+@@ -7005,6 +7019,8 @@
+ 			vote(chip->wired_charge_suspend_votable, SHUTDOWN_VOTER, false, 0, false);
+ 		}
+ 	}
++
++	return NOTIFY_DONE;
+ }
+ 
+ static const struct of_device_id oplus_vooc_match[] = {
+@@ -7020,7 +7036,6 @@
+ 	},
+ 	.probe		= oplus_vooc_probe,
+ 	.remove		= oplus_vooc_remove,
+-	.shutdown	= oplus_vooc_shutdown,
+ };
+ 
+ static __init int oplus_vooc_init(void)

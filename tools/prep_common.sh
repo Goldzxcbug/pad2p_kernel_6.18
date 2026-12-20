@@ -30,6 +30,19 @@ if ! git -C "$C" apply --reverse --check "$IPC_EXPORTS" 2>/dev/null; then
 fi
 git -C "$C" apply --reverse --check "$IPC_EXPORTS"
 
+# NetBpfLoad writes the sysctl first. Android 16 netd then tests map creation
+# without CAP_BPF. Apply its compatibility patch first, including on incremental
+# builds that already have the loader patch. The Erhai board fix disables
+# only the unused debug UART before the interconnect links are created.
+# The final patch provides the scheduler hooks used by WALT and cpufreq_bouncing.
+for patch in netd-bpf-array keep-bpf-default erhai-uart ds-sched-core; do
+	patch_file="$ROOT/tools/patches/$patch.patch"
+	if ! git -C "$C" apply --reverse --check "$patch_file" 2>/dev/null; then
+		git -C "$C" apply "$patch_file"
+	fi
+	git -C "$C" apply --reverse --check "$patch_file"
+done
+
 # Hide CONFIG_IP6_NF_NAT=y as 'n' in /proc/config.gz (config_data) so Android VINTF check does not
 # trigger the "There's an internal problem with your device" warning while keeping IPv6 NAT built in.
 KM=$C/kernel/Makefile

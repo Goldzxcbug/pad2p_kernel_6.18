@@ -77,6 +77,8 @@ prepare() {
 	cp -r "$SRC/vendor/oplus" "$T/vendor/oplus"
 	# Patch the charger before expanding Bazel's symlinks into copies.
 	git -C "$ROOT" apply --directory="${T#"$ROOT"/}" "$ROOT/scripts/supervooc-dpdm.patch"
+	git -C "$ROOT" apply --directory="${T#"$ROOT"/}" "$ROOT/scripts/supervooc-shutdown.patch"
+	[ "${P##*/}" = op13 ] && git -C "$ROOT" apply --directory="${T#"$ROOT"/}" "$ROOT/scripts/bouncing-ds-sched.patch"
 	# directory links inside the tree become copies, as Bazel's sandbox has them: through a link,
 	# "<dir>/../x" resolves next to the link's target (charger/bazel/v2 -> ../v2: v2's
 	# <../voocphy/...> found the old v1 voocphy, duplicate definitions in oplus_chg_v2)
@@ -524,6 +526,7 @@ vendor/oplus/kernel/dfr/common/shutdown_detect/shutdown_detect.c|!bdev->bd_inode
 vendor/oplus/kernel/cpu/sched/sched_assist/sa_common.h|task->sched_class == &ext_sched_class
 vendor/qcom/opensource/wlan/qca-wifi-host-cmn/qdf/linux/src/qdf_nbuf_frag.c|page_frag_cache_drain(pf_cache);
 vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_cfg80211.c|no link id here (vendor_fix618.py)
+vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/inc/wlan_hdd_main.h|dev_ptr->wiphy
 vendor/qcom/opensource/wlan/qcacld-3.0/core/pld/src/pld_pcie.c|enum cnss_driver_status status)
 FIXES
 [ -z "$fixbad" ] || { echo "build_vendor: a OnePlus 13 driver fix did not land (above)"; exit 1; }

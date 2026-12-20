@@ -1,0 +1,26 @@
+--- a/kernel/bpf/syscall.c
++++ b/kernel/bpf/syscall.c
+@@ -6598,6 +6598,23 @@
+ 	if (write && !ret) {
+ 		if (locked_state && unpriv_enable != 1)
+ 			return -EPERM;
++
++		/*
++		 * Android's NetBpfLoad requests 0 on every boot and treats
++		 * a failed write as fatal. Keep the OPD2413 default of 2
++		 * without opening a window for unprivileged program loads.
++		 * The loader already passed CAP_SYS_ADMIN. Matching its name
++		 * only restricts this write and never grants a capability.
++		 */
++		if (!unpriv_enable && READ_ONCE(sysctl_unprivileged_bpf_disabled) == 2) {
++			char comm[TASK_COMM_LEN];
++
++			get_task_comm(comm, current);
++			if (!strcasecmp(comm, "netbpfload") || !strcasecmp(comm, "bpfloader")) {
++				pr_info_once("bpf: retaining unprivileged_bpf_disabled=2 for %s\n", comm);
++				return 0;
++			}
++		}
+ 		*(int *)table->data = unpriv_enable;
+ 	}
+ 

@@ -464,13 +464,30 @@ SET_MON_CH_NEW = ("static int wlan_hdd_cfg80211_set_mon_ch(struct wiphy *wiphy,\
 	"\t\t\t\t       struct net_device *dev,\t/* 6.13 (vendor_fix618.py) */\n"
 	"\t\t\t\t       struct cfg80211_chan_def *chandef)\n{")
 GET_TXPOWER_CALL = "return wlan_hdd_cfg80211_get_txpower(wiphy, wdev, link_id, dbm);"
+HDD_WIPHY_LOCK_OLD = ("#else\n"
+	"static inline void hdd_wiphy_lock(struct wiphy *wiphy, struct wireless_dev *dev_ptr)\n"
+	"{\n\twiphy_lock(wiphy);\n}\n\n"
+	"static inline void hdd_wiphy_unlock(struct wiphy *wiphy, struct wireless_dev *dev_ptr)\n"
+	"{\n\twiphy_unlock(wiphy);\n}\n"
+	"#endif\n")
+HDD_WIPHY_LOCK_NEW = ("#else\n"
+	"/* 6.7+: callers like wlan_hdd_hostapd pass (NULL, dev->ieee80211_ptr) (vendor_fix618.py) */\n"
+	"static inline void hdd_wiphy_lock(struct wiphy *wiphy, struct wireless_dev *dev_ptr)\n"
+	"{\n\tif (wiphy)\n\t\twiphy_lock(wiphy);\n\telse if (dev_ptr && dev_ptr->wiphy)\n\t\twiphy_lock(dev_ptr->wiphy);\n}\n\n"
+	"static inline void hdd_wiphy_unlock(struct wiphy *wiphy, struct wireless_dev *dev_ptr)\n"
+	"{\n\tif (wiphy)\n\t\twiphy_unlock(wiphy);\n\telse if (dev_ptr && dev_ptr->wiphy)\n\t\twiphy_unlock(dev_ptr->wiphy);\n}\n"
+	"#endif\n")
 
 
 def fix_qcacld(path, text):
-	"""the three 6.13+ changes the OnePlus 13's qcacld meets: struct page_frag_cache lost .va (an
-	encoded page instead: page_frag_cache_drain() does what its drain did), cfg80211's
-	set_monitor_channel takes the net_device, and tp_fix.py's get_tx_power wrapper passes a link id
-	this release's handler does not take (it predates MLO TX power: one value per interface)."""
+	"""6.7+/6.13+ changes the OnePlus 13's qcacld meets: hdd_wiphy_lock/unlock(NULL, wdev) in 6.7+,
+	struct page_frag_cache lost .va (an encoded page instead: page_frag_cache_drain() does what its
+	drain did), cfg80211's set_monitor_channel takes the net_device, and tp_fix.py's get_tx_power
+	wrapper passes a link id this release's handler does not take (it predates MLO TX power: one
+	value per interface)."""
+	if path.endswith("/core/hdd/inc/wlan_hdd_main.h") and HDD_WIPHY_LOCK_OLD in text:
+		text = text.replace(HDD_WIPHY_LOCK_OLD, HDD_WIPHY_LOCK_NEW)
+		note(path, "hdd_wiphy_lock null wiphy")
 	if path.endswith("/qdf/linux/src/qdf_nbuf_frag.c") and QDF_DRAIN_OLD in text and "encoded_page" not in text:
 		text = text.replace(QDF_DRAIN_OLD, QDF_DRAIN_NEW)
 		note(path, "page_frag_cache drain")
@@ -872,8 +889,8 @@ def fix(path):
 		if m:
 			text = text[:m.end()] + "\n#include <soc/oplus/system/oplus_project.h> /* k618: oplus_project.h */" + text[m.end():]
 			note(path, "oplus_project.h")
+	text = fix_qcacld(path, text)
 	if path.endswith(".c"):
-		text = fix_qcacld(path, text)
 		text = fix_callbacks(path, text)
 		if re.search(r"\bdevm_gpio_request\s*\(", text) and "k618_devm_gpio_request" not in text:
 			text = re.sub(r"\bdevm_gpio_request\s*\(", "k618_devm_gpio_request(", text)

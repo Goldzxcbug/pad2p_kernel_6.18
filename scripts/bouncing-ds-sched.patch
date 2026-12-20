@@ -1,0 +1,23 @@
+diff --git a/vendor/oplus/kernel/cpu/cpufreq_bouncing/cpufreq_bouncing.c b/vendor/oplus/kernel/cpu/cpufreq_bouncing/cpufreq_bouncing.c
+--- a/vendor/oplus/kernel/cpu/cpufreq_bouncing/cpufreq_bouncing.c
++++ b/vendor/oplus/kernel/cpu/cpufreq_bouncing/cpufreq_bouncing.c
+@@ -22,6 +22,7 @@
+ #include <linux/freezer.h>
+ #include <linux/workqueue.h>
+ #include <linux/cpufreq_bouncing.h>
++#include <linux/ds_sched.h>
+ 
+ #define NSEC_TO_MSEC(val) (val / NSEC_PER_MSEC)
+ #define MSEC_TO_NSEC(val) (val * NSEC_PER_MSEC)
+@@ -602,8 +603,9 @@
+ 	/* check isolated status */
+ 	isolated = clus_isolated(pol);
+ 
+-	/* check current min_freq and limit target freq, if min_freq large than limited, reset acc */
+-	min_over_target_freq = pol->min >= cb->limit_freq;
++	/* Use the normal recovery path, including its QoS and thermal constraints. */
++	min_over_target_freq = pol->min >= cb->limit_freq ||
++			       ds_sched_bypass_bouncing(pol->cpus);
+ 	if (min_over_target_freq || isolated)
+ 		cb->acc = 0;
+ 

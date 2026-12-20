@@ -1,0 +1,472 @@
+diff --git a/cpufreq_walt.c b/cpufreq_walt.c
+--- a/cpufreq_walt.c
++++ b/cpufreq_walt.c
+@@ -78,9 +78,12 @@
+ 	    delta_ns < wg_policy->up_rate_delay_ns)
+ 		return true;
+ 
+-	if (next_freq < wg_policy->next_freq &&
+-	    delta_ns < wg_policy->down_rate_delay_ns)
+-		return true;
++	if (next_freq < wg_policy->next_freq) {
++		s64 hold = ds_sched_policy_hold_ns(wg_policy->policy->cpus);
++
++		if (delta_ns < max_t(s64, wg_policy->down_rate_delay_ns, hold))
++			return true;
++	}
+ 
+ 	return false;
+ }
+@@ -257,7 +260,8 @@
+ 	unsigned int smart_reason = 0;
+ 	struct walt_sched_cluster *cluster = cpu_cluster(wg_policy->policy->cpu);
+ 
+-	if (cluster_in_smart_lrpb(cluster))
++	if (cluster_in_smart_lrpb(cluster) ||
++	    ds_sched_uncap_smart_freq(wg_policy->policy->cpus))
+ 		goto out;
+ 
+ 	/*
+@@ -597,7 +601,7 @@
+ 
+ static void waltgov_walt_adjust(struct waltgov_cpu *wg_cpu, unsigned long cpu_util,
+ 				unsigned long nl, unsigned long *util,
+-				unsigned long *max)
++				unsigned long *max, bool ds_interactive)
+ {
+ 	struct waltgov_policy *wg_policy = wg_cpu->wg_policy;
+ 	bool is_rollover = wg_cpu->flags & WALT_CPUFREQ_ROLLOVER_BIT;
+@@ -645,7 +649,7 @@
+ 	 * sysctl_sched_conservative_pl is not set we would like to go ahead
+ 	 * with pl frequency to be inflated based on target load for that zone.
+ 	 */
+-	if (wg_policy->tunables->pl) {
++	if (wg_policy->tunables->pl || ds_interactive) {
+ 		if (sysctl_sched_conservative_pl) {
+ 			wg_policy->conservative_pl_flag = true;
+ 			wg_cpu->conservative_pl_flag = true;
+@@ -690,6 +694,8 @@
+ 	for_each_cpu(j, policy->cpus) {
+ 		struct waltgov_cpu *j_wg_cpu = &per_cpu(waltgov_cpu, j);
+ 		unsigned long j_util, j_nl;
++		unsigned int ds_floor;
++		bool ds_interactive;
+ #if IS_ENABLED(CONFIG_OPLUS_FEATURE_FRAME_BOOST)
+ 		struct rq *rq = cpu_rq(j);
+ 		struct task_struct *curr = rq->curr;
+@@ -704,12 +710,15 @@
+ 			j_nl = mult_frac(j_nl, boost + 100, 100);
+ 		}
+ 
++		/* Apply per-CPU hints before aggregation, never to unrelated CPUs. */
++		ds_interactive = ds_sched_cpu_hint(j, &ds_floor);
++		j_util = max_t(unsigned long, j_util, ds_floor);
+ 		if (j_util > util) {
+ 			util = j_util;
+ 			wg_policy->driving_cpu = j;
+ 		}
+ 
+-		waltgov_walt_adjust(j_wg_cpu, j_util, j_nl, &util, &max);
++		waltgov_walt_adjust(j_wg_cpu, j_util, j_nl, &util, &max, ds_interactive);
+ 	}
+ 
+ #if IS_ENABLED(CONFIG_OPLUS_FEATURE_FRAME_BOOST)
+@@ -764,7 +773,8 @@
+ 		return;
+ 	}
+ 
+-	if (!wg_policy->tunables->pl && flags & WALT_CPUFREQ_PL_BIT)
++	if (!wg_policy->tunables->pl && (flags & WALT_CPUFREQ_PL_BIT) &&
++	    !ds_sched_policy_active(cpumask_of(wg_cpu->cpu)))
+ 		return;
+ 
+ #if IS_ENABLED(CONFIG_OPLUS_FEATURE_FRAME_BOOST)
+diff --git a/walt.c b/walt.c
+--- a/walt.c
++++ b/walt.c
+@@ -5175,6 +5175,7 @@
+ 	struct walt_task_struct *wts = (struct walt_task_struct *)android_task_vendor_data(p);
+ 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
+ 	bool double_enqueue = false;
++	unsigned int freq_flags = 0;
+ 	int mid_cluster_cpu;
+ 
+ #if IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_EXT)
+@@ -5250,12 +5251,16 @@
+ #endif
+ 		walt_inc_cumulative_runnable_avg(rq, p);
+ 
+-
+-
++	/* The wakee is accounted and its destination is known. Combine
++	 * notifications so a wake causes at most one governor callback.
++	 */
++	if ((flags & ENQUEUE_WAKEUP) && ds_sched_enqueue(p, cpu_of(rq)))
++		freq_flags = WALT_CPUFREQ_BOOST_UPDATE_BIT;
+ 	if ((flags & ENQUEUE_WAKEUP) && walt_flag_test(p, WALT_TRAILBLAZER_BIT)) {
+-		waltgov_run_callback(rq, WALT_CPUFREQ_TRAILBLAZER_BIT);
++		freq_flags |= WALT_CPUFREQ_TRAILBLAZER_BIT;
+ 	} else if ((flags & ENQUEUE_WAKEUP) && do_pl_notif(rq)) {
+-		waltgov_run_callback(rq, WALT_CPUFREQ_PL_BIT);
++		if (!freq_flags)
++			freq_flags = WALT_CPUFREQ_PL_BIT;
+ 	} else if (walt_feat(WALT_FEAT_UCLAMP_FREQ_BIT)) {
+ 		unsigned long min, max;
+ 
+@@ -5265,9 +5270,11 @@
+ 		    (wrq->uclamp_limit[UCLAMP_MAX] != max)) {
+ 			wrq->uclamp_limit[UCLAMP_MIN] = min;
+ 			wrq->uclamp_limit[UCLAMP_MAX] = max;
+-			waltgov_run_callback(rq, WALT_CPUFREQ_UCLAMP_BIT);
+-		}
+-	}
++			freq_flags |= WALT_CPUFREQ_UCLAMP_BIT;
++		}
++	}
++	if (freq_flags)
++		waltgov_run_callback(rq, freq_flags);
+ 
+ 	if (num_sched_clusters >= 2) {
+ 		mid_cluster_cpu = cpumask_first(
+@@ -5447,6 +5454,10 @@
+ 	walt_update_task_ravg(p, rq, TASK_WAKE, wallclock, 0);
+ 	note_task_waking(p, wallclock);
+ 	rq_unlock_irqrestore(rq, &rf);
++	/* WALT has updated demand and the task is still off CPU under pi_lock. */
++	ds_sched_note_wakeup(p, wts->demand_scaled,
++			     wts->last_sleep_ts && wallclock > wts->last_sleep_ts ?
++			     wallclock - wts->last_sleep_ts : 0);
+ 
+ 	rcu_read_lock();
+ 	grp = task_related_thread_group(p);
+diff --git a/walt.h b/walt.h
+--- a/walt.h
++++ b/walt.h
+@@ -15,6 +15,7 @@
+ #include <linux/jump_label.h>
+ 
+ #include <linux/cgroup.h>
++#include <linux/ds_sched.h>
+ 
+ #include <uapi/linux/sched/types.h>
+ #include <linux/cpuidle.h>
+@@ -980,14 +981,17 @@
+ }
+ 
+ #ifdef CONFIG_UCLAMP_TASK
+-static inline unsigned long uclamp_task_util(struct task_struct *p)
+-{
+-	return clamp(task_util_est(p),
+-		     uclamp_eff_value(p, UCLAMP_MIN),
+-		     uclamp_eff_value(p, UCLAMP_MAX));
++static inline unsigned long uclamp_task_util(struct task_struct *p, int ds_cls)
++{
++	unsigned long lo = uclamp_eff_value(p, UCLAMP_MIN);
++	unsigned long hi = uclamp_eff_value(p, UCLAMP_MAX);
++
++	if (unlikely(ds_cls != DS_SCHED_NONE))
++		return ds_sched_util(ds_cls, task_util_est(p), lo, hi);
++	return clamp(task_util_est(p), lo, hi);
+ }
+ #else
+-static inline unsigned long uclamp_task_util(struct task_struct *p)
++static inline unsigned long uclamp_task_util(struct task_struct *p, int ds_cls)
+ {
+ 	return task_util_est(p);
+ }
+@@ -1147,8 +1151,7 @@
+ 	return capacity_orig_of(cpu1) > capacity_orig_of(cpu2);
+ }
+ 
+-static inline bool task_fits_capacity(struct task_struct *p,
+-					int dst_cpu)
++static inline bool task_fits_capacity_ds(struct task_struct *p, int dst_cpu, int ds_cls)
+ {
+ 	struct cgroup_subsys_state *css;
+ 	struct task_group *tg;
+@@ -1187,7 +1190,19 @@
+ 			margin = max(margin, sched_capacity_margin_up[ANDROID_CGROUP_TOPAPP][id]);
+ 	}
+ 
+-	return capacity * 1024 > uclamp_task_util(p) * margin;
++	if (unlikely(ds_cls == DS_SCHED_INTERACTIVE)) {
++		unsigned int up, dn;
++
++		ds_sched_walt_margins(&up, &dn);
++		margin = max(margin, down ? dn : up);
++	}
++
++	return capacity * 1024 > uclamp_task_util(p, ds_cls) * margin;
++}
++
++static inline bool task_fits_capacity(struct task_struct *p, int dst_cpu)
++{
++	return task_fits_capacity_ds(p, dst_cpu, ds_sched_task_class(p));
+ }
+ 
+ extern int pipeline_fits_smaller_cpus(struct task_struct *p);
+diff --git a/walt_cfs.c b/walt_cfs.c
+--- a/walt_cfs.c
++++ b/walt_cfs.c
+@@ -89,7 +89,7 @@
+ 	return base_test && start_cap_test;
+ }
+ 
+-static inline bool task_demand_fits(struct task_struct *p, int dst_cpu)
++static inline bool task_demand_fits(struct task_struct *p, int dst_cpu, int ds_cls)
+ {
+ 	if (is_max_possible_cluster_cpu(dst_cpu))
+ 		return true;
+@@ -100,10 +100,11 @@
+ 		/* a non topapp low prio task fits on gold */
+ 		return true;
+ 	}
+-	return task_fits_capacity(p, dst_cpu);
++	return task_fits_capacity_ds(p, dst_cpu, ds_cls);
+ }
+ 
+ struct find_best_target_env {
++	int	ds_cls;
+ 	bool	is_rtg;
+ 	int	need_idle;
+ 	int	fastpath;
+@@ -182,7 +183,7 @@
+ #define MIN_UTIL_FOR_ENERGY_EVAL	52
+ static void walt_get_indicies(struct task_struct *p, int *order_index,
+ 		int *end_index, int per_task_boost, bool is_uclamp_boosted,
+-		bool *energy_eval_needed)
++		bool *energy_eval_needed, int ds_cls)
+ {
+ 	*order_index = 0;
+ 	*end_index = 0;
+@@ -195,6 +196,18 @@
+ 		*energy_eval_needed = false;
+ 	}
+ #endif
++
++	/*
++	 * Only short, sleep-heavy bursts get the latency path. Keep WALT's
++	 * ordinary load balancing for compute threads and new forks.
++	 */
++	if (unlikely(ds_cls == DS_SCHED_INTERACTIVE) &&
++	    uclamp_task_util(p, ds_cls) >= ds_sched_prime_util_get()) {
++		*order_index = num_sched_clusters - 1;
++		*end_index = num_sched_clusters - 1;
++		*energy_eval_needed = false;
++		return;
++	}
+ 
+ 	if (per_task_boost > TASK_BOOST_ON_MID) {
+ 		*order_index = num_sched_clusters - 1;
+@@ -211,7 +224,7 @@
+ 
+ 		for (; *end_index >= 0; (*end_index)--)
+ 			if (task_demand_fits(p,
+-					cpumask_first(&cpu_array[*order_index][*end_index])))
++					cpumask_first(&cpu_array[*order_index][*end_index]), ds_cls))
+ 				break;
+ 		return;
+ 	}
+@@ -231,7 +244,7 @@
+ 	}
+ 
+ 	for (; *order_index < num_sched_clusters - 1; (*order_index)++) {
+-		if (task_demand_fits(p, cpumask_first(&cpu_array[*order_index][0])))
++		if (task_demand_fits(p, cpumask_first(&cpu_array[*order_index][0]), ds_cls))
+ 			break;
+ 	}
+ 
+@@ -261,6 +274,7 @@
+ 	NR_WAKEUP_SELECT,
+ #endif /* CONFIG_OPLUS_FEATURE_SCHED_ASSIST */
+ 	YIELD_FASTPATH,
++	DS_IDLE_PRIME_FASTPATH,
+ };
+ 
+ static inline bool is_complex_sibling_idle(int cpu)
+@@ -305,6 +319,41 @@
+ 		return true;
+ 
+ 	return false;
++}
++
++/*
++ * A thread losing time to repeated queueing gets one chance at an idle
++ * high-capacity CPU. Never displace a running task or bypass WALT exclusions.
++ * A miss leaves the regular candidate search and energy model untouched.
++ */
++static int ds_idle_prime(struct task_struct *p, struct find_best_target_env *env)
++{
++	int order = num_sched_clusters - 1;
++	unsigned int best_latency = UINT_MAX;
++	unsigned long demand;
++	int cpu, best = -1;
++
++	if (order < 1 || uclamp_eff_value(p, UCLAMP_MAX) < ds_sched_prime_util_get())
++		return -1;
++
++	demand = uclamp_task_util(p, env->ds_cls);
++	for_each_cpu_and(cpu, p->cpus_ptr, &cpu_array[order][0]) {
++		struct walt_rq *wrq = &per_cpu(walt_rq, cpu);
++		unsigned int latency;
++
++		if (!is_max_possible_cluster_cpu(cpu) || !available_idle_cpu(cpu) ||
++		    walt_should_reject_fbt_cpu(wrq, p, cpu, order, env))
++			continue;
++		if (cpu_util_without(cpu, p) + demand > capacity_of(cpu))
++			continue;
++		latency = walt_get_idle_exit_latency(cpu_rq(cpu));
++		if (best < 0 || latency < best_latency ||
++		    (latency == best_latency && cpu == task_cpu(p))) {
++			best = cpu;
++			best_latency = latency;
++		}
++	}
++	return best;
+ }
+ 
+ bool select_prev_cpu_fastpath(int prev_cpu, int start_cpu, int order_index,
+@@ -347,7 +396,7 @@
+ 					struct find_best_target_env *fbt_env,
+ 					bool *force_energy_eval)
+ {
+-	unsigned long min_task_util = uclamp_task_util(p);
++	unsigned long min_task_util = uclamp_task_util(p, fbt_env->ds_cls);
+ 	long target_max_spare_cap = 0;
+ 	unsigned long best_idle_cuml_util = ULONG_MAX;
+ 	unsigned int min_exit_latency = UINT_MAX;
+@@ -395,7 +444,9 @@
+ 	}
+ 
+ 	/* fast path for packing_cpu */
+-	packing_cpu = walt_find_and_choose_cluster_packing_cpu(start_cpu, p);
++	packing_cpu = (fbt_env->ds_cls == DS_SCHED_INTERACTIVE ||
++		       fbt_env->ds_cls == DS_SCHED_COMPUTE) ? -1 :
++		      walt_find_and_choose_cluster_packing_cpu(start_cpu, p);
+ 	if (packing_cpu >= 0) {
+ 		fbt_env->fastpath = CLUSTER_PACKING_FASTPATH;
+ 		cpumask_set_cpu(packing_cpu, candidates);
+@@ -971,6 +1022,7 @@
+ 	struct walt_task_struct *wts;
+ 	int pipeline_cpu;
+ 	bool force_energy_eval = false;
++	bool pressure;
+ 
+ 	if (walt_is_many_wakeup(sibling_count_hint) && prev_cpu != cpu &&
+ 			cpumask_test_cpu(prev_cpu, p->cpus_ptr))
+@@ -1051,8 +1103,9 @@
+ 		goto out;
+ 	}
+ 
++	fbt_env.ds_cls = ds_sched_wake_class(p, &pressure);
+ 	walt_get_indicies(p, &order_index, &end_index, task_boost, uclamp_boost,
+-								&energy_eval_needed);
++								&energy_eval_needed, fbt_env.ds_cls);
+ 	start_cpu = cpumask_first(&cpu_array[order_index][0]);
+ 
+ 	is_rtg = task_in_related_thread_group(p);
+@@ -1092,6 +1145,18 @@
+ 		(task_boost == TASK_BOOST_STRICT_MAX);
+ 	fbt_env.skip_cpu = walt_is_many_wakeup(sibling_count_hint) ?
+ 			   cpu : -1;
++
++	if (unlikely(pressure) && READ_ONCE(p->__state) == TASK_WAKING &&
++	    !is_rtg && !task_boost && !uclamp_boost && !is_full_throttle_boost()) {
++		int prime = ds_idle_prime(p, &fbt_env);
++
++		if (prime >= 0) {
++			cpumask_set_cpu(prime, candidates);
++			best_energy_cpu = prime;
++			fbt_env.fastpath = DS_IDLE_PRIME_FASTPATH;
++			goto unlock;
++		}
++	}
+ 
+ 	walt_find_best_target(NULL, candidates, p, &fbt_env, &force_energy_eval);
+ 
+@@ -1573,6 +1638,14 @@
+ 	/* p and current are not mvp, junmp to oplus preemption decision */
+ 	if (!p_is_mvp && !curr_is_mvp) {
+ 		oplus_check_preempt_wakeup(rq, p, preempt, nopreempt);
++		/* Respect explicit vendor vetoes, protected tasks and delayed dequeue. */
++		if (!*preempt && !*nopreempt && !(wake_flags & WF_FORK) &&
++		    !pse->sched_delayed &&
++		    unlikely(ds_sched_task_class(p) == DS_SCHED_INTERACTIVE) &&
++		    !test_task_ux(c) && !task_in_related_thread_group(c) &&
++		    ds_sched_task_class(c) != DS_SCHED_INTERACTIVE &&
++		    ds_sched_allow_preempt(p, c))
++			*preempt = true;
+ 		return;
+ 	}
+ #endif
+diff --git a/walt_rt.c b/walt_rt.c
+--- a/walt_rt.c
++++ b/walt_rt.c
+@@ -102,7 +102,7 @@
+ }
+ 
+ static void walt_rt_energy_aware_wake_cpu(struct task_struct *task, struct cpumask *lowest_mask,
+-					  int ret, int *best_cpu)
++					  int ret, int *best_cpu, bool interactive)
+ {
+ 	int cpu;
+ 	unsigned long util, best_cpu_util = ULONG_MAX;
+@@ -172,6 +172,11 @@
+ 				continue;
+ #endif
+ 			util = cpu_util(cpu);
++			/* Give an idle previous CPU a small cache-locality advantage
++			 * only after the usual RT eligibility and load checks.
++			 */
++			if (interactive && cpu == task_cpu(task) && available_idle_cpu(cpu))
++				util -= min_t(unsigned long, util, SCHED_CAPACITY_SCALE / 32);
+ 
+ 			lt = (walt_low_latency_task(cpu_rq(cpu)->curr) ||
+ 				walt_nr_rtg_high_prio(cpu));
+@@ -303,7 +308,7 @@
+ {
+ 	struct task_struct *curr;
+ 	struct rq *rq, *this_cpu_rq;
+-	bool may_not_preempt;
++	bool may_not_preempt, interactive;
+ 	bool sync = !!(wake_flags & WF_SYNC);
+ 	int ret, target = -1, this_cpu;
+ 	struct cpumask *lowest_mask = NULL;
+@@ -379,7 +384,10 @@
+ 	ret = cpupri_find_fitness(&task_rq(task)->rd->cpupri, task, task,
+ 				lowest_mask, walt_rt_task_fits_capacity);
+ 
+-	packing_cpu = walt_find_and_choose_cluster_packing_cpu(0, task);
++	interactive = sd_flag == SD_BALANCE_WAKE &&
++		      ds_sched_task_class(task) == DS_SCHED_INTERACTIVE;
++	if (!interactive)
++		packing_cpu = walt_find_and_choose_cluster_packing_cpu(0, task);
+ 	if (packing_cpu >= 0) {
+ 		while (packing_cpu < WALT_NR_CPUS) {
+ 			if (cpumask_test_cpu(packing_cpu, &wts->reduce_mask) &&
+@@ -403,9 +411,10 @@
+ 
+ 	cpumask_and(&lowest_mask_reduced, lowest_mask, &wts->reduce_mask);
+ 	if (!cpumask_empty(&lowest_mask_reduced))
+-		walt_rt_energy_aware_wake_cpu(task, &lowest_mask_reduced, ret, &target);
++		walt_rt_energy_aware_wake_cpu(task, &lowest_mask_reduced, ret, &target,
++					     interactive);
+ 	if (target == -1)
+-		walt_rt_energy_aware_wake_cpu(task, lowest_mask, ret, &target);
++		walt_rt_energy_aware_wake_cpu(task, lowest_mask, ret, &target, interactive);
+ 
+ 	/*
+ 	 * If cpu is non-preemptible, prefer remote cpu
+@@ -473,9 +482,10 @@
+ 
+ 	cpumask_and(&lowest_mask_reduced, lowest_mask, &wts->reduce_mask);
+ 	if (!cpumask_empty(&lowest_mask_reduced))
+-		walt_rt_energy_aware_wake_cpu(sched_ctx, &lowest_mask_reduced, ret, best_cpu);
++		walt_rt_energy_aware_wake_cpu(sched_ctx, &lowest_mask_reduced, ret, best_cpu,
++					     false);
+ 	if (*best_cpu == -1)
+-		walt_rt_energy_aware_wake_cpu(sched_ctx, lowest_mask, ret, best_cpu);
++		walt_rt_energy_aware_wake_cpu(sched_ctx, lowest_mask, ret, best_cpu, false);
+ 
+ 	/*
+ 	 * Walt was not able to find a non-halted best cpu. Ensure that

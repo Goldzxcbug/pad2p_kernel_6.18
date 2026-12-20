@@ -11,6 +11,69 @@ This OPD2413 (erhai, SM8750) port uses Android Common Kernel **6.18.68** and the
 - WALT and the HMBird II kernel driver build together. HMBird scheduling requires the proprietary ColorOS plugin `libhmbirdm.so`, which this repository does not distribute. WALT remains available without the plugin.
 - The kernel includes NoMount and fgetpriority. KernelSU remains optional. The build supplies separate KowSU, official KernelSU and BakaSU modules. Use only one LKM from the matching build.
 
+## Erhai DDR frequency scaling
+
+The boot image blacklists `qcom_geni_serial_init` so the vendor serial driver owns the high-speed ports. On Erhai the stock device tree still enables the unused debug UART at `0xa9c000`. Five interconnect providers then wait for that UART to bind, keeping the initial maximum DDR bandwidth request alive.
+
+With the blacklist in effect, the kernel marks just that debug UART disabled in the in-memory device tree before platform devices are created. The stock device tree on disk, high-speed serial ports, frequency limits and system-wide supplier checks stay unchanged.
+
+Run `python3 tools/test_erhai_uart.py` after preparing the kernel tree. After boot, `python3 tools/pad2p_check.py` should report `debug_uart_status=disabled` and all 14 `icc_synced.*` values at 1. When debugfs is available, check that `ebi_peak_kBps` drops below 2147483647 at idle. This measures the bandwidth request. To verify actual DDR residency, compare two firmware snapshots from the Qualcomm `DDR_STATS_IOCTL` on `/dev/stats`. The CPU's `bus_dcvs/DDR/cur_freq` alone cannot establish the hardware frequency.
+
+`tools/pad2p_ddr.c` samples that ioctl twice over 12 seconds and reports the distribution across active frequency bins. Build with `aarch64-linux-gnu-gcc -static -O2 -o out/pad2p_ddr tools/pad2p_ddr.c` and run the binary as root on the tablet. A brief visit to the highest bin under load is normal.
+
+## Droidspaces scheduling
+
+The kernel uses WALT's wakeup hook. No display server, app name or companion daemon is required. Default mode matches user tasks in a child PID namespace under the cgroup v2 path `/droidspaces/<container>/...` used by Droidspaces v7. This includes `ds-enter` sessions. The host monitor, other PID sandboxes and unrelated Android tasks keep their existing scheduling. Check the host view of `/proc/<host-pid>/cgroup` if a container does not register any wakeups.
+
+- **Interactive** threads alternate short runs with sleep. The classifier looks for two short cycles with the most recent one within 100 ms, or a short cycle with at least 1 ms of runqueue wait. A qualifying run lasts 25 µs to under 4 ms with at least 500 µs of sleep. Sleep must cover at least the run time unless queueing took at least 1 ms. I/O wait, positive nice on fair tasks and batch scheduling exclude a thread from interactive boosting. This estimates latency sensitivity without identifying a focused window.
+- **Realtime** threads using `SCHED_RR` or `SCHED_FIFO` must also spend at least 1/16 of the cycle executing or wait at least 1 ms in the runqueue to qualify. The RT wakeup path skips cluster packing for these interactive threads. It favors the previous CPU by up to 32 utilization units when that CPU is idle and passes WALT's candidate checks. Priority, affinity and the RT push path stay unchanged.
+- **Compute** threads have high WALT demand or fair-class PELT utilization, or spend at least half a recent cycle and at least 4 ms executing. Fair compute threads skip WALT cluster packing and retain normal energy-aware CPU selection. Compute threads receive no interactive frequency override.
+- **Ordinary** work uses normal WALT balancing. **Background** work includes namespace PID 1, idle-policy tasks and systemd background slices. The background limit applies to placement demand.
+
+**Fair wakeup preemption** follows the vendor decision first. When the vendor leaves the decision open, an interactive wakeup can request an extra reschedule. By default, the kernel skips this request if the running task has higher effective priority or if the threads belong to the same process and have equal effective priority. This leaves normal fair preemption available. A parallel worker can have the same short sleep and run pattern as a renderer.
+
+**Memory reclaim** uses the same interactive wakeups in mode 1. A thread that spent at least 1/16 of its cycle executing or waited at least 1 ms for CPU time can mark its memory group for 800 ms. The task's memory group must be exactly `/droidspaces/<container>` and match its cgroup v2 container name. This supports the tablet's separate v1 memory hierarchy. The kernel keeps 64 slots keyed by memory group ID. A collision discards the old hint.
+
+During this window, global kswapd scans using MGLRU cap the group's local swappiness at 80 after vendor tuning. The vendor setting on the test tablet was 160. Lower values stay intact. Both anonymous and file pages remain eligible. Scans below priority 6, direct reclaim, explicit group reclaim and proactive requests keep the original balance. The guard leaves system and cgroup settings unchanged. It can increase file cache misses and only affects future reclaim.
+
+**Runqueue pressure** is experimental and disabled by default. The hint is available for ordinary-priority or higher-priority `SCHED_NORMAL` threads, including threads in the compute class. When enabled, the kernel checks each thread after at least 16 ms of wakeup history. A gap over 16 ms resets the window. A qualifying window has at least two cycles with 250 µs or more of execution and 250 µs or more of sleep per cycle, 25–75% of the window spent executing and at least 6.25% spent waiting for CPU time. Batch, positive-nice, realtime, background and I/O-wait tasks do not qualify. Queue delay includes time spent runnable after being switched out. It cannot distinguish a delayed wakeup from competition later in the same cycle.
+
+For the next 16 ms the optional placement hint lets WALT prefer an idle CPU in the highest-capacity cluster before checking the previous CPU. The CPU must be allowed, pass WALT's exclusion checks and have spare capacity for the clamped demand. The optional frequency hint lets a qualifying enqueue request the same bounded utilization floor as an interactive wakeup. Pressure alone never enables extra preemption, predicted load or vendor soft-limit relaxation.
+
+The most recent wakeup of each thread is sampled in a fixed 2,048-entry cache. An index collision drops old history. Thread ID, start time, cgroup ID and scheduler epoch guard against reusing another thread's hints. There is no fixed container count, task-list scan or periodic polling. Switching mode or enabling sched_ext invalidates the history. WALT resumes sampling after sched_ext detaches.
+
+The thread's interactive hint expires after 20 ms or 4 ms of accounted CPU runtime, whichever comes first. Only a running interactive thread enables extra predicted load, down-rate delay and vendor soft-limit relaxation. Native task clamps, runqueue buckets and Android RTG membership stay intact.
+
+At wakeup enqueue, the destination CPU may still be running another thread. An interactive wakee that meets the 1/16 execution or 1 ms queueing threshold requests a WALT frequency update then. The destination CPU contributes a utilization floor bounded by the wakee's active maximum clamp. This floor can affect other tasks sharing the frequency policy for up to 3 ms by default, even after sleep or migration. Repeated wakeups on that CPU cannot extend the current window. The governor drops the vote on its next evaluation after expiry. Switching mode or enabling sched_ext invalidates pending votes.
+
+The controls live under `/proc/sys/kernel/ds_sched_*`.
+
+| Suffix | Default | Meaning |
+| --- | ---: | --- |
+| `mode` | 1 | 0 disables hints, 1 targets Droidspaces, 2 applies the same classifier to **all** child PID namespaces, including unrelated sandboxes |
+| `preempt_guard` | 1 | 1 leaves equal-priority peers in a process and higher-priority incumbents to fair scheduling, 0 restores the v7 extra reschedule rule |
+| `mem_guard` | 1 | 0 restores the original MGLRU scan balance. Available with MEMCG and LRU_GEN |
+| `mem_hits` | read only | Counts local scan decisions where the guard lowered swappiness. A hit may precede a scan that reclaims zero pages |
+| `pressure` | 0 | 0 disables pressure hints, 1 enables both as in v7, 2 tests placement alone, 3 tests frequency votes alone. Changes clear history and outstanding votes |
+| `hold_ms` | 800 | Maximum age of wakeup history and recent activity indicator |
+| `uclamp_min` / `boost_uclamp_min` | 0 / 256 | Ordinary and interactive WALT utilization floors, subject to native clamps |
+| `bg_uclamp_max` | 768 | Background placement ceiling, subject to the native minimum |
+| `prime_util` | 384 | Interactive utilization threshold for searching the highest-capacity cluster first |
+| `upmigrate` / `downmigrate` | 65 / 45 | Interactive migration thresholds in percent, combined with WALT margins |
+| `enqueue_us` | 3000 | Duration of the destination CPU vote in microseconds, 0 disables it and 4000 is the maximum |
+| `down_hold_us` | 12000 | Minimum delay for lowering frequency during interaction |
+| `smart_freq_uncap` / `bouncing_bypass` | 1 / 1 | Allow interactive policies to relax the two vendor soft limits |
+
+`active` reports recent matched wakeups or a matching task currently running. `wakeups`, `interactive_hits` and `compute_hits` count wakeup observations. `rt_hits` counts the realtime subset of interactive hits. `enqueue_hints` counts new destination CPU votes. These counters cannot tell whether the governor changed frequency or a frame met its deadline. Mode 2 no longer forces a boost.
+
+`preempt_skips` counts extra reschedule requests withheld by the guard. `preempt_hints` counts requests made. The fair scheduler still decides which task runs next. `pressure_windows` counts qualifying windows and `pressure_enqueues` counts wakeup enqueues while the hint is live. `pressure_prime` counts the subset that landed on CPUs with capacity 1024, regardless of which path selected them. The WALT `sched_task_util` trace marks the dedicated selection path with `DS_IDLE_PRIME_FASTPATH` when it survives later vendor preferences. `pressure_votes` counts new votes attributable solely to pressure, excluding merged votes and normal interactive votes.
+
+Keep `mode=1` and `pressure=0` to compare `preempt_guard=0` against the default of 1. Then hold the guard fixed and compare pressure modes separately. Use the same route, render distance and refresh rate. Record in-game frame times as the display can repeat frames. Separate wakeup-to-run delay from runnable time after a context switch when inspecting scheduler traces.
+
+For a memory comparison run `python3 tools/pad2p_check.py --container Ubuntu26 --duration 90 --interval 1 --label world` with `mem_guard=0` and again with `mem_guard=1`. Use comparable starting RSS, swap usage and host memory pressure. Check `ds_sched_mem_hits_delta` on the enabled run. If it is zero the guard was never applied. Compare anonymous and file refaults, major faults, host swap traffic and memory PSI alongside frame times. The hit counter covers all containers. The optional `--container` flag selects a single v1 memory group for RSS, swap usage, limit failures and fault data. Host swap counters count pages, while group RSS and swap usage are in bytes.
+
+Run `python3 tools/test_ds_sched.py` for host policy tests. On a rooted tablet, `python3 tools/pad2p_check.py --duration 90 --interval 1 --label desktop` records activity during a workload. Compare repeated runs in modes 0 and 1 with the same workload, power source and display settings. Try a terminal session, a desktop workload and a parallel build separately. The sample interval is too coarse to measure individual interactive windows.
+
 ## Boot artifacts
 
 The [build workflow](.github/workflows/build.yml) publishes the boot image, the installer and the three LKMs together. Back up the original boot image for your exact ROM before testing. With an unlocked bootloader, `fastboot boot boot-full.img` runs the image temporarily.

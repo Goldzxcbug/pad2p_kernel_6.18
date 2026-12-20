@@ -1,0 +1,12 @@
+--- a/system_ext/etc/init/oplusHmbirdBpfManager.rc
++++ b/system_ext/etc/init/oplusHmbirdBpfManager.rc
+@@ -11,6 +11,9 @@ on boot
+ on property:sys.boot_completed=1 && property:ro.kernel.version=6.12 && property:sys.oplus.hmbird.manager.enable=1
+     start oplusHmbirdBpfManager
+ 
++on property:sys.boot_completed=1 && property:ro.kernel.version=6.18 && property:sys.oplus.hmbird.manager.enable=1
++    start oplusHmbirdBpfManager
++
+ on property:sys.oplus.hmbird.manager.enable=0
+     stop oplusHmbirdBpfManager
+ 

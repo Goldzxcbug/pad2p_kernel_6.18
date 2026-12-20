@@ -38,6 +38,7 @@ else
 	cp -r "$S/kernel/sched/walt" "$W/walt"
 	python3 -I "$ROOT/scripts/vendor_fix618.py" "$W/walt"
 	python3 -I "$ROOT/scripts/walt_fix.py" "$W/walt"
+	git -C "$ROOT" apply --directory="${W#"$ROOT"/}/walt" "$ROOT/scripts/walt-ds-sched.patch"
 	# its trace header names its directory from the kernel's include/trace (../../kernel/sched/walt): here
 	sed -i -E "s#(define[[:space:]]+TRACE_INCLUDE_PATH[[:space:]]+)\.[^[:space:]]*#\1$W/walt#" "$W"/walt/*.h
 	soc_autoconf "$CONF"
@@ -86,6 +87,7 @@ hmbird() {
 	cp -r "$ROOT/src/hmbird/vendor_ext/oplus_bsp_sched_ext" "$HB"
 	ln -sfn "$C/kernel" "$W/kernel"
 	python3 -I "$ROOT/scripts/vendor_fix618.py" "$HB"
+	git -C "$ROOT" apply --directory="${HB#"$ROOT"/}" "$ROOT/scripts/hmbird-scx-detach.patch"
 	# Fix cfg_cpus() in hmbird_II_sysctl.c: avoid uninitialized upper 32 bits from proc_dointvec
 	# into unsigned long, do not sleep under raw_spin_lock, validate against cpu_possible_mask,
 	# and treat idempotent writes (val == old_val, e.g. gameopt writing 0xf0/0x0 at boot) cleanly.
@@ -582,7 +584,8 @@ PY
 		rm -f "$ROOT/out/vendormods/oplus_bsp_sched_ext.ko"
 		sed -i '/^oplus_bsp_sched_ext$/d' "$ROOT/out/vendormods.list" 2> /dev/null || true
 		cp "$HB/oplus_bsp_sched_ext.ko" "$OUTM/"
-		echo oplus_bsp_sched_ext >> "$ROOT/out/waltmods.list"
+		grep -qxF oplus_bsp_sched_ext "$ROOT/out/waltmods.list" ||
+			echo oplus_bsp_sched_ext >> "$ROOT/out/waltmods.list"
 		echo "build_walt: oplus_bsp_sched_ext: built (HMBird II, $(git -C "$ROOT/src/hmbird" rev-parse --short HEAD))"
 	else
 		echo "build_walt: oplus_bsp_sched_ext: FAILED (HMBird II; the OnePlus 13's stub stays)"

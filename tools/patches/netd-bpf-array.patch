@@ -1,0 +1,62 @@
+--- a/kernel/bpf/syscall.c
++++ b/kernel/bpf/syscall.c
+@@ -1367,6 +1367,34 @@
+ 	return ret;
+ }
+ 
++/*
++ * Android 16 BpfHandler::init creates and writes a two-int array after
++ * opening its pinned maps. netd has CAP_NET_ADMIN, not CAP_BPF. Keep this
++ * exception local to map_create(), after security_bpf(), and never grant
++ * program-loading privileges. __sys_bpf() zero-fills the attribute tail.
++ */
++static bool opd2413_netd_probe_map(const union bpf_attr *attr)
++{
++	static const char context[] = "u:r:netd:s0";
++	static const union bpf_attr probe = {
++		.map_type = BPF_MAP_TYPE_ARRAY,
++		.key_size = sizeof(u32),
++		.value_size = sizeof(u32),
++		.max_entries = 2,
++	};
++	u32 sid, netd_sid;
++
++	if (memcmp(attr, &probe, sizeof(probe)) ||
++	    !uid_eq(current_euid(), GLOBAL_ROOT_UID) || !capable(CAP_NET_ADMIN))
++		return false;
++
++	security_cred_getsecid(current_cred(), &sid);
++	if (!sid || security_secctx_to_secid(context, sizeof(context) - 1, &netd_sid))
++		return false;
++
++	return sid == netd_sid;
++}
++
+ #define BPF_MAP_CREATE_LAST_FIELD excl_prog_hash_size
+ /* called via syscall */
+ static int map_create(union bpf_attr *attr, bpfptr_t uattr)
+@@ -1376,6 +1404,7 @@
+ 	int numa_node = bpf_map_attr_numa_node(attr);
+ 	u32 map_type = attr->map_type;
+ 	struct bpf_map *map;
++	int unpriv_disabled;
+ 	bool token_flag;
+ 	int f_flags;
+ 	int err;
+@@ -1455,8 +1484,14 @@
+ 	 * object creation success. Even with unprivileged BPF disabled,
+ 	 * capability checks are still carried out.
+ 	 */
+-	if (sysctl_unprivileged_bpf_disabled && !bpf_token_capable(token, CAP_BPF))
+-		goto put_token;
++	unpriv_disabled = READ_ONCE(sysctl_unprivileged_bpf_disabled);
++	if (unpriv_disabled && !bpf_token_capable(token, CAP_BPF)) {
++		/* Mode 1 stays locked down. Never reinterpret a token request. */
++		if (unpriv_disabled != 2 || token_flag || uattr.is_kernel ||
++		    !opd2413_netd_probe_map(attr))
++			goto put_token;
++		pr_info_once("bpf: allowing Android netd array self-test (mode 2)\n");
++	}
+ 
+ 	/* check privileged map type permissions */
+ 	switch (map_type) {
