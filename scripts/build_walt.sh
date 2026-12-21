@@ -77,7 +77,7 @@ kmake() {
 
 # oplus_bsp_sched_ext: HMBird II, OnePlus' sched_ext scheduler driver (src/hmbird: OnePlus' OnePlus 15
 # release ported to 6.18 and ColorOS 17 by Shaosu), in place of the OnePlus 13's (a /proc-only stub).
-# The scheduler itself is ColorOS' plugin, libhmbirdm.so, which its oplusHmbirdBpfManager loads on a
+# ColorOS supplies the BPF programs (libhmbird_v1/v2 on OPD2413). The manager loads them on a
 # 6.12 or 6.18 kernel; without it this module stays idle. Its sources include the kernel's
 # kernel/sched/sched.h one directory above themselves: a link there. Built in hmbird mode (above), with
 # WALT on (CONFIG_SCHED_WALT, as its Kbuild) and against OnePlus' scheduler headers above
@@ -85,6 +85,7 @@ hmbird() {
 	HB=$W/oplus_bsp_sched_ext
 	rm -rf "$HB"
 	cp -r "$ROOT/src/hmbird/vendor_ext/oplus_bsp_sched_ext" "$HB"
+	cp "$ROOT/scripts/hmbird_auto.h" "$HB/"
 	ln -sfn "$C/kernel" "$W/kernel"
 	python3 -I "$ROOT/scripts/vendor_fix618.py" "$HB"
 	git -C "$ROOT" apply --directory="${HB#"$ROOT"/}" "$ROOT/scripts/hmbird-scx-detach.patch"
@@ -166,15 +167,54 @@ new = """\traw_spin_lock(&cfg_cpus_lock);
 assert t.count(old) == 1, "hmbird_II_sysctl.c: cfg_cpus anchor"
 open(p, "w").write(t.replace(old, new, 1))
 PY
-	# Built-in 6.18 HMBird II boot-start (ctl.start oplusHmbirdBpfManager) and game_pid auto-attach:
-	# ColorOS OPD2413 ships 6.6-era COSA game configs without "bpf":1 even though gameopt-service
-	# already feeds /proc/game_opt/game_pid and /proc/sys/hmbird_II/* hints. Expose /proc/sys/hmbird_II/auto_attach
-	# (0=off, 1=auto on game_pid [default], 2=force) and manage ATTACH/DETACH + hmbird/walt governor in kernel.
+	# Built-in 6.18 HMBird II boot-start (ctl.start oplusHmbirdBpfManager), official gameopt-service
+	# compatibility (topapp_boost_tbl, perf_mode_req, disjoint prefer_cpu guard, owner-validated
+	# scx_entity_pool + dup_task_struct parent protection), and zero-module game_pid auto-attach
+	# (/proc/sys/hmbird_II/auto_attach: 0=off/official-only, 1=auto+pipeline-bridge [default], 2=force).
 	# Also fix hb_bpf_cpuperf_set() remote-CPU rq_clock() WARN_ON_ONCE in hmbird_kfunc.c.
-	python3 -I - "$HB/hmbird_dfx.c" "$HB/hmbird_op16_compat.c" "$HB/hmbird_kfunc.c" <<'PY'
+	python3 -I - "$HB/hmbird_dfx.c" "$HB/hmbird_op16_compat.c" "$HB/hmbird_kfunc.c" "$HB/hmbird_common.h" "$HB/hmbird_II/hmbird_II.c" <<'PY'
 import sys
 
-dfx_p, compat_p, kfunc_p = sys.argv[1], sys.argv[2], sys.argv[3]
+dfx_p, compat_p, kfunc_p, common_p, hb2_p = sys.argv[1:6]
+
+cm = open(common_p).read()
+cm_struct_old = "struct scx_entity {\n\tunsigned long sched_prop;\n"
+cm_struct_new = "struct scx_entity {\n\tstruct task_struct *owner;\n\tunsigned long sched_prop;\n"
+assert cm.count(cm_struct_old) == 1, "hmbird_common.h: scx_entity anchor"
+cm = cm.replace(cm_struct_old, cm_struct_new, 1)
+cm_decl_old = "extern struct scx_entity *get_oplus_ext_entity(struct task_struct *p);\n"
+cm_decl_new = (
+    "extern struct scx_entity *get_oplus_ext_entity(struct task_struct *p);\n"
+    "extern struct scx_entity *get_oplus_ext_entity_ro(struct task_struct *p);\n"
+)
+assert cm.count(cm_decl_old) == 1, "hmbird_common.h: decl anchor"
+cm = cm.replace(cm_decl_old, cm_decl_new, 1)
+open(common_p, "w").write(cm)
+
+hb2 = open(hb2_p).read()
+hb2_old = (
+    "\tif (!tsk || !orig)\n"
+    "\t\treturn;\n"
+    "\n"
+    "\tscx = get_oplus_ext_entity(tsk);\n"
+    "\torig_scx = get_oplus_ext_entity(orig);\n"
+    "\tif (!scx || !orig_scx)\n"
+    "\t\treturn;\n"
+)
+hb2_new = (
+    "\t/* dup_task_struct runs before alloc_pid(): tsk->pid == orig->pid, so a PID-indexed\n"
+    "\t * scx_entity_pool maps tsk and orig to the same slot; never wipe the parent's state. */\n"
+    "\tif (!tsk || !orig || tsk->pid == orig->pid)\n"
+    "\t\treturn;\n"
+    "\n"
+    "\tscx = get_oplus_ext_entity(tsk);\n"
+    "\torig_scx = get_oplus_ext_entity(orig);\n"
+    "\tif (!scx || !orig_scx || scx == orig_scx)\n"
+    "\t\treturn;\n"
+)
+assert hb2.count(hb2_old) == 1, "hmbird_II.c: dup_task_struct anchor"
+hb2 = hb2.replace(hb2_old, hb2_new, 1)
+open(hb2_p, "w").write(hb2)
 
 kf = open(kfunc_p).read()
 kf_old = (
@@ -194,7 +234,43 @@ kf_new = (
     "\trcu_read_unlock_sched_notrace();\n"
 )
 assert kf.count(kf_old) == 1, "hmbird_kfunc.c: cpuperf_set anchor"
-open(kfunc_p, "w").write(kf.replace(kf_old, kf_new, 1))
+kf = kf.replace(kf_old, kf_new, 1)
+
+prop_old = (
+    "__bpf_kfunc u64 hb_bpf_task_sched_prop(struct task_struct *p)\n"
+    "{\n"
+    "\tstruct scx_entity *scx = get_oplus_ext_entity(p);\n"
+    "\tif (unlikely(!scx))\n"
+    "\t\treturn 0;\n"
+    "\treturn scx->sched_prop;\n"
+    "}\n"
+)
+prop_new = (
+    "__bpf_kfunc u64 hb_bpf_task_sched_prop(struct task_struct *p)\n"
+    "{\n"
+    "\tstruct scx_entity *scx = get_oplus_ext_entity_ro(p);\n"
+    "\tu64 prop;\n"
+    "\n"
+    "\tif (unlikely(!scx))\n"
+    "\t\treturn 0;\n"
+    "\tprop = READ_ONCE(scx->sched_prop);\n"
+    "\t/* ColorOS 16 hmbird_II_select_cpu ANDs prefer_cpu into env->allowed_mask in place;\n"
+    "\t * a disjoint prefer_cpu zeroes allowed_mask and returns NR_CPUS (32) -> runtime error. */\n"
+    "\tif (prop & HMBIRD_SCHED_PROP_PREFER_CPU_SET) {\n"
+    "\t\tunsigned long prefer = (prop & HMBIRD_SCHED_PROP_PREFER_CPU_MASK) >>\n"
+    "\t\t\t\t       HMBIRD_SCHED_PROP_PREFER_CPU_SHIFT;\n"
+    "\t\tunsigned long allowed = cpumask_bits(p->cpus_ptr)[0] &\n"
+    "\t\t\t\t\tcpumask_bits(cpu_active_mask)[0];\n"
+    "\t\tif (!(prefer & allowed))\n"
+    "\t\t\tprop &= ~(HMBIRD_SCHED_PROP_PREFER_CPU_SET |\n"
+    "\t\t\t\t  HMBIRD_SCHED_PROP_PREFER_CPU_MASK);\n"
+    "\t}\n"
+    "\treturn prop;\n"
+    "}\n"
+)
+assert kf.count(prop_old) == 1, "hmbird_kfunc.c: task_sched_prop anchor"
+kf = kf.replace(prop_old, prop_new, 1)
+open(kfunc_p, "w").write(kf)
 
 dfx = open(dfx_p).read()
 if "hmbird_get_manager_pid" not in dfx:
@@ -228,6 +304,59 @@ inc_add = (
 assert t.count(inc_anchor) == 1, "hmbird_op16_compat.c: include anchor"
 t = t.replace(inc_anchor, inc_add, 1)
 
+pool_old = (
+    "static struct scx_entity *scx_entity_pool;\n"
+    "\n"
+    "struct scx_entity *get_oplus_ext_entity(struct task_struct *p)\n"
+    "{\n"
+    "\tif (unlikely(!p || !scx_entity_pool))\n"
+    "\t\treturn NULL;\n"
+    "\treturn &scx_entity_pool[(unsigned int)p->pid & (SCX_ENTITY_SLOTS - 1)];\n"
+    "}\n"
+)
+pool_new = (
+    "static struct scx_entity *scx_entity_pool;\n"
+    "static DEFINE_RAW_SPINLOCK(scx_entity_lock);\n"
+    "\n"
+    "struct scx_entity *get_oplus_ext_entity_ro(struct task_struct *p)\n"
+    "{\n"
+    "\tstruct scx_entity *scx;\n"
+    "\n"
+    "\tif (unlikely(!p || !scx_entity_pool))\n"
+    "\t\treturn NULL;\n"
+    "\tscx = &scx_entity_pool[(unsigned int)p->pid & (SCX_ENTITY_SLOTS - 1)];\n"
+    "\tif (smp_load_acquire(&scx->owner) != p)\n"
+    "\t\treturn NULL;\n"
+    "\treturn scx;\n"
+    "}\n"
+    "\n"
+    "struct scx_entity *get_oplus_ext_entity(struct task_struct *p)\n"
+    "{\n"
+    "\tstruct scx_entity *scx;\n"
+    "\n"
+    "\tif (unlikely(!p || !scx_entity_pool))\n"
+    "\t\treturn NULL;\n"
+    "\tscx = &scx_entity_pool[(unsigned int)p->pid & (SCX_ENTITY_SLOTS - 1)];\n"
+    "\tif (unlikely(smp_load_acquire(&scx->owner) != p)) {\n"
+    "\t\tunsigned long flags;\n"
+    "\n"
+    "\t\traw_spin_lock_irqsave(&scx_entity_lock, flags);\n"
+    "\t\tif (scx->owner != p) {\n"
+    "\t\t\tWRITE_ONCE(scx->sched_prop, 0);\n"
+    "\t\t\tscx->need_back = false;\n"
+    "\t\t\tscx->scx_user_ptr_flag = false;\n"
+    "\t\t\tscx->stage = 0;\n"
+    "\t\t\tscx->pipeline = 0;\n"
+    "\t\t\tsmp_store_release(&scx->owner, p);\n"
+    "\t\t}\n"
+    "\t\traw_spin_unlock_irqrestore(&scx_entity_lock, flags);\n"
+    "\t}\n"
+    "\treturn scx;\n"
+    "}\n"
+)
+assert t.count(pool_old) == 1, "hmbird_op16_compat.c: scx_entity_pool anchor"
+t = t.replace(pool_old, pool_new, 1)
+
 table_anchor = """\t{
 \t\t.procname = "qos_min_boost_khz",
 \t\t.data = &hb_qos_min_boost_khz,
@@ -240,8 +369,26 @@ table_new = table_anchor + """
 \t\t.procname = "auto_attach",
 \t\t.data = &hb_auto_attach,
 \t\t.maxlen = sizeof(unsigned int),
-\t\t.mode = 0666,
+\t\t.mode = 0644,
 \t\t.proc_handler = hb_auto_attach_handler,
+\t\t.extra1 = SYSCTL_ZERO,
+\t\t.extra2 = SYSCTL_TWO,
+\t},
+\t{
+\t\t.procname = "topapp_boost",
+\t\t.data = &hb_topapp_boost,
+\t\t.maxlen = sizeof(unsigned int),
+\t\t.mode = 0666,
+\t\t.proc_handler = proc_douintvec_minmax,
+\t\t.extra1 = SYSCTL_ZERO,
+\t\t.extra2 = SYSCTL_ONE,
+\t},
+\t{
+\t\t.procname = "perf_mode_req",
+\t\t.data = hb_perf_mode_req,
+\t\t.maxlen = sizeof(hb_perf_mode_req),
+\t\t.mode = 0666,
+\t\t.proc_handler = proc_dostring,
 \t},"""
 assert t.count(table_anchor) == 1, "hmbird_op16_compat.c: table anchor"
 
@@ -251,12 +398,36 @@ auto_code = r'''
 #define HB_CMD_DETACH        0x10000000U
 
 static unsigned int hb_auto_attach = 1;
+static unsigned int hb_topapp_boost = 1;
+static char hb_perf_mode_req[64] = "0 0 0";
 static DEFINE_MUTEX(hb_auto_lock);
 static bool hb_auto_attached;
 static char hb_attached_pkg[40];
 static int hb_boot_retries;
 static struct delayed_work hb_boot_start_work;
 static struct delayed_work hb_auto_work;
+
+static inline void hb_clear_task_sched_prop(struct task_struct *p)
+{
+	struct scx_entity *scx;
+	unsigned long flags;
+
+	if (unlikely(!p || !scx_entity_pool))
+		return;
+	scx = &scx_entity_pool[(unsigned int)p->pid & (SCX_ENTITY_SLOTS - 1)];
+	if (likely(READ_ONCE(scx->owner) != p))
+		return;
+	raw_spin_lock_irqsave(&scx_entity_lock, flags);
+	if (scx->owner == p) {
+		WRITE_ONCE(scx->sched_prop, 0);
+		scx->need_back = false;
+		scx->scx_user_ptr_flag = false;
+		scx->stage = 0;
+		scx->pipeline = 0;
+		smp_store_release(&scx->owner, NULL);
+	}
+	raw_spin_unlock_irqrestore(&scx_entity_lock, flags);
+}
 
 static int hb_setprop_ctl_start_manager(void)
 {
@@ -383,35 +554,6 @@ out:
 	return ret;
 }
 
-static void hb_set_governors(const char *gov)
-{
-	unsigned int cpu;
-	size_t len = strlen(gov);
-
-	for_each_online_cpu(cpu) {
-		struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
-		bool is_leader;
-		char path[80];
-		struct file *f;
-		loff_t pos = 0;
-
-		if (!pol)
-			continue;
-		is_leader = (pol->cpu == cpu);
-		cpufreq_cpu_put(pol);
-		if (!is_leader)
-			continue;
-
-		scnprintf(path, sizeof(path),
-			  "/sys/devices/system/cpu/cpufreq/policy%u/scaling_governor", cpu);
-		f = filp_open(path, O_WRONLY, 0);
-		if (IS_ERR(f))
-			continue;
-		kernel_write(f, gov, len, &pos);
-		filp_close(f, NULL);
-	}
-}
-
 static pid_t hb_read_game_pid(char *pkg, size_t pkg_sz)
 {
 	struct file *f;
@@ -454,6 +596,98 @@ static pid_t hb_read_game_pid(char *pkg, size_t pkg_sz)
 	return pid;
 }
 
+struct hb_pipe_pair {
+	pid_t tid;
+	int cpu;
+};
+
+static int hb_read_pipeline(struct hb_pipe_pair *out, int max_nr)
+{
+	struct file *f;
+	char buf[192];
+	loff_t pos = 0;
+	ssize_t n;
+	char *p;
+	int cnt = 0;
+
+	f = filp_open("/proc/oplus_scheduler/sched_assist/pipeline_pids_cpus", O_RDONLY, 0);
+	if (IS_ERR(f))
+		return 0;
+	n = kernel_read(f, buf, sizeof(buf) - 1, &pos);
+	filp_close(f, NULL);
+	if (n <= 0)
+		return 0;
+	buf[n] = '\0';
+
+	p = buf;
+	while (cnt < max_nr) {
+		long tid, cpu;
+		char *end;
+
+		while (*p && (isspace((unsigned char)*p) || *p == ','))
+			p++;
+		if (!*p)
+			break;
+		tid = simple_strtol(p, &end, 10);
+		if (end == p)
+			break;
+		p = end;
+		while (*p && (isspace((unsigned char)*p) || *p == ','))
+			p++;
+		if (!*p)
+			break;
+		cpu = simple_strtol(p, &end, 10);
+		if (end == p)
+			break;
+		p = end;
+		if (tid > 0 && cpu >= 0 && cpu < 8) {
+			int j;
+			bool dup = false;
+
+			for (j = 0; j < cnt; j++) {
+				if (out[j].tid == (pid_t)tid) {
+					out[j].cpu = (int)cpu;
+					dup = true;
+					break;
+				}
+			}
+			if (!dup) {
+				out[cnt].tid = (pid_t)tid;
+				out[cnt].cpu = (int)cpu;
+				cnt++;
+			}
+		}
+	}
+	return cnt;
+}
+
+static struct task_struct *hb_lookup_game_task(pid_t tid, pid_t game_pid)
+{
+	struct task_struct *t;
+
+	rcu_read_lock();
+	t = pid_task(find_vpid(tid), PIDTYPE_PID);
+	if (t && !READ_ONCE(t->exit_state) && t->tgid == game_pid &&
+	    tryget_task_struct(t)) {
+		rcu_read_unlock();
+		return t;
+	}
+	rcu_read_unlock();
+	return NULL;
+}
+
+static void hb_write_sysfs_str(const char *path, const char *val)
+{
+	struct file *f;
+	loff_t pos = 0;
+
+	f = filp_open(path, O_WRONLY, 0);
+	if (IS_ERR(f))
+		return;
+	kernel_write(f, val, strlen(val), &pos);
+	filp_close(f, NULL);
+}
+
 static void hb_boot_start_work_fn(struct work_struct *work)
 {
 	int ret;
@@ -468,84 +702,11 @@ static void hb_boot_start_work_fn(struct work_struct *work)
 	pr_info("hmbird_op16: ctl.start oplusHmbirdBpfManager ret=%d (try %d)\n",
 		ret, hb_boot_retries + 1);
 
-	if (++hb_boot_retries < 16)
-		queue_delayed_work(system_unbound_wq, &hb_boot_start_work, 5 * HZ);
+	if (++hb_boot_retries < 30)
+		queue_delayed_work(system_unbound_wq, &hb_boot_start_work, 2 * HZ);
 }
 
-static void hb_auto_work_fn(struct work_struct *work)
-{
-	unsigned int mode = READ_ONCE(hb_auto_attach);
-	bool scx_on;
-	bool want = false;
-	char pkg[40] = { 0 };
-	pid_t pid = 0;
-	int ret;
-
-	mutex_lock(&hb_auto_lock);
-	scx_on = atomic_read(&__hb_ops_enabled) != 0;
-
-	if (mode == 2) {
-		want = true;
-		strscpy(pkg, "kernel.force", sizeof(pkg));
-	} else if (mode == 1) {
-		pid = hb_read_game_pid(pkg, sizeof(pkg));
-		want = (pid > 0);
-	}
-
-	if (hb_auto_attached && !scx_on) {
-		hb_set_governors("walt");
-		hb_auto_attached = false;
-		hb_attached_pkg[0] = '\0';
-		pr_info("hmbird_op16: sched_ext detached externally, restored walt\n");
-	}
-
-	if (want && !hb_auto_attached && !scx_on) {
-		if (hmbird_get_manager_pid() <= 0) {
-			hb_setprop_ctl_start_manager();
-		} else {
-			ret = hb_socket_cmd(HB_CMD_ATTACH, pkg);
-			if (ret == 0) {
-				hb_auto_attached = true;
-				strscpy(hb_attached_pkg, pkg, sizeof(hb_attached_pkg));
-				hb_set_governors("hmbird");
-				pr_info("hmbird_op16: auto-attached hmbird_II for %s (pid=%d)\n",
-					pkg, pid);
-			} else {
-				pr_warn_ratelimited("hmbird_op16: auto-attach %s failed (%d)\n",
-						    pkg, ret);
-			}
-		}
-	} else if (!want && hb_auto_attached) {
-		hb_set_governors("walt");
-		if (scx_on) {
-			ret = hb_socket_cmd(HB_CMD_DETACH,
-					    hb_attached_pkg[0] ? hb_attached_pkg : "game");
-			if (ret)
-				pr_warn("hmbird_op16: auto-detach %s ret=%d\n",
-					hb_attached_pkg, ret);
-		}
-		pr_info("hmbird_op16: auto-detached hmbird_II (%s)\n", hb_attached_pkg);
-		hb_auto_attached = false;
-		hb_attached_pkg[0] = '\0';
-	}
-	mutex_unlock(&hb_auto_lock);
-
-	if (READ_ONCE(hb_auto_attach) != 0 || hb_auto_attached)
-		queue_delayed_work(system_unbound_wq, &hb_auto_work, msecs_to_jiffies(1500));
-}
-
-static int hb_auto_attach_handler(const struct ctl_table *table, int write,
-				  void *buffer, size_t *lenp, loff_t *ppos)
-{
-	int ret = proc_dointvec(table, write, buffer, lenp, ppos);
-
-	if (!ret && write) {
-		if (hb_auto_attach > 2)
-			hb_auto_attach = 1;
-		mod_delayed_work(system_unbound_wq, &hb_auto_work, 0);
-	}
-	return ret;
-}
+#include "hmbird_auto.h"
 '''
 
 scx_anchor = "static struct ctl_table hb_op16_ii_table[] = {"
@@ -553,25 +714,95 @@ assert t.count(scx_anchor) == 1, "hmbird_op16_compat.c: table decl anchor"
 t = t.replace(scx_anchor, auto_code + "\n" + scx_anchor, 1)
 t = t.replace(table_anchor, table_new, 1)
 
-init_anchor = '\tpr_info("hmbird_op16: scx_entity pool, sysctls, and tp_btf (9) initialized\\n");\n'
-init_new = (
+topapp_old = (
+    "__bpf_kfunc void hb_bpf_get_topapp_boost_tbl(int *nr, struct topapp_boost_ctl *tbl)\n"
+    "{\n"
+    "\tif (nr)\n"
+    "\t\t*nr = 0;\n"
+    "}\n"
+)
+topapp_new = (
+    "__bpf_kfunc void hb_bpf_get_topapp_boost_tbl(int *nr, struct topapp_boost_ctl *tbl)\n"
+    "{\n"
+    "\tunsigned long possible = cpumask_bits(cpu_possible_mask)[0];\n"
+    "\tunsigned long m0 = possible & 0xf0UL;\n"
+    "\tunsigned long m1 = possible & 0xc0UL;\n"
+    "\tint cnt = 0;\n"
+    "\n"
+    "\tif (!nr)\n"
+    "\t\treturn;\n"
+    "\tif (!READ_ONCE(hb_topapp_boost) || !tbl) {\n"
+    "\t\t*nr = 0;\n"
+    "\t\treturn;\n"
+    "\t}\n"
+    "\tif (m0) {\n"
+    "\t\ttbl[cnt].demand = 350;\n"
+    "\t\ttbl[cnt].cpu = (int)__ffs(m0);\n"
+    "\t\tcpumask_clear(&tbl[cnt].cpus);\n"
+    "\t\ttbl[cnt].cpus.bits[0] = m0;\n"
+    "\t\tcnt++;\n"
+    "\t}\n"
+    "\tif (m1) {\n"
+    "\t\ttbl[cnt].demand = 600;\n"
+    "\t\ttbl[cnt].cpu = (int)__ffs(m1);\n"
+    "\t\tcpumask_clear(&tbl[cnt].cpus);\n"
+    "\t\ttbl[cnt].cpus.bits[0] = m1;\n"
+    "\t\tcnt++;\n"
+    "\t}\n"
+    "\t*nr = cnt;\n"
+    "}\n"
+)
+assert t.count(topapp_old) == 1, "hmbird_op16_compat.c: topapp_boost_tbl anchor"
+t = t.replace(topapp_old, topapp_new, 1)
+
+init_anchor = '\thb_op16_ii_hdr = register_sysctl("hmbird_II", hb_op16_ii_table);'
+assert t.count(init_anchor) == 1
+t = t.replace(init_anchor, (
     '\tINIT_DELAYED_WORK(&hb_boot_start_work, hb_boot_start_work_fn);\n'
     '\tINIT_DEFERRABLE_WORK(&hb_auto_work, hb_auto_work_fn);\n'
-    '\tqueue_delayed_work(system_unbound_wq, &hb_boot_start_work, 25 * HZ);\n'
-    '\tqueue_delayed_work(system_unbound_wq, &hb_auto_work, 30 * HZ);\n'
+    '\tINIT_WORK(&hb_restore_masks_work, hb_restore_masks_work_fn);\n'
+    '\tregister_trace_android_vh_scx_enabled(hb_scx_change, NULL);\n'
+    '\tregister_trace_android_vh_scx_ops_enable_state(hb_scx_state_change, NULL);\n'
+    '\tregister_trace_android_vh_scx_task_switch_finish(hb_scx_task_switch_finish, NULL);\n'
+    '\tregister_trace_android_vh_scx_set_cpus_allowed(hb_scx_set_cpus_allowed, NULL);\n'
+    '\tregister_trace_android_vh_switching_to_scx(hb_switching_to_scx, NULL);\n'
+    '\tregister_trace_android_vh_sca_migrate_same(hb_sca_migrate_same, NULL);\n'
+    '\tregister_trace_android_vh_dup_task_struct(hb_mask_dup_task, NULL);\n'
+    '\tregister_trace_android_vh_free_task(hb_mask_free_task, NULL);\n'
+    '\tqueue_delayed_work(system_unbound_wq, &hb_boot_start_work, 5 * HZ);\n'
+    '\tif (hb_auto_attach)\n'
+    '\t\tqueue_delayed_work(system_unbound_wq, &hb_auto_work, 12 * HZ);\n'
     + init_anchor
-)
-assert t.count(init_anchor) == 1, "hmbird_op16_compat.c: init anchor"
-t = t.replace(init_anchor, init_new, 1)
+), 1)
 
-exit_anchor = "void hmbird_op16_compat_exit(void)\n{\n"
-exit_new = (
-    "void hmbird_op16_compat_exit(void)\n{\n"
-    "\tcancel_delayed_work_sync(&hb_boot_start_work);\n"
-    "\tcancel_delayed_work_sync(&hb_auto_work);\n"
-)
-assert t.count(exit_anchor) == 1, "hmbird_op16_compat.c: exit anchor"
-t = t.replace(exit_anchor, exit_new, 1)
+exit_anchor = '\tvfree(scx_entity_pool);'
+assert t.count(exit_anchor) == 1
+t = t.replace(exit_anchor, (
+    '\tunregister_trace_android_vh_free_task(hb_mask_free_task, NULL);\n'
+    '\tunregister_trace_android_vh_dup_task_struct(hb_mask_dup_task, NULL);\n'
+    '\tunregister_trace_android_vh_sca_migrate_same(hb_sca_migrate_same, NULL);\n'
+    '\tunregister_trace_android_vh_switching_to_scx(hb_switching_to_scx, NULL);\n'
+    '\tunregister_trace_android_vh_scx_set_cpus_allowed(hb_scx_set_cpus_allowed, NULL);\n'
+    '\tunregister_trace_android_vh_scx_task_switch_finish(hb_scx_task_switch_finish, NULL);\n'
+    '\tunregister_trace_android_vh_scx_ops_enable_state(hb_scx_state_change, NULL);\n'
+    '\tunregister_trace_android_vh_scx_enabled(hb_scx_change, NULL);\n'
+    '\ttracepoint_synchronize_unregister();\n'
+    '\tcancel_delayed_work_sync(&hb_boot_start_work);\n'
+    '\tcancel_delayed_work_sync(&hb_auto_work);\n'
+    '\thb_mask_session_stop(true);\n'
+    '\tflush_work(&hb_restore_masks_work);\n'
+    + exit_anchor
+), 1)
+
+# A long-waiting runnable task may use a CPU rejected only by the plugin.
+# The SCX core still enforces affinity and migration constraints.
+veto = '\tif (__this_cpu_read(hb_disallow_flag))\n\t\t*disallow = true;'
+assert t.count(veto) == 1
+t = t.replace(veto, (
+    '\tif (__this_cpu_read(hb_disallow_flag) &&\n'
+    '\t    !hb_waited_too_long(READ_ONCE(p->scx.runnable_at)))\n'
+    '\t\t*disallow = true;'
+), 1)
 
 open(compat_p, "w").write(t)
 PY

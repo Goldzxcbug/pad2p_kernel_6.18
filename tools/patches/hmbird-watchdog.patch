@@ -1,0 +1,15 @@
+--- a/kernel/sched/ext.c
++++ b/kernel/sched/ext.c
+@@ -4955,6 +4955,12 @@
+ 		timeout = msecs_to_jiffies(ops->timeout_ms);
+ 	else
+ 		timeout = SCX_WATCHDOG_MAX_TIMEOUT;
++
++	/* A stalled ColorOS game service otherwise waits up to 30s plus a
++	 * watchdog scan interval. Preserve any shorter scheduler deadline.
++	 */
++	if (!strcmp(ops->name, "hmbird_II"))
++		timeout = min_t(unsigned long, timeout, 2 * HZ);
+ 
+ 	WRITE_ONCE(scx_watchdog_timeout, timeout);
+ 	WRITE_ONCE(scx_watchdog_timestamp, jiffies);

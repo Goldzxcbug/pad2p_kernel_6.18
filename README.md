@@ -8,8 +8,18 @@ This OPD2413 (erhai, SM8750) port uses Android Common Kernel **6.18.68** and the
 - Droidspaces and Anland support, including namespaces, Rust Binder, NTSYNC, IPv6 NAT and tmpfs extended attributes.
 - The SM8750 Wi-Fi stack uses `qca_cld3_peach_v2`. The build excludes the SM8850 qcacld fallback.
 - The low-memory and process statistics paths in `mm_osvelte` skip Rust ashmem objects.
-- WALT and the HMBird II kernel driver build together. HMBird scheduling requires the proprietary ColorOS plugin `libhmbirdm.so`, which this repository does not distribute. WALT remains available without the plugin.
+- WALT and the HMBird II kernel driver build together. ColorOS supplies the proprietary BPF programs. On OPD2413 16.0.7.200 the manager loads `libhmbird_v1.so` and `libhmbird_v2.so`. This repository does not distribute them.
 - The kernel includes NoMount and fgetpriority. KernelSU remains optional. The build supplies separate KowSU, official KernelSU and BakaSU modules. Use only one LKM from the matching build.
+
+## HMBird II game scheduling
+
+The default `/proc/sys/hmbird_II/auto_attach` mode is 1 (zero-module automatic HMBird II for any `/proc/game_opt/game_pid` game, while seamlessly yielding if ColorOS's official `gameopt-service` has already attached `hmbird_II` natively). The driver starts `oplusHmbirdBpfManager` early at boot (5 s, retrying every 2 s) so it is ready before `gameopt-service` checks for it. When mode 1 owns a session, it applies official SM8750 `hmbird` governor tunables (`mul_tl=0`, `target_loads=80/76`, `apply_freq_immediately=1`), bridges `COSA`/`gameopt-service` `/proc/oplus_scheduler/sched_assist/pipeline_pids_cpus` entries into HMBird II `prefer_cpu` hints (temporarily relaxing conflicting `bind_list` masks such as stock `0-5` on a CPU 7 pipeline thread and restoring them on exit), and retries transient socket connect errors. Mode 0 leaves control strictly to official `gameopt-service` cloud config, and mode 2 requests a forced session. Only root can change the mode.
+
+After a watchdog exit, an unconfirmed attach or a failed governor switch, mode 1/2 blocks further attempts for that game PID and switches policies still using HMBird back to WALT on teardown. Two consecutive checks showing an external governor change also end an automatic session. Restart the game with a new PID to try again, or set mode 0 and then 1 to rearm it explicitly.
+
+While `hmbird_II` is active (official or automatic), the kernel relaxes the plugin's CPU veto after 100 ms of runnable wait, validates `scx_entity_pool` ownership by `task_struct *` (preventing `dup_task_struct` from wiping the parent's `sched_prop` before `alloc_pid()` and blocking PID-reuse stale leaks), strips disjoint `prefer_cpu` hints in `hb_bpf_task_sched_prop()` so `hmbird_II_select_cpu()` cannot wipe `allowed_mask` and return `NR_CPUS` (32), populates `hb_bpf_get_topapp_boost_tbl()` (toggleable via `/proc/sys/hmbird_II/topapp_boost`), exposes `/proc/sys/hmbird_II/perf_mode_req`, and temporarily widens multi-CPU user tasks pinned exclusively to reserved/exclusive CPUs (such as `gameopt-service`'s `ControlLooper` on CPUs 6–7 under `cpus_reserved=0xf0`) before restoring them asynchronously via `set_cpus_allowed_ptr()` after `SCX_DISABLED`. The kernel caps the `hmbird_II` watchdog timeout at two seconds and normally checks every half-timeout. Detection can take longer than the threshold. Other schedulers retain their own timeouts.
+
+After building, run `python3 tools/test_hmbird_auto.py` and `python3 tools/test_hmbird_detach.py`. On the tablet, use `python3 tools/pad2p_check.py --duration 90 --interval 1 --label game`. Verify `state=enabled`, `scx_ops=hmbird_II` and both governors during gameplay. A governor name alone cannot confirm that the BPF scheduler is active.
 
 ## Erhai DDR frequency scaling
 

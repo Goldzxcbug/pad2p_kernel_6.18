@@ -40,6 +40,9 @@ for k in mode active enqueue_us wakeups interactive_hits rt_hits enqueue_hints c
     readval "ds_sched_$k" "/proc/sys/kernel/ds_sched_$k"
 done
 for k in state enable_seq nr_rejected; do readval "$k" /sys/kernel/sched_ext/"$k"; done
+if [ -r /sys/kernel/sched_ext/root/ops ]; then
+    echo "scx_ops=$(cat /sys/kernel/sched_ext/root/ops 2>/dev/null)"
+fi
 for k in 0 6; do readval governor$k /sys/devices/system/cpu/cpufreq/policy$k/scaling_governor; done
 for k in success fail; do readval "$k" /sys/power/suspend_stats/"$k"; done
 awk '{print "psi_"$1"_"$5}' /proc/pressure/memory
@@ -122,7 +125,8 @@ dmesg
 ISSUE = re.compile(r'WARNING:|\bBUG:|\bOops:|Kernel panic|Unable to handle kernel|'
                    r'Call trace:|soft lockup|hard LOCKUP|blocked for more than|'
                    r'rcu.*detected stalls|hb_bpf_cpuperf_set|cfg_cpus|wiphy_lock|'
-                   r'sched_ext: ops error detected without ops|'
+                   r'sched_ext: (ops error detected without ops|.*runnable task stall|.*failed to run for)|'
+                   r'hmbird_op16: .*(fallback, blocked|failed|incomplete governor rollback|ACK without active)|'
                    r'cnss_pci_suspend.*(error|fail)|watchdog bite', re.I)
 PM = re.compile(r'failed to suspend:|not prepared for power transition|Abort: |'
                 r'PM: Some devices failed|PM: dpm_run_callback')

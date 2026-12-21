@@ -1327,7 +1327,7 @@ echo "fgetpriority: $(git -C "$ROOT/src/fgetpriority" rev-parse --short HEAD) as
 # (OnePlus' sched_assist, written for 6.6) no longer hand a sched_ext task to the fair class, nor
 # retry for ever while sched_ext tasks are queued. Both only matter once a sched_ext scheduler is
 # loaded. Applied once (a patch that applies in reverse is in)
-for p in "$ROOT"/src/hmbird/patches/hmbird-ii/*.patch; do
+for p in "$ROOT"/src/hmbird/patches/hmbird-ii/*.patch "$ROOT/tools/patches/hmbird-watchdog.patch"; do
 	[ -f "$p" ] || { echo "HMBird: no patches in src/hmbird (scripts/fetch.sh)"; exit 1; }
 	git -C "$C" apply --reverse --check "$p" 2> /dev/null && continue
 	git -C "$C" apply --check "$p" || { echo "HMBird: $(basename "$p") does not apply"; exit 1; }
