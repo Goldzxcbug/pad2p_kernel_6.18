@@ -522,6 +522,7 @@ vendor/qcom/opensource/datarmnet-ext/perf/rmnet_perf_tcp.c|!tcp_hashinfo
 vendor/oplus/kernel/mm/mm_osvelte/lowmem-dbg.c|kill_pid(task_tgid(bad_process), SIGABRT, 1);
 vendor/oplus/kernel/mm/mm_osvelte/memstat.h|op13: 6.18's ashmem is Rust
 vendor/oplus/kernel/charger/v2/charger_ic/oplus_hal_adsp.c|op13_fw_usb_type(resp_msg->value) : resp_msg->value;	/* op13 */
+vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|an error, not BUG() (scripts/oplus_fix.py)
 vendor/oplus/kernel/dfr/common/shutdown_detect/shutdown_detect.c|!bdev->bd_inode
 vendor/oplus/kernel/cpu/sched/sched_assist/sa_common.h|task->sched_class == &ext_sched_class
 vendor/qcom/opensource/wlan/qca-wifi-host-cmn/qdf/linux/src/qdf_nbuf_frag.c|page_frag_cache_drain(pf_cache);

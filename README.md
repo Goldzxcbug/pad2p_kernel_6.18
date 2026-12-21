@@ -1,6 +1,6 @@
 # OnePlus Pad 2 Pro · Linux 6.18
 
-This OPD2413 (erhai, SM8750) port uses Android Common Kernel **6.18.68** and the [test-95 source changes](https://github.com/palazik/op13_kernel_6.18/commit/ddd6fdf70554be3c9fc86321293232638ddba22b) from palazik. The test number refers to the upstream OnePlus 13 release. This tablet build still needs on-device testing.
+This OPD2413 (erhai, SM8750) port uses Android Common Kernel **6.18.68** and the [test-97 source changes](https://github.com/palazik/op13_kernel_6.18/commit/0866296accea2ccad3e0bd71e4a934b30d217932) from palazik. The test number refers to the upstream OnePlus 13 release. This tablet build still needs on-device testing.
 
 ## Tablet support
 
@@ -113,7 +113,9 @@ The tablet's stock device tree (in `vendor_boot`) stays in use, so every driver 
 
 ### Performance and memory
 
-Both workflows enable performance tuning by default, including on pushes to main. The tablet keeps kCFI and modular Rust Binder. [The performance configuration](perf/gki.conf) enables module BTF for HMBird II and disables DAMON. The [19 backports](perf/backports) cover page management, filesystem operations, pipe wakeups, networking and block I/O.
+Both workflows enable performance tuning by default, including on pushes to main. The tablet keeps kCFI and modular Rust Binder. [The performance configuration](perf/gki.conf) enables module BTF for HMBird II and disables DAMON. The [20 backports](perf/backports) cover page management, filesystem operations, pipe wakeups, networking and block I/O.
+
+The test-97 SLUB patch extends per-CPU sheaves to eligible kmalloc and general caches for objects up to 2 KiB. The tablet keeps SLAB freelist hardening and randomization. KASAN and KFENCE remain compiled in with KASAN disabled at boot and the KFENCE sampling interval set to zero.
 
 | Workflow options | Local environment | Memory configuration |
 |---|---|---|
@@ -143,6 +145,9 @@ Set both variables with `export` before building locally. Start with a clean ACK
 | Wi-Fi | The OnePlus 13's own Wi-Fi driver (`qcacld`) didn't compile on 6.18 (three 6.13 interface changes), so the OnePlus 15's ran: a newer driver than the OnePlus 13's firmware and Wi-Fi configuration were made for, suspected in the failed suspends of [#5](https://github.com/palazik/op13_kernel_6.18/issues/5) | The OnePlus 13's builds again (test-87) |
 | Reboot | The Wi-Fi platform driver (`cnss2`, the OnePlus 13's) calls the Wi-Fi driver (`qcacld`, the OnePlus 15's) through a callback the two trees declare with different types (`uint32_t` and an enum). Same ABI, so nothing warned, but kCFI hashes the type: every reboot, and every Wi-Fi firmware recovery, panicked | Both sides declare it with the Wi-Fi driver's type, and the build fails if that driver's callback changes again (test-81, from [walunt236](https://github.com/walunt236/op13_kernel_6.18)) |
 | Charging | 6.18 added two USB charger types (`PD_SPR_AVS`, `PD_PPS_SPR_AVS`) before `APPLE_BRICK_ID` in the kernel's list, so its number moved from 9 to 11. The charger firmware (ADSP) still sends 6.6's numbers, and OnePlus' charger driver reads them as the kernel's: the 100 W brick on a non-OnePlus cable, which the firmware reports as 9, was taken for a plain USB port and charged at 500 mA | The driver turns the firmware's 9 into the kernel's `APPLE_BRICK_ID`, and the build checks the fix is there (test-95) |
+| Modem (test-96) | The OnePlus 13 loader could assign disabled reserved memory to the modem on ColorOS 17.0.2.300 | Skip disabled regions during assignment and unassigned regions during teardown ([JlANBA](https://github.com/JlANBA/op13_kernel_6.18)) |
+| Wi-Fi hotspot (test-96) | Channel switches could pass a null `wiphy` to the lock helpers | The tablet already uses the wireless device's `wiphy` in [vendor_fix618.py](scripts/vendor_fix618.py) |
+| IPA (test-97) | A GSI channel start timeout could panic the kernel | Release the mutex and return an error ([walunt236](https://github.com/walunt236/op13_kernel_6.18)) |
 
 ## Building
 
