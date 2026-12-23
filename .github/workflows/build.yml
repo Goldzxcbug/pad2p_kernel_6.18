@@ -207,7 +207,7 @@ jobs:
           cp -r out/boot/full dist/logs/full-lists 2>/dev/null || true
           cp out/*.log out/*.txt dist/logs/ 2>/dev/null || true
           cp out/soc-kconfig/.config dist/logs/soc.config 2>/dev/null || true
-          cp out/boot/*.img dist/ 2>/dev/null || true
+          # the zip only, no boot images (from test-98 on): a boot image brings its own patch level
           cp out/boot/*.zip dist/ 2>/dev/null || true
           cp src/pins.lock dist/logs/ 2>/dev/null || true
           cp out/boot/*.txt out/boot/*.log out/boot/depmod.err dist/logs/ 2>/dev/null || true
@@ -225,7 +225,7 @@ jobs:
       # The build steps above go on after a failure (continue-on-error), so the rest still builds and
       # the logs are uploaded -- which alone marks the run green whatever failed (run 46434057203:
       # no SoC module and no image, "success"). The run fails here if any of them failed, or if
-      # there is no boot-full.img. (A good build has no failed step: modules that do not build are
+      # there is no AnyKernel3 zip. (A good build has no failed step: modules that do not build are
       # dropped inside the steps.)
       - name: Result
         if: always()
@@ -237,9 +237,8 @@ jobs:
               "boot image=${{ steps.bootimg.outcome }}" "AnyKernel3 zip=${{ steps.ak3.outcome }}"; do
             [ "${s#*=}" = success ] || { echo "::error::${s%%=*}: ${s#*=}"; fail=1; }
           done
-          [ -f dist/boot-full.img ] || { echo "::error::no boot-full.img"; fail=1; }
           [ -f dist/AnyKernel3-op13.zip ] || { echo "::error::no AnyKernel3-op13.zip"; fail=1; }
           # no OnePlus driver silently from the OnePlus 15 tree unless reviewed (scripts/check_op15_fallback.sh)
           bash scripts/check_op15_fallback.sh || fail=1
-          [ -z "$fail" ] && echo "every step built; boot-full.img and the AnyKernel3 zip are there"
+          [ -z "$fail" ] && echo "every step built; the AnyKernel3 zip is there"
           [ -z "$fail" ]
