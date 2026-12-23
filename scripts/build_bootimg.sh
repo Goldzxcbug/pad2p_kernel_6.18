@@ -11,7 +11,7 @@
 # No OS version or patch level in the header: the stock boot.img has none (init_boot carries them),
 # and a different one would be a version change to the TEE.
 #
-# Output: out/boot/boot.img, plus what the lists left out in out/boot/*.txt.
+# Output: out/boot/boot-full.img, plus what the lists left out in out/boot/*.txt.
 set -e
 . "$(dirname "$0")/env.sh"
 B=$ROOT/out/boot
@@ -284,13 +284,11 @@ avb_footer() {	# avb_footer <image>
 		&& [ "$(stat -c %s "$1")" = "$BOOT_PART" ] || { echo "build_bootimg: $(basename "$1"): no AVB footer"; cat "$1.avb.txt"; exit 1; }
 	echo "build_bootimg: $(basename "$1"): AVB footer (boot, os_version $AVB_OSV, security_patch $AVB_SPL)"
 }
+# (boot-full.img is not released from test-98 on: scripts/build_ak3.sh takes its kernel for the zip, and
+# scripts/test_ak3.sh flashes the zip onto it)
 relink "$B/initramfs-full.cpio" "$B/boot-full.img"
-relink "$B/initramfs.cpio" "$B/boot.img"
 avb_footer "$B/boot-full.img"
-avb_footer "$B/boot.img"
 # back to a kernel without the layer, so the next module build sees the configuration it expects
 "$C/scripts/config" --file "$O/.config" --set-str INITRAMFS_SOURCE "" --set-str CMDLINE "$GKI_CMDLINE"
 "${KMAKE[@]}" olddefconfig > /dev/null
 echo "build_bootimg: $REL, $(ls "$T"/rd/lib/modules/*.ko | wc -l) modules in the layer"
-ls -la "$B/boot.img" | awk '{print "build_bootimg: boot.img", $5, "bytes"}'
-sha256sum "$B/boot.img" | cut -c1-16

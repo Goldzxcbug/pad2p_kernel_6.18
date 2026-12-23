@@ -37,38 +37,26 @@ Everything below works on test-88.
 
 - **Going back to stock `boot` on a ROM older than ColorOS 17.0.2.300 boot-loops into recovery** (test-92 on). test-92's image carries the patch level 2026-12-01; once it has booted, the keystore is at that level, and the ROM's own `boot` is a downgrade. Don't wipe `/data`: make your stock `boot.img` carry the same level with [`scripts/stock_boot.sh`](scripts/stock_boot.sh) (`bash scripts/stock_boot.sh boot.img`, needs python3, curl and openssl) and flash the `boot-spl2026-12-01.img` it writes. It's still the stock kernel, and no ROM update is needed.
 
-- **Standby drain with Wi-Fi on is still about 70–90 mA** (issue #5, test-95). The phone is suspended 93% of the time, but Wi-Fi wakes it often (`wlan_wake_irq`), and the Wi-Fi PCIe device sometimes refuses to suspend (`0000:01:00.0 failed to suspend: -11`).
-- **A CoreSight clock warning floods the kernel log** (issue #5): `qdss already disabled` / `qdss already unprepared` from `funnel_runtime_suspend`, many times a second while the phone is awake. Each warning costs CPU and pushes the rest of the log out of the buffer. Under investigation.
+- **Standby drain is higher than stock** (issue #5): about 70–90 mA with the screen off on test-95, against 47 mA on the stock kernel on the same Wi-Fi. Wi-Fi wakes the phone as often on both; the difference is that on 6.18 the SoC never reaches its deepest sleep (`aosd`, `cxsd` and `ddr` in `qcom_stats` stay at 0). Being worked on.
+- **A CoreSight clock warning floods the kernel log** (issue #5): `qdss already disabled` / `qdss already unprepared` from `funnel_runtime_suspend`, many times a second while the phone is awake. Being worked on.
 
 Each release's notes list what changed and anything known to be broken in that build.
 
 ## Installing
 
-Download `boot-full-testNN.img` from [Releases](https://github.com/palazik/op13_kernel_6.18/releases), then:
+From test-98 on, releases have the AnyKernel3 zip only. A boot image brings its own security patch level: on a ROM with an older one, the phone's keystore moves up to it, and going back to the ROM's own `boot` then fails to decrypt `/data`. The zip keeps your `boot`'s own level, on any ColorOS version.
 
-```bash
-adb reboot bootloader
-fastboot boot boot-full-testNN.img
-```
-
-Using `fastboot boot` is recommended: it runs the kernel once from RAM, and your installed kernel is back after the next restart.
-
-From test-86 on, the image can also be flashed. Back up your stock `boot` first and try the image with `fastboot boot` before flashing:
-
-```bash
-fastboot flash boot boot-full-testNN.img
-fastboot reboot
-```
-
-To go back, flash your stock `boot`. The image carries the AVB footer the bootloader checks on the `boot` partition (signed with AOSP's test key, fine on an unlocked bootloader), with the stock `boot`'s OS version and security patch level (15 and 2026-12-01, ColorOS 17.0.2.300's, from test-92 on; 2026-11-01 before): the bootloader reports these to the phone's keystore, and without them a flashed kernel stopped at the logo and restarted into recovery (test-83 to test-85). A ROM whose `boot` has an older patch level takes the newer one as an upgrade. **On a ROM older than 17.0.2.300**, the keystore moves to 2026-12-01 once test-92 or later is flashed: going back to that ROM's own stock `boot` (an older patch level) is then a downgrade, so go back with your stock `boot` passed through [`scripts/stock_boot.sh`](scripts/stock_boot.sh) (the stock kernel with the same patch level), or update the ROM to 17.0.2.300 first. Images before test-83 have no footer: flashed, they stop in fastboot.
-
-### Flashing with the AnyKernel3 zip (from test-93 on, recommended for flashing)
+### Flashing with the AnyKernel3 zip
 
 `AnyKernel3-op13-testNN.zip` installs the same kernel without replacing your `boot` image: it takes the `boot` on your phone, puts this kernel into it and writes it back. Your `boot`'s header and AVB footer stay your ROM's own, so the security patch level always matches the ROM you're on, on any ColorOS version. Going back is a plain flash of your stock `boot`, and the zip saves it for you to `Download/boot-stock_a.img` (or `_b`) when the `boot` it replaces is a stock one.
 
-Flash it from Android with a kernel flasher app (root needed: for example [Kernel Flasher](https://github.com/capntrips/KernelFlasher) or Horizon Kernel Flasher), or from TWRP (Install → the zip). It flashes the active slot. Every build flashes the zip onto a stock-like `boot` and onto `boot-full` in CI and checks the result ([`scripts/test_ak3.sh`](scripts/test_ak3.sh)). Tested on phones: it boots on ColorOS 16.0.10 and 17.0.1 (test-93) and 17.0.2.300 (test-96), and flashing the stock `boot` back returns to the 6.6 kernel without a boot loop.
+Flash it from Android with a kernel flasher app (root needed: for example [Kernel Flasher](https://github.com/capntrips/KernelFlasher) or Horizon Kernel Flasher), or from TWRP (Install → the zip). It flashes the active slot. Every build flashes the zip onto two test images (one like the stock `boot`) in CI and checks the result ([`scripts/test_ak3.sh`](scripts/test_ak3.sh)). Tested on phones: it boots on ColorOS 16.0.10 and 17.0.1 (test-93) and 17.0.2.300 (test-96), and flashing the stock `boot` back returns to the 6.6 kernel without a boot loop.
 
 If you flashed `boot-full` test-92 on a ROM older than 17.0.2.300, your keystore is at 2026-12-01: flash the zip on top of the `boot-spl2026-12-01.img` that [`scripts/stock_boot.sh`](scripts/stock_boot.sh) makes from your stock `boot`, not on the plain stock one.
+
+### Boot images (`boot-full-testNN.img`, up to test-97)
+
+They run once from RAM with `fastboot boot boot-full-testNN.img`, or can be flashed to `boot` (from test-86 on). They carry the patch level 2026-12-01 from test-92 on: on a ROM older than ColorOS 17.0.2.300, see [Known issues](#known-issues) before going back to the stock `boot`.
 
 ### Root (KernelSU)
 
