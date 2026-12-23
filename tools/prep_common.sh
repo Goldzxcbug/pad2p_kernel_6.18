@@ -27,6 +27,16 @@ if ! grep -q 'select DRM_DISPLAY_HELPER' $KG; then
 	echo "display helpers added to GKI_HIDDEN_DRM_CONFIGS"
 fi
 
+# 6.18.70 passes rustc two options only Android's own compiler has (1.91.1.p5, bazel/constants.scl); no
+# rustup release knows them, and the build stopped at rust/core.o ("unknown unstable option"). They
+# leave hashes out of Rust symbol names, nothing else: without them the names are as in 6.18.68
+MK=$C/Makefile
+if grep -qE '^[[:space:]]*-Zomit-(crate|impl)-disambiguators=y \\$' $MK; then
+	sed -i -E '/^[[:space:]]*-Zomit-(crate|impl)-disambiguators=y \\$/d' $MK
+	echo "rustc: Android's own -Zomit-*-disambiguators left out"
+fi
+if grep -q 'Zomit-.*disambiguators' $MK; then echo "rustc options: edit failed"; exit 1; fi
+
 # a thermal zone without a sensor in the vendor DT is skipped instead of failing the whole parse
 TO=$C/drivers/thermal/thermal_of.c
 if ! grep -q 'k618: a zone without a sensor' $TO; then
