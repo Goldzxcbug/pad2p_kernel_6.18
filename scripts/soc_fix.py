@@ -132,6 +132,15 @@ EDITS = [
      "\t\tif (!adsp->region_assign_size[offset])\n"
      "\t\t\tcontinue;\n"
      "\t\tperm.vmid = QCOM_SCM_VMID_HLOS;\n"),
+    # 6.18 keeps a power domain that was on at boot powered until its provider's sync_state()
+    # (genpd's stay_on). genpd puts its own sync_state() in only where the provider's driver has none;
+    # Qualcomm's clock controllers (gpucc, videocc, ...) all have one (qcom_cc_sync_state()), so
+    # nothing ever cleared it: a GDSC the bootloader left on was never powered off at run time again.
+    # As on 6.6: off when its last user is
+    ("drivers/clk/qcom/gdsc.c",
+     "\tif (sc->flags & ALWAYS_ON)\n\t\tsc->pd.flags |= GENPD_FLAG_ALWAYS_ON;\n",
+     "\tsc->pd.flags |= GENPD_FLAG_NO_STAY_ON;\t/* op13: 6.18's stay_on */\n"
+     "\tif (sc->flags & ALWAYS_ON)\n\t\tsc->pd.flags |= GENPD_FLAG_ALWAYS_ON;\n"),
     # 6.18's blk-crypto calls the standard key type RAW
     ("drivers/mmc/host/cqhci-crypto.c", "profile->key_types_supported = BLK_CRYPTO_KEY_TYPE_STANDARD;",
      "profile->key_types_supported = BLK_CRYPTO_KEY_TYPE_RAW;"),
