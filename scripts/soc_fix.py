@@ -141,6 +141,14 @@ EDITS = [
      "\tif (sc->flags & ALWAYS_ON)\n\t\tsc->pd.flags |= GENPD_FLAG_ALWAYS_ON;\n",
      "\tsc->pd.flags |= GENPD_FLAG_NO_STAY_ON;\t/* op13: 6.18's stay_on */\n"
      "\tif (sc->flags & ALWAYS_ON)\n\t\tsc->pd.flags |= GENPD_FLAG_ALWAYS_ON;\n"),
+    # OnePlus' haptics driver turns every dev_dbg() into dev_err(): over a thousand lines in the
+    # kernel log every few minutes of vibration (JlANBA/op13_kernel_6.18 9dcbdbb)
+    ("drivers/input/misc/qcom-hv-haptics.c",
+     "#ifdef OPLUS_FEATURE_CHG_BASIC\n#undef dev_dbg\n#define dev_dbg dev_err\n#endif",
+     "/* op13: dev_dbg() stays debug (scripts/soc_fix.py) */"),
+    ("drivers/input/misc/qcom-hv-haptics.c",
+     "\t\tdev_err(chip->dev, \"aac fill time %d\\n\", fill);",
+     "\t\tdev_dbg(chip->dev, \"aac fill time %d\\n\", fill);"),
     # 6.18's blk-crypto calls the standard key type RAW
     ("drivers/mmc/host/cqhci-crypto.c", "profile->key_types_supported = BLK_CRYPTO_KEY_TYPE_STANDARD;",
      "profile->key_types_supported = BLK_CRYPTO_KEY_TYPE_RAW;"),
