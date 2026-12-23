@@ -17,9 +17,9 @@ cd "$ROOT"
 # path | url | how [| mirror: the same repository elsewhere, tried when url does not answer]
 REF_INPUT="ref_8550|https://github.com/JiaqiLi404/android_kernel_618_for_sm8550.git|branch:main"
 INPUTS=(
-	# ACK android17-6.18-lts, pinned: "Merge 6.18.68 into android17-6.18-lts" (before: 6.18.67, 3a182c7628ca;
-	# 6.18.65, c22205f6c5bc; android17-6.18 at 6.18.32, ff4a6c3bb0f4)
-	"src/common|https://android.googlesource.com/kernel/common|commit:32ad3c73f56946fe24e5d5c8a52c197b171d0692"
+	# ACK android17-6.18-lts, pinned: "Merge 6.18.70 into android17-6.18-lts" (before: 6.18.68, 32ad3c73f569;
+	# 6.18.67, 3a182c7628ca; 6.18.65, c22205f6c5bc; android17-6.18 at 6.18.32, ff4a6c3bb0f4)
+	"src/common|https://android.googlesource.com/kernel/common|commit:8591b9b10dc02509971fa67932853ada7342e29a"
 	"src/soc|https://github.com/OnePlusOSS/android_kernel_oneplus_sm8850.git|ref8550:provenance/soc-baseline.json:upstream_revision"
 	"src/mods8850|https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850.git|ref8550:provenance/upstreams.json:qualcomm-modules"
 	"src/mods8750|https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750.git|branch:oneplus/sm8750_b_16.0.0_oneplus_13"

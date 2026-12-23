@@ -8,7 +8,7 @@ A port of Google's Android Common Kernel **6.18** to the **OnePlus 13** (Snapdra
 |:--|:--|
 | **Device** | OnePlus 13 (SM8750) |
 | **Tested ROMs** | ColorOS 16.0.10 CN (stock kernel `6.6.118-android15-8`), ColorOS 17.0.1 and 17.0.2.300 (from test-96 on) |
-| **Kernel** | ACK `android17-6.18-lts` at 6.18.68 (6.18.67 before test-89), built with LLVM 22 |
+| **Kernel** | ACK `android17-6.18-lts` at 6.18.70 (6.18.68 before test-99, 6.18.67 before test-89), built with LLVM 22 |
 | **Root** | Official [KernelSU](https://github.com/tiann/KernelSU), built into the kernel (from test-89 on) |
 | **Downloads** | [Releases](https://github.com/palazik/op13_kernel_6.18/releases) |
 
