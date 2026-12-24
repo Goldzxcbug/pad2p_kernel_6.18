@@ -74,7 +74,7 @@ prepare() {
 	local P=$1 SRC=$2 KV=${3:-6.6} T=$1/tree r d h p
 	mkdir -p "$T/vendor/qcom/opensource" "$P/inc/soc/oplus" "$P/inc/linux"
 	QREPOS=$(cd "$SRC/vendor/qcom/opensource" && ls -d -- */ | tr -d / | grep -v -- '-devicetree$' | tr '\n' ' ')
-	cp -r "$SRC/vendor/oplus" "$T/vendor/oplus"
+	cp -r --reflink=auto "$SRC/vendor/oplus" "$T/vendor/oplus"
 	# Patch the charger before expanding Bazel's symlinks into copies.
 	git -C "$ROOT" apply --directory="${T#"$ROOT"/}" "$ROOT/scripts/supervooc-dpdm.patch"
 	git -C "$ROOT" apply --directory="${T#"$ROOT"/}" "$ROOT/scripts/supervooc-shutdown.patch"
@@ -84,10 +84,10 @@ prepare() {
 	# <../voocphy/...> found the old v1 voocphy, duplicate definitions in oplus_chg_v2)
 	find "$T/vendor/oplus" -type l -xtype d | while read -r l; do
 		tgt=$(readlink -f "$l")
-		case $tgt in "$T"/*) rm "$l" && cp -r "$tgt" "$l" ;; esac
+		case $tgt in "$T"/*) rm "$l" && cp -r --reflink=auto "$tgt" "$l" ;; esac
 	done
-	for d in st nxp; do [ -d "$SRC/vendor/$d" ] && cp -r "$SRC/vendor/$d" "$T/vendor/"; done
-	for r in $QREPOS; do cp -r "$SRC/vendor/qcom/opensource/$r" "$T/vendor/qcom/opensource/"; done
+	for d in st nxp; do [ -d "$SRC/vendor/$d" ] && cp -r --reflink=auto "$SRC/vendor/$d" "$T/vendor/"; done
+	for r in $QREPOS; do cp -r --reflink=auto "$SRC/vendor/qcom/opensource/$r" "$T/vendor/qcom/opensource/"; done
 	# the definitions, read before the copy's fixes; OnePlus' macro file from that tree's kernel_platform
 	oplus_features_config "$W/oplus-features.config"
 	STOCK_CONFIG=$ROOT/out/soc-kconfig/.config:$W/oplus-features.config \
@@ -560,11 +560,11 @@ PY
 	python3 -I "$REF/k618_fix618.py" "$P1/tree/vendor/qcom/opensource/touch-drivers" | grep -v 'k618_fix618: 0 files changed' || true
 	python3 -I "$ROOT/scripts/vendor_fix618.py" "$P1/tree/vendor/qcom/opensource/touch-drivers"
 fi
-mkdir -p "$P1/tree/vendor/oplus8850/kernel" && cp -r "$ROOT/src/mods8850/vendor/oplus/kernel/nfc" "$P1/tree/vendor/oplus8850/kernel/"
+mkdir -p "$P1/tree/vendor/oplus8850/kernel" && cp -r --reflink=auto "$ROOT/src/mods8850/vendor/oplus/kernel/nfc" "$P1/tree/vendor/oplus8850/kernel/"
 python3 -I "$REF/k618_fix618.py" "$P1/tree/vendor/oplus8850" | grep -v 'k618_fix618: 0 files changed' || true
 python3 -I "$ROOT/scripts/vendor_fix618.py" "$P1/tree/vendor/oplus8850"
 if [ -d "$ROOT/src/msm8750/drivers" ]; then
-	mkdir -p "$P1/tree/msm8750" && cp -r "$ROOT/src/msm8750/drivers" "$P1/tree/msm8750/"
+	mkdir -p "$P1/tree/msm8750" && cp -r --reflink=auto "$ROOT/src/msm8750/drivers" "$P1/tree/msm8750/"
 	python3 -I "$REF/k618_fix618.py" "$P1/tree/msm8750" | grep -v 'k618_fix618: 0 files changed' || true
 	python3 -I "$ROOT/scripts/vendor_fix618.py" "$P1/tree/msm8750"
 fi

@@ -39,7 +39,7 @@ ok=0; bad=0
 for entry in "${SETS[@]}"; do
 	IFS='|' read -r name dir vars defs <<< "$entry"
 	case $dir in /*) ;; *) dir=$SRC/$dir ;; esac	# a group outside kernel/boot by its full path
-	cp -r "$dir" "$W/$name"
+	cp -r --reflink=auto "$dir" "$W/$name"
 	# the reference's 6.12 -> 6.18 API sweeps, then this port's own edits
 	python3 -I "$REF/k618_fix618.py" "$W/$name" | grep -v 'k618_fix618: 0 files changed' || true
 	python3 -I "$ROOT/scripts/oplus_fix.py" "$W/$name"

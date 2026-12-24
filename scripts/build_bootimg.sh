@@ -179,7 +179,7 @@ done
 # boot-full.img: boot.img's layer with every driver build_vendor.sh brought over loaded too -- at the
 # end of the batch, probing in the background (mklists.py). Apart, so a new driver that hangs in its
 # init cannot cost the boot test.
-cp -a "$T/rd" "$T/rd-full"
+cp -a --reflink=auto "$T/rd" "$T/rd-full"
 mkdir -p "$B/full"
 python3 -I "$ROOT/scripts/mklists.py" "$T/rd-full/lib/modules" "$ST" "$B/full" "$NEW"
 # Stripping and signing change file hashes but preserve the ELF build ID.

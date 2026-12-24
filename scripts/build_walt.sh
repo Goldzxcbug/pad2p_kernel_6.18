@@ -42,7 +42,7 @@ if [ "$MODE" = hmbird ]; then
 else
 	rm -rf "$W" "$OUTM" "$LOG" && mkdir -p "$W/inc/linux" "$OUTM" "$LOG"
 	: > "$ROOT/out/waltmods.list"
-	cp -r "$S/kernel/sched/walt" "$W/walt"
+	cp -r --reflink=auto "$S/kernel/sched/walt" "$W/walt"
 	python3 -I "$ROOT/scripts/vendor_fix618.py" "$W/walt"
 	python3 -I "$ROOT/scripts/walt_fix.py" "$W/walt"
 	git -C "$ROOT" apply --directory="${W#"$ROOT"/}/walt" "$ROOT/scripts/walt-ds-sched.patch"
@@ -92,7 +92,7 @@ kmake() {
 hmbird() {
 	HB=$W/oplus_bsp_sched_ext
 	rm -rf "$HB"
-	cp -r "$ROOT/src/hmbird/vendor_ext/oplus_bsp_sched_ext" "$HB"
+	cp -r --reflink=auto "$ROOT/src/hmbird/vendor_ext/oplus_bsp_sched_ext" "$HB"
 	cp "$ROOT/scripts/hmbird_auto.h" "$HB/"
 	ln -sfn "$C/kernel" "$W/kernel"
 	python3 -I "$ROOT/scripts/vendor_fix618.py" "$HB"

@@ -31,7 +31,7 @@ rm -rf "$B" "$LOG" && mkdir -p "$B" "$LOG"
 	|| { echo "build_display: build_tp.sh's msm_drm is missing"; exit 1; }
 # next to the techpacks it includes from by relative paths (../mm-drivers/...), as in build_tp.sh
 D=$B/display-drivers
-cp -r "$SRC" "$D"
+cp -r --reflink=auto "$SRC" "$D"
 for r in "$TP"/*; do
 	[ "$(basename "$r")" = display-drivers ] || ln -sfn "$r" "$B/$(basename "$r")"
 done

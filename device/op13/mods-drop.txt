@@ -53,3 +53,32 @@ mac802154
 # OnePlus' memory-leak debugging module (left out of the image already, build_bootimg.sh): the
 # OnePlus 13's does not build on 6.18, the OnePlus 15's carries 6.12's slab structures
 oplus_bsp_memleak_detect
+# Unused touch IC drivers on OPD2413 (Pad 2 Pro uses novatek,nf_nt36536 on spi0.0; keep the
+# novatek/nt36536 chain: oplus_bsp_tp_common, oplus_bsp_tp_novatek_common, oplus_bsp_tp_nt36536_noflash)
+oplus_bsp_tp_focal_common
+oplus_bsp_tp_ft3518
+oplus_bsp_tp_ft3658u_spi
+oplus_bsp_tp_ft3681
+oplus_bsp_tp_ft3683g
+oplus_bsp_tp_ft8057p
+oplus_bsp_tp_goodix_comnon
+oplus_bsp_tp_gt9916
+oplus_bsp_tp_gt9966
+oplus_bsp_tp_ilitek_common
+oplus_bsp_tp_ilitek7807s
+oplus_bsp_tp_nt36528_noflash
+oplus_bsp_tp_nt36532_noflash
+oplus_bsp_tp_nt36672c_noflash
+oplus_bsp_tp_syna_common
+oplus_bsp_tp_tcm_S3908
+oplus_bsp_tp_tcm_S3910
+oplus_bsp_tp_td4377_noflash
+oplus_bsp_tp_hbp_goodix_gt99x6
+oplus_bsp_tp_hbp_syna_s3910
+oplus_ft3683g
+oplus_hbp_core
+focaltech_fts
+st_fts
+goodix_ts
+atmel_mxt_ts
+qts

@@ -51,7 +51,7 @@ for entry in "${SETS[@]}"; do
 		case $failed in *" $n "*) echo "build_extra: $name: left out ($n failed)"; bad=$((bad + 1)); failed="$failed$name "; continue 2;; esac
 	done
 	D=$W/$(basename "$dir")
-	cp -r "$SRC/$dir" "$D"
+	cp -r --reflink=auto "$SRC/$dir" "$D"
 	python3 -I "$REF/k618_fix618.py" "$D" | grep -v 'k618_fix618: 0 files changed' || true
 	python3 -I "$ROOT/scripts/oplus_fix.py" "$D"
 	# log floods (scripts/vendor_fix.py): only what this directory has

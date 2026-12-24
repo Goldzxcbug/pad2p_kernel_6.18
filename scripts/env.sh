@@ -31,6 +31,9 @@ if [ "${USE_CCACHE:-1}" = 1 ] && command -v ccache > /dev/null; then
 	mkdir -p "$ROOT/toolchain/ccache-bin"
 	ln -sfn "$(command -v ccache)" "$ROOT/toolchain/ccache-bin/clang"
 	PATH=$ROOT/toolchain/ccache-bin:$PATH
+	export CCACHE_DIR=${CCACHE_DIR:-$ROOT/.ccache}
+	export CCACHE_COMPRESS=${CCACHE_COMPRESS:-1}
+	export CCACHE_MAXSIZE=${CCACHE_MAXSIZE:-15G}
 	export CCACHE_BASEDIR=$ROOT CCACHE_NOHASHDIR=1 CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime
 fi
 export PATH
