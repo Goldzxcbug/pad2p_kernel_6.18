@@ -42,20 +42,17 @@ the young flag once per batch removes that 16x redundancy.
     EXPORT_SYMBOL_GPL (GKI export list unchanged). test_and_clear_young_ptes()
     keeps the pte_valid_cont() check from the CVE-2026-99875 fix instead of
     upstream's pte_cont().
+
+op13, on ACK 6.18.70 (which adds ptshare's TLB flushing to the same place):
+
+  - folio_referenced_one(): the batched PTEs are skipped after they are counted, as upstream does.
+    The backport left that out, so each PTE of a batch started another, shorter batch and
+    pra->mapcount went down by 16 + 15 + ... + 1 for a 16-page folio.
+  - a ptshare shadow VMA is not batched: its clients' TLBs are flushed page by page.
+  - linux/ptshare.h used ptep_clear_flush_young_notify(), which moves to mm/internal.h here.
 ---
- arch/arm64/include/asm/pgtable.h |   20 ++++++++++----
- arch/arm64/mm/contpte.c          |   19 +++++++++++++
- include/linux/mmu_notifier.h     |   53 ------------------------------------
- include/linux/mmzone.h           |    5 ++-
- include/linux/pgtable.h          |   56 ++++++++++++++++++++++++++++++++++++++
- mm/damon/ops-common.c            |    2 +
- mm/internal.h                    |   52 +++++++++++++++++++++++++++++++++++
- mm/page_idle.c                   |    2 +
- mm/rmap.c                        |   19 ++++++++++---
- mm/vmscan.c                      |   46 +++++++++++++++++++++++--------
- 10 files changed, 195 insertions(+), 79 deletions(-)
 diff --git a/arch/arm64/include/asm/pgtable.h b/arch/arm64/include/asm/pgtable.h
-index 797ec96..8f41da3 100644
+index 797ec9663..8f41da38e 100644
 --- a/arch/arm64/include/asm/pgtable.h
 +++ b/arch/arm64/include/asm/pgtable.h
 @@ -1694,6 +1694,8 @@ extern pte_t contpte_get_and_clear_full_ptes(struct mm_struct *mm,
@@ -97,10 +94,10 @@ index 797ec96..8f41da3 100644
  
  #define __HAVE_ARCH_PTEP_CLEAR_YOUNG_FLUSH
 diff --git a/arch/arm64/mm/contpte.c b/arch/arm64/mm/contpte.c
-index c39a290..6d5ea86 100644
+index 490bfdfde..9fdecdc55 100644
 --- a/arch/arm64/mm/contpte.c
 +++ b/arch/arm64/mm/contpte.c
-@@ -515,6 +515,25 @@ int contpte_ptep_test_and_clear_young(struct vm_area_struct *vma,
+@@ -524,6 +524,25 @@ int contpte_ptep_test_and_clear_young(struct vm_area_struct *vma,
  }
  EXPORT_SYMBOL_GPL(contpte_ptep_test_and_clear_young);
  
@@ -127,7 +124,7 @@ index c39a290..6d5ea86 100644
  					unsigned long addr, pte_t *ptep)
  {
 diff --git a/include/linux/mmu_notifier.h b/include/linux/mmu_notifier.h
-index 89f9d5f..3ca1143 100644
+index 89f9d5f0c..3ca1143f2 100644
 --- a/include/linux/mmu_notifier.h
 +++ b/include/linux/mmu_notifier.h
 @@ -525,54 +525,6 @@ static inline void mmu_notifier_range_init_owner(
@@ -198,7 +195,7 @@ index 89f9d5f..3ca1143 100644
  {
  }
 diff --git a/include/linux/mmzone.h b/include/linux/mmzone.h
-index 04bc881..603725d 100644
+index 04bc8811b..603725d37 100644
 --- a/include/linux/mmzone.h
 +++ b/include/linux/mmzone.h
 @@ -630,7 +630,7 @@ struct lru_gen_memcg {
@@ -221,7 +218,7 @@ index 04bc881..603725d 100644
  	return false;
  }
 diff --git a/include/linux/pgtable.h b/include/linux/pgtable.h
-index e43dc23..6fe778f 100644
+index e43dc23fb..6fe778f3e 100644
 --- a/include/linux/pgtable.h
 +++ b/include/linux/pgtable.h
 @@ -415,6 +415,62 @@ int ptep_clear_flush_young(struct vm_area_struct *vma,
@@ -287,8 +284,34 @@ index e43dc23..6fe778f 100644
  #ifndef __HAVE_ARCH_PMDP_CLEAR_YOUNG_FLUSH
  #ifdef CONFIG_TRANSPARENT_HUGEPAGE
  extern int pmdp_clear_flush_young(struct vm_area_struct *vma,
+diff --git a/include/linux/ptshare.h b/include/linux/ptshare.h
+index b7cce4588..c0315a8d3 100644
+--- a/include/linux/ptshare.h
++++ b/include/linux/ptshare.h
+@@ -262,7 +262,9 @@ ptshare_ptep_clear_flush_young_notify(struct vm_area_struct *vma,
+ 				      unsigned long address, pte_t *ptep)
+ {
+ 	if (likely(!vma_is_ptshare_shadow(vma)))
+-		return ptep_clear_flush_young_notify(vma, address, ptep);
++		return (ptep_clear_flush_young(vma, address, ptep) |
++			mmu_notifier_clear_flush_young(vma->vm_mm, address,
++						       address + PAGE_SIZE));
+ 
+ 	lockdep_assert_held(ptep_lockptr(vma->vm_mm, ptep));
+ 
+@@ -812,7 +814,9 @@ static inline int
+ ptshare_ptep_clear_flush_young_notify(struct vm_area_struct *vma,
+ 				      unsigned long address, pte_t *ptep)
+ {
+-	return ptep_clear_flush_young_notify(vma, address, ptep);
++	return (ptep_clear_flush_young(vma, address, ptep) |
++			mmu_notifier_clear_flush_young(vma->vm_mm, address,
++						       address + PAGE_SIZE));
+ }
+ 
+ static inline pte_t ptshare_ptep_clear_flush(struct vm_area_struct *vma,
 diff --git a/mm/damon/ops-common.c b/mm/damon/ops-common.c
-index 07759a5..f51f809 100644
+index 07759a5fa..f51f80962 100644
 --- a/mm/damon/ops-common.c
 +++ b/mm/damon/ops-common.c
 @@ -80,7 +80,7 @@ void damon_pmdp_mkold(pmd_t *pmd, struct vm_area_struct *vma, unsigned long addr
@@ -301,7 +324,7 @@ index 07759a5..f51f809 100644
  
  	folio_set_idle(folio);
 diff --git a/mm/internal.h b/mm/internal.h
-index 8a186ef..eaaf618 100644
+index 17ec7c8ce..c339a8180 100644
 --- a/mm/internal.h
 +++ b/mm/internal.h
 @@ -11,6 +11,7 @@
@@ -312,7 +335,7 @@ index 8a186ef..eaaf618 100644
  #include <linux/pagemap.h>
  #include <linux/pagewalk.h>
  #include <linux/ptshare.h>
-@@ -1825,4 +1826,55 @@ static inline void mod_lruvec_state_memcg_only(struct lruvec *lruvec,
+@@ -1758,4 +1759,55 @@ static inline void mod_lruvec_state_memcg_only(struct lruvec *lruvec,
  /* mmap_lock.c */
  void mmdrop_async(struct mm_struct *mm);
  
@@ -369,7 +392,7 @@ index 8a186ef..eaaf618 100644
 +
  #endif	/* __MM_INTERNAL_H */
 diff --git a/mm/page_idle.c b/mm/page_idle.c
-index 9675b61..e2a3bd5 100644
+index 9675b617d..e2a3bd5af 100644
 --- a/mm/page_idle.c
 +++ b/mm/page_idle.c
 @@ -72,7 +72,7 @@ static bool page_idle_clear_pte_refs_one(struct folio *folio,
@@ -382,10 +405,10 @@ index 9675b61..e2a3bd5 100644
  		} else {
  			/* unexpected pmd-mapped page? */
 diff --git a/mm/rmap.c b/mm/rmap.c
-index ce5904d..568e70d 100644
+index 1cfdbd492..7dcb408f4 100644
 --- a/mm/rmap.c
 +++ b/mm/rmap.c
-@@ -841,6 +841,7 @@ static bool folio_referenced_one(struct folio *folio,
+@@ -832,6 +832,7 @@ static bool folio_referenced_one(struct folio *folio,
  	struct folio_referenced_arg *pra = arg;
  	DEFINE_FOLIO_VMA_WALK(pvmw, folio, vma, address, 0);
  	int ptes = 0, referenced = 0;
@@ -393,12 +416,14 @@ index ce5904d..568e70d 100644
  	pte_t pteval;
  
  	while (page_vma_mapped_walk(&pvmw)) {
-@@ -888,9 +889,17 @@ static bool folio_referenced_one(struct folio *folio,
+@@ -879,9 +880,19 @@ static bool folio_referenced_one(struct folio *folio,
  		if (pvmw.pte)
  			pteval = ptep_get(pvmw.pte);
  
++		/* a ptshare shadow VMA: one PTE at a time, its clients' TLBs are flushed so */
 +		nr = 1;
-+		if (pvmw.pte && folio_test_large(folio) && pte_present(pteval)) {
++		if (pvmw.pte && folio_test_large(folio) && pte_present(pteval) &&
++		    !vma_is_ptshare_shadow(vma)) {
 +			const unsigned long end_addr = pmd_addr_end(address, vma->vm_end);
 +			const unsigned int max_nr = (end_addr - address) >> PAGE_SHIFT;
 +
@@ -411,30 +436,39 @@ index ce5904d..568e70d 100644
 +			if (lru_gen_look_around(&pvmw, nr))
  				referenced++;
  		} else if (pvmw.pte) {
- 			bool young = false;
-@@ -901,9 +910,9 @@ static bool folio_referenced_one(struct folio *folio,
+ 			bool young;
+@@ -891,7 +902,10 @@ static bool folio_referenced_one(struct folio *folio,
+ 			 * actually map pages are "old" from a CPU perspective.
  			 * The MMU notifier takes care of any device aspects.
  			 */
- 			if (pte_present(pteval))
--				young = ptep_clear_flush_young(vma, address, pvmw.pte);
-+				young = clear_flush_young_ptes(vma, address, pvmw.pte, nr);
- 			young |= mmu_notifier_clear_flush_young(vma->vm_mm, address,
--							      address + PAGE_SIZE);
-+							      address + nr * PAGE_SIZE);
- 			if (young)
- 				referenced++;
- 		} else if (IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE)) {
-@@ -915,7 +924,8 @@ static bool folio_referenced_one(struct folio *folio,
+-			if (pte_present(pteval))
++			if (pte_present(pteval) && nr > 1)
++				young = clear_flush_young_ptes_notify(vma, address,
++								      pvmw.pte, nr);
++			else if (pte_present(pteval))
+ 				young = ptshare_ptep_clear_flush_young_notify(vma, address,
+ 									      pvmw.pte);
+ 			else
+@@ -908,7 +922,17 @@ static bool folio_referenced_one(struct folio *folio,
  			WARN_ON_ONCE(1);
  		}
  
 -		pra->mapcount--;
 +		ptes += nr;
 +		pra->mapcount -= nr;
++		/* the whole folio in this batch: done */
++		if (ptes == pvmw.nr_pages) {
++			page_vma_mapped_walk_done(&pvmw);
++			break;
++		}
++
++		/* skip the batched PTEs */
++		pvmw.pte += nr - 1;
++		pvmw.address += (nr - 1) * PAGE_SIZE;
  	}
  
  	if (referenced)
-@@ -990,6 +1000,7 @@ int folio_referenced(struct folio *folio, int is_locked,
+@@ -983,6 +1007,7 @@ int folio_referenced(struct folio *folio, int is_locked,
  		.invalid_vma = invalid_folio_referenced_vma,
  	};
  
@@ -443,10 +477,10 @@ index ce5904d..568e70d 100644
  	if (!pra.mapcount)
  		return 0;
 diff --git a/mm/vmscan.c b/mm/vmscan.c
-index cdfd2bd..8dc2772 100644
+index 37262ccb4..f0d40402d 100644
 --- a/mm/vmscan.c
 +++ b/mm/vmscan.c
-@@ -4305,6 +4305,7 @@ static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
+@@ -3726,6 +3726,7 @@ static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
  	struct pglist_data *pgdat = lruvec_pgdat(walk->lruvec);
  	DEFINE_MAX_SEQ(walk->lruvec);
  	int gen = lru_gen_from_seq(max_seq);
@@ -454,7 +488,7 @@ index cdfd2bd..8dc2772 100644
  	pmd_t pmdval;
  
  	pte = pte_offset_map_rw_nolock(args->mm, pmd, start & PMD_MASK, &pmdval, &ptl);
-@@ -4323,11 +4324,13 @@ static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
+@@ -3744,11 +3745,13 @@ static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
  
  	arch_enter_lazy_mmu_mode();
  restart:
@@ -470,7 +504,7 @@ index cdfd2bd..8dc2772 100644
  		total++;
  		walk->mm_stats[MM_LEAF_TOTAL]++;
  
-@@ -4339,7 +4342,16 @@ static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
+@@ -3760,7 +3763,16 @@ static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
  		if (!folio)
  			continue;
  
@@ -488,7 +522,7 @@ index cdfd2bd..8dc2772 100644
  			continue;
  
  		if (last != folio) {
-@@ -4352,8 +4364,8 @@ static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
+@@ -3773,8 +3785,8 @@ static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
  		if (pte_dirty(ptent))
  			dirty = true;
  
@@ -499,7 +533,7 @@ index cdfd2bd..8dc2772 100644
  	}
  
  	walk_update_folio(walk, args->vma, last, gen, dirty);
-@@ -4431,7 +4443,7 @@ static void walk_pmd_range_locked(pud_t *pud, unsigned long addr, struct vm_area
+@@ -3852,7 +3864,7 @@ static void walk_pmd_range_locked(pud_t *pud, unsigned long addr, struct vm_area
  		if (!folio)
  			goto next;
  
@@ -508,7 +542,7 @@ index cdfd2bd..8dc2772 100644
  			goto next;
  
  		if (last != folio) {
-@@ -5004,7 +5016,7 @@ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
+@@ -4425,7 +4437,7 @@ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
   * the PTE table to the Bloom filter. This forms a feedback loop between the
   * eviction and the aging.
   */
@@ -517,7 +551,7 @@ index cdfd2bd..8dc2772 100644
  {
  	int i;
  	bool dirty;
-@@ -5022,12 +5034,13 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
+@@ -4443,12 +4455,13 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
  	struct lruvec *lruvec = mem_cgroup_lruvec(memcg, pgdat);
  	struct lru_gen_mm_state *mm_state = get_mm_state(lruvec);
  	DEFINE_MAX_SEQ(lruvec);
@@ -532,7 +566,7 @@ index cdfd2bd..8dc2772 100644
  		return false;
  
  	if (spin_is_contended(pvmw->ptl))
-@@ -5061,10 +5074,12 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
+@@ -4482,10 +4495,12 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
  
  	pte -= (addr - start) / PAGE_SIZE;
  
@@ -547,7 +581,7 @@ index cdfd2bd..8dc2772 100644
  		pfn = get_pte_pfn(ptent, vma, addr, pgdat);
  		if (pfn == -1)
  			continue;
-@@ -5073,7 +5088,14 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
+@@ -4494,7 +4509,14 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
  		if (!folio)
  			continue;
  
@@ -563,7 +597,7 @@ index cdfd2bd..8dc2772 100644
  			continue;
  
  		if (last != folio) {
-@@ -5086,7 +5108,7 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
+@@ -4507,7 +4529,7 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
  		if (pte_dirty(ptent))
  			dirty = true;
  
@@ -572,5 +606,3 @@ index cdfd2bd..8dc2772 100644
  	}
  
  	walk_update_folio(walk, vma, last, gen, dirty);
--- 
-2.43.0

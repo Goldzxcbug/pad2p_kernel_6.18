@@ -28,6 +28,12 @@ HMBIRD=${OP13_HMBIRD:-1}
 # are disabled by default and enabled only when OP13_LOGGER=1.
 RAMOOPS="printk.devkmsg=on log_buf_len=16M op13_ramoops=0x240000@0x880000000 ramoops.mem_address=0x880000000 ramoops.mem_size=0x240000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x200000 ramoops.record_size=0 ramoops.ftrace_size=0 ramoops.mem_type=0 ramoops.ecc=0 loglevel=7 ramoops.console_pin=98304"
 BASE="sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0"
+# fw_devlink=on, 6.6's default. 6.18's is "rpm": every supplier the DT names (clock controllers, IOMMUs,
+# the CoreSight graph) is also kept runtime-active for as long as a consumer is. The phone's DT and its
+# 6.6 drivers were made for "on". With "rpm" a consumer that never idles can keep a clock controller, and
+# the rails it votes for (MMCX, MX), on, and the CoreSight funnels follow every consumer of theirs
+# (issue #5: the SoC's sleep counters stay at 0, the funnels cycle many times a second)
+BASE="$BASE fw_devlink=on"
 # the performance tuning (OP13_PERF=1): hardware-tag KASAN and the usercopy checks off at boot
 if [ "${OP13_PERF:-1}" = 1 ]; then BASE="$BASE kasan=off hardened_usercopy=off"; fi
 [ "$LOGGER" = 1 ] && BASE="$BASE $RAMOOPS"

@@ -117,6 +117,18 @@ def main(argv):
             continue
         open(path, "w", encoding="utf-8", errors="surrogateescape", newline="").write(text.replace(old, new))
         applied += 1
+    # smcinvoke: an error line for every reply without piggybacked data, 500 and more a boot; nothing is
+    # wrong then (JlANBA/op13_kernel_6.18 9dcbdbb)
+    smc = os.path.join(root, "securemsm-kernel/smcinvoke/compat/smcinvoke.c")
+    if os.path.exists(smc):
+        text = open(smc, encoding="utf-8", errors="surrogateescape", newline="").read()
+        old, new = ('pr_%s("%%s: invalid scenario\\n", __func__);' % x for x in ("err", "debug"))
+        if old in text:
+            open(smc, "w", encoding="utf-8", errors="surrogateescape", newline="").write(text.replace(old, new))
+            applied += 1
+        elif new not in text:
+            missing += 1
+            print("tp_fix: smcinvoke.c: text to change not found", file=sys.stderr)
     print(f"tp_fix: {wrote} generated, {swept} sweep hits, {applied} edits applied, "
           f"{skipped} device-specific skipped, {missing} not found")
     return 0

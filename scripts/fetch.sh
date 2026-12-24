@@ -9,8 +9,8 @@ cd "$ROOT"
 HMBIRD=${OP13_HMBIRD:-1}
 GKI_INPUTS=(
 	"src/fgetpriority|https://github.com/aerath-stuff/fgetpriority.git|a02e9b38495a9e6fddc6452e6ea7fc273e871c67"
-	# ACK android17-6.18-lts (6.18.68, test-93)
-	"src/common|https://android.googlesource.com/kernel/common|32ad3c73f56946fe24e5d5c8a52c197b171d0692"
+	# ACK android17-6.18-lts (6.18.70, test-99; before: 6.18.68, 32ad3c73f569)
+	"src/common|https://android.googlesource.com/kernel/common|8591b9b10dc02509971fa67932853ada7342e29a"
 	"ref_8550|https://github.com/JiaqiLi404/android_kernel_618_for_sm8550.git|c3956156ce7c4193c451dfda531fad72d35bfebb"
 )
 if [ "$HMBIRD" = 1 ]; then
