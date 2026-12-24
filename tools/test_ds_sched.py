@@ -48,12 +48,15 @@ STUBS = r"""
 #define UTIL_AVG_UNCHANGED 0x80000000U
 #define HZ 250
 #define MSEC_PER_SEC 1000
+#define USEC_PER_MSEC 1000U
 #define NSEC_PER_MSEC 1000000ULL
+#define DIV_ROUND_UP(n,d) (((n)+(d)-1)/(d))
 #define PF_EXITING 2
 #define hash_32(x,b) hash_64(x,b)
 #define max_t(t,a,b) max((t)(a),(t)(b))
 #define ktime_get_boottime_ns() now_ns
 #define for_each_online_cpu(i) for(i=0;i<4;i++)
+#define for_each_possible_cpu(i) for(i=0;i<4;i++)
 #define static_branch_likely(p) (*(p))
 #define likely(x) (x)
 #define unlikely(x) (x)
@@ -162,19 +165,30 @@ static void group(struct cgroup *cg, struct cgroup *parent, const char *name, u6
     *cg->kn = (struct kernfs_node){name, id};
 }
 
+static void advance_us(unsigned int us)
+{
+    now_ns += (u64)us * NSEC_PER_USEC;
+    jiffies = now_ns / (4 * NSEC_PER_MSEC);
+}
+
 static void advance(unsigned int ms)
 {
-    now_ns += ms * NSEC_PER_MSEC;
-    jiffies = now_ns / (4 * NSEC_PER_MSEC);
+    advance_us(ms * 1000);
+}
+
+static void wake_us(struct task_struct *t, unsigned int elapsed_us,
+                    unsigned int run_us, unsigned int wait_us, unsigned int demand)
+{
+    advance_us(elapsed_us);
+    t->se.sum_exec_runtime += (u64)run_us * NSEC_PER_USEC;
+    t->sched_info.run_delay += (u64)wait_us * NSEC_PER_USEC;
+    ds_sched_note_wakeup(t, demand, (u64)(elapsed_us - run_us - wait_us) * NSEC_PER_USEC);
 }
 
 static void wake(struct task_struct *t, unsigned int ms, unsigned int run_us,
                  unsigned int wait_us, unsigned int demand)
 {
-    advance(ms);
-    t->se.sum_exec_runtime += run_us * NSEC_PER_USEC;
-    t->sched_info.run_delay += wait_us * NSEC_PER_USEC;
-    ds_sched_note_wakeup(t, demand, (ms*1000 - run_us - wait_us)*NSEC_PER_USEC);
+    wake_us(t, ms * 1000, run_us, wait_us, demand);
 }
 
 static void mode(unsigned int value)
@@ -259,6 +273,17 @@ static void test_memory(struct task_struct *p, struct cgroup *app,
     mode(2); s.epoch=atomic_read(&ds_epoch); ds_note_mem(p,&s);
     assert(ds_scan_swappiness(&lru,&sc,160)==160);
     mode(1); assert(ds_scan_swappiness(&lru,&sc,160)==160);
+    /* Sustained compute workloads also keep the container memory guard live,
+     * and the target swappiness is tunable at runtime.
+     */
+    p->se.avg.util_avg=580;
+    wake(p,8,5000,0,580);
+    assert(ds_scan_swappiness(&lru,&sc,160)==80);
+    ds_sched_mem_swap=60;
+    assert(ds_scan_swappiness(&lru,&sc,160)==60);
+    assert(ds_scan_swappiness(&lru,&sc,50)==50);
+    ds_sched_mem_swap=80;
+    p->se.avg.util_avg=0;
     p->css=(struct css_set){};
     kswapd=mem_enabled=false;
 }
@@ -322,17 +347,17 @@ int main(void)
     assert(ds_sched_task_class(t+3)==DS_SCHED_BG);
     assert(ds_sched_task_class(t+4)==DS_SCHED_ACTIVE);
     assert(ds_sched_util(DS_SCHED_INTERACTIVE, 40, 0, 128)==128);
-    assert(ds_sched_util(DS_SCHED_INTERACTIVE, 40, 0, 1024)==256);
-    assert(ds_sched_util(DS_SCHED_ACTIVE, 40, 0, 1024)==40);
+    assert(ds_sched_util(DS_SCHED_INTERACTIVE, 40, 0, 1024)==384);
+    assert(ds_sched_util(DS_SCHED_ACTIVE, 40, 0, 1024)==192);
     assert(ds_sched_util(DS_SCHED_BG, 950, 900, 1024)==900);
     assert(ds_sched_util(DS_SCHED_BG, 950, 0, 1024)==768);
     assert(ds_sched_util(DS_SCHED_BG, 950, 0, 500)==500);
     running[0]=t+1; running[2]=t+4;
     assert(ds_sched_cpu_hint(0,&floor) && floor==128);
-    assert(!ds_sched_cpu_hint(2,&floor) && !floor);
+    assert(!ds_sched_cpu_hint(2,&floor) && floor==128);
     assert(ds_sched_bypass_bouncing(&left) && !ds_sched_bypass_bouncing(&right));
     assert(ds_sched_uncap_smart_freq(&left) && !ds_sched_uncap_smart_freq(&right));
-    assert(ds_sched_policy_hold_ns(&left)==12000000 && !ds_sched_policy_hold_ns(&right));
+    assert(ds_sched_policy_hold_ns(&left)==20000000 && !ds_sched_policy_hold_ns(&right));
     running[3]=running[0]; running[0]=NULL;
     assert(!ds_sched_policy_active(&left) && ds_sched_policy_active(&right));
     t[1].cg=&b;
@@ -433,10 +458,11 @@ int main(void)
     assert(ds_rt_hits==1 && ds_sched_task_class(t+1)==DS_SCHED_INTERACTIVE);
     assert(ds_sched_task_class(t+2)==DS_SCHED_ACTIVE);
     assert(!ds_sched_enqueue(t+2,0));
-    /* The old task still owns CPU 0. Check the destination floor before
-     * the switch, with no policy-wide PL, uncap or bouncing override.
+    /* The old task still owns CPU 0 (unrelated/idle). Check the destination
+     * floor before the switch, with no policy-wide PL, uncap or bouncing override.
      */
-    running[0]=t+4;
+    running[0]=t+0;
+    t[0].thread_pid=&host;
     assert(ds_sched_enqueue(t+1,0));
     assert(!ds_sched_cpu_hint(0,&floor) && floor==128);
     assert(!ds_sched_cpu_hint(1,&floor) && !floor);
@@ -446,6 +472,11 @@ int main(void)
     assert(!ds_sched_enqueue(t+1,0) && ds_enqueue_hints==1);
     advance(1);
     assert(!ds_sched_cpu_hint(0,&floor) && !floor);
+    /* An active container task on CPU 0 contributes its bounded active floor
+     * only while the container is live, and drops to zero once idle expires.
+     */
+    running[0]=t+4;
+    assert(!ds_sched_cpu_hint(0,&floor) && floor==128);
     running[0]=t+1;
     assert(ds_sched_cpu_hint(0,&floor) && floor==128);
     assert(ds_sched_policy_active(&left) && !ds_sched_policy_active(&right));
@@ -516,6 +547,105 @@ int main(void)
     assert(!ds_sched_cpu_hint(2,&floor) && !floor);
     assert(ds_sched_enqueue(t+3,2));
 
+    /* Inter-frame down-rate hold stays active briefly after an interactive
+     * thread sleeps on the same policy, without leaking soft-cap overrides
+     * or surviving SCX/mode resets. Tail enqueue votes survive past 20 ms.
+     */
+    mode(0); mode(1);
+    t[1].cg=&app;
+    t[1].policy=SCHED_NORMAL;
+    t[1].uclamp[1]=(struct uclamp_se){128,1};
+    t[1].se.avg.util_avg=0;
+    for (int i=0; i<3; ++i) wake(t+1, 8, 600, 100, 180);
+    assert(ds_sched_task_class(t+1)==DS_SCHED_INTERACTIVE);
+    running[0]=t+1;
+    assert(ds_sched_cpu_hint(0,&floor) && floor==128);
+    running[0]=NULL;
+    assert(!ds_sched_policy_active(&left) && !ds_sched_bypass_bouncing(&left) &&
+           !ds_sched_uncap_smart_freq(&left));
+    assert(ds_sched_policy_hold_ns(&left)==20000000 && !ds_sched_policy_hold_ns(&right));
+    advance(19);
+    assert(ds_sched_policy_hold_ns(&left)==20000000);
+    advance(1);
+    assert(!ds_sched_policy_hold_ns(&left));
+
+    /* A longer configured down_hold_us must not be clipped by the 20 ms burst gate. */
+    ds_sched_down_hold_us=50000;
+    for (int i=0; i<2; ++i) wake(t+1, 8, 600, 100, 180);
+    advance(18);
+    running[0]=t+1;
+    assert(ds_sched_cpu_hint(0,&floor) && floor==128);
+    running[0]=NULL;
+    advance(49);
+    assert(ds_sched_policy_hold_ns(&left)==50000000 && !ds_sched_policy_hold_ns(&right));
+    advance(1);
+    assert(!ds_sched_policy_hold_ns(&left));
+    ds_sched_down_hold_us=20000;
+
+    /* Resetting on SCX clears pending inter-frame hold immediately. */
+    for (int i=0; i<2; ++i) wake(t+1, 8, 600, 100, 180);
+    running[0]=t+1;
+    assert(ds_sched_cpu_hint(0,&floor));
+    running[0]=NULL;
+    assert(ds_sched_policy_hold_ns(&left)==20000000);
+    scx=true; ds_scx_changed(NULL,1);
+    assert(!ds_sched_policy_hold_ns(&left));
+    scx=false;
+    for (int i=0; i<3; ++i) wake(t+3, 8, 600, 100, 180);
+    assert(!ds_sched_policy_hold_ns(&left));
+
+    /* A 4 ms enqueue vote issued at 19 ms of a burst must remain visible at 22 ms. */
+    ds_sched_enqueue_us=4000;
+    for (int i=0; i<3; ++i) wake(t+1, 8, 600, 100, 180);
+    advance(19);
+    assert(ds_sched_enqueue(t+1, 0));
+    advance(3);
+    assert(!ds_sched_cpu_hint(0,&floor) && floor==128);
+    advance(1);
+    assert(!ds_sched_cpu_hint(0,&floor) && !floor);
+    ds_sched_enqueue_us=3000;
+
+    /* Sub-500us IPC/compositor micro-sleep bursts (like an active SCHED_RR
+     * Wayland compositor running ~140us every ~630us) must classify stably as
+     * interactive with enqueue pulse, then drop back when idle.
+     */
+    mode(0); mode(1);
+    t[1].cg=&service;
+    t[1].policy=SCHED_RR;
+    t[1].uclamp[1]=(struct uclamp_se){1024,1};
+    t[1].se.avg.util_avg=231;
+    for (int i=0; i<10; ++i) wake_us(t+1, 630, 140, 0, 231);
+    assert(ds_sched_task_class(t+1)==DS_SCHED_INTERACTIVE);
+    assert(ds_sched_enqueue(t+1, 0));
+    assert(!ds_sched_cpu_hint(0,&floor) && floor==384);
+    /* A brief 10us epoll wake mid-burst must not wipe interactive state. */
+    wake_us(t+1, 400, 10, 0, 231);
+    assert(ds_sched_task_class(t+1)==DS_SCHED_INTERACTIVE);
+    /* Going quiet (50us every 100ms) drops cleanly back to active. */
+    wake(t+1, 100, 50, 0, 40);
+    assert(ds_sched_task_class(t+1)==DS_SCHED_ACTIVE);
+    /* Heavy 60fps frame renderer (6ms run, 10ms sleep) stays interactive,
+     * while a busy micro-wake spinner (200us run, 50us sleep) is rejected.
+     */
+    t[1].policy=SCHED_NORMAL;
+    t[1].se.avg.util_avg=320;
+    for (int i=0; i<3; ++i) wake(t+1, 16, 6000, 0, 320);
+    assert(ds_sched_task_class(t+1)==DS_SCHED_INTERACTIVE);
+    assert(ds_sched_enqueue(t+1, 1));
+    mode(0); mode(1);
+    for (int i=0; i<40; ++i) wake_us(t+1, 250, 200, 0, 300);
+    assert(ds_sched_task_class(t+1)!=DS_SCHED_INTERACTIVE);
+    /* Once ds_last_wake expires, ds_sched_cpu_hint skips work even with
+     * non-zero ds_sched_uclamp_min.
+     */
+    running[0]=t+4;
+    advance(900);
+    assert(!ds_sched_cpu_hint(0,&floor) && !floor);
+    running[0]=NULL;
+    t[1].cg=&app;
+    t[1].uclamp[1]=(struct uclamp_se){128,1};
+    t[1].se.avg.util_avg=0;
+
     /* Only gate the extra reschedule. Preserve an explicit priority
      * advantage and exercise both same-process and unrelated threads.
      */
@@ -574,7 +704,7 @@ int main(void)
     assert(ds_sched_wake_class(p,&pressure)==DS_SCHED_COMPUTE && pressure);
     assert(ds_sched_enqueue(p,0));
     running[0]=p;
-    assert(!ds_sched_cpu_hint(0,&floor) && floor==256);
+    assert(!ds_sched_cpu_hint(0,&floor) && floor==384);
     assert(!ds_sched_bypass_bouncing(&left) && !ds_sched_uncap_smart_freq(&left));
     assert(ds_pressure_votes==1);
     running[0]=NULL;
@@ -603,7 +733,7 @@ int main(void)
         assert(ds_sched_enqueue(p,0)==vote);
         assert(!ds_sched_enqueue(p,0));
         assert(ds_pressure_votes==votes+vote);
-        assert(!ds_sched_cpu_hint(0,&floor) && floor==(vote ? 256 : 0));
+        assert(!ds_sched_cpu_hint(0,&floor) && floor==(vote ? 384 : 0));
         p->se.avg.util_avg=280;
         for (int i=0;i<3;i++) wake(p,8,2800,800,280);
         assert(ds_sched_wake_class(p,&pressure)==DS_SCHED_INTERACTIVE);
@@ -701,6 +831,7 @@ def main():
     assert "ds_sched_note_wakeup(p, wts->demand_scaled" in walt
     assert "ds_sched_enqueue(p, cpu_of(rq))" in walt
     assert "interactive && cpu == task_cpu(task) && available_idle_cpu(cpu)" in walt
+    assert "ds_cls >= DS_SCHED_ACTIVE" in walt
     assert "ds_sched_allow_preempt(p, c))" in walt
     assert "fbt_env.fastpath = DS_IDLE_PRIME_FASTPATH" in walt
     # A closing brace can match an unchanged line of unified diff context.

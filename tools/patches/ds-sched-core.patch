@@ -92,7 +92,7 @@ diff --git a/kernel/sched/ds_sched.c b/kernel/sched/ds_sched.c
 new file mode 100644
 --- /dev/null
 +++ b/kernel/sched/ds_sched.c
-@@ -0,0 +1,1034 @@
+@@ -0,0 +1,1137 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Droidspaces scheduler hints for WALT. No changes to native task clamps,
@@ -126,22 +126,24 @@ new file mode 100644
 +};
 +
 +static unsigned int ds_sched_pressure = DS_PRESSURE_OFF;
-+static unsigned int ds_sched_uclamp_min;
-+static unsigned int ds_sched_boost_uclamp_min = 256;
++static unsigned int ds_sched_uclamp_min = 192;
++static unsigned int ds_sched_boost_uclamp_min = 384;
 +static unsigned int ds_sched_bg_uclamp_max = 768;
 +static unsigned int ds_sched_upmigrate = 65;
 +static unsigned int ds_sched_downmigrate = 45;
-+static unsigned int ds_sched_prime_util = 384;
++static unsigned int ds_sched_prime_util = 448;
 +static unsigned int ds_sched_enqueue_us = 3000;
-+static unsigned int ds_sched_down_hold_us = 12000;
++static unsigned int ds_sched_down_hold_us = 20000;
 +static unsigned int ds_sched_smart_freq_uncap = 1;
 +static unsigned int ds_sched_hold_ms = 800;
 +static unsigned int ds_sched_bouncing_bypass = 1;
 +
 +#define DS_HISTORY_BITS 11
 +#define DS_CACHE_BITS 6
-+#define DS_BURST_NS (20 * NSEC_PER_MSEC)
-+#define DS_MAX_RUN_NS (4 * NSEC_PER_MSEC)
++#define DS_BURST_MS 20
++#define DS_BURST_NS (DS_BURST_MS * NSEC_PER_MSEC)
++#define DS_ENQUEUE_MAX_US 4000
++#define DS_MAX_RUN_NS (8 * NSEC_PER_MSEC)
 +#define DS_BUSY_UTIL 512
 +#define DS_WINDOW_NS (16 * NSEC_PER_MSEC)
 +
@@ -154,6 +156,11 @@ new file mode 100644
 +	bool short_run, realtime, pulse;
 +};
 +
++/* Rolling short-horizon activity for sub-millisecond IPC/compositor bursts. */
++struct ds_burst {
++	u64 elapsed, run, sleep, wait;
++};
++
 +/* Kept outside the seqcount snapshot. Only the wakeup writer uses it. */
 +struct ds_window {
 +	unsigned int elapsed, run, wait, cycles;
@@ -163,6 +170,7 @@ new file mode 100644
 +	raw_spinlock_t lock;
 +	seqcount_t seq;
 +	struct ds_sample sample;
++	struct ds_burst burst;
 +	struct ds_window window;
 +};
 +
@@ -177,6 +185,7 @@ new file mode 100644
 +};
 +
 +static DEFINE_PER_CPU(struct ds_vote, ds_votes);
++static DEFINE_PER_CPU(u64, ds_interactive_ns);
 +static DEFINE_STATIC_KEY_FALSE(ds_enabled);
 +static atomic_t ds_epoch = ATOMIC_INIT(1);
 +static atomic64_t ds_wakeups = ATOMIC64_INIT(0);
@@ -191,6 +200,7 @@ new file mode 100644
 +static atomic64_t ds_pressure_prime = ATOMIC64_INIT(0);
 +static atomic64_t ds_compute_hits = ATOMIC64_INIT(0);
 +static unsigned long ds_last_wake, ds_last_boost;
++static u64 ds_reset_ns;
 +
 +static bool ds_live(unsigned long last, unsigned int ms)
 +{
@@ -283,36 +293,75 @@ new file mode 100644
 +		     READ_ONCE(p->se.avg.util_est) & ~UTIL_AVG_UNCHANGED);
 +}
 +
-+/* Compare two real sleep/wake cycles. Queue delay counts as contention,
-+ * never as time spent sleeping. Reject tiny wake storms and bulk I/O.
++/* Compare sleep/wake activity over a short rolling horizon so sub-500us
++ * compositor/IPC micro-wakes do not lose interactive classification. Queue
++ * delay counts as contention, never sleep. Reject tiny wake storms and bulk I/O.
 + */
-+static int ds_classify(struct ds_sample *next, const struct ds_sample *prev,
-+		       unsigned long util, u64 sleep, bool can_boost)
++static int ds_classify(struct ds_burst *burst, struct ds_sample *next,
++		       const struct ds_sample *prev, unsigned long util,
++		       u64 sleep, bool can_boost)
 +{
 +	u64 elapsed, run, wait;
 +
-+	if (util >= DS_BUSY_UTIL)
++	if (util >= DS_BUSY_UTIL) {
++		*burst = (struct ds_burst){};
 +		return DS_SCHED_COMPUTE;
-+	if (!prev || next->time <= prev->time)
++	}
++	if (!prev || next->time <= prev->time) {
++		*burst = (struct ds_burst){};
 +		return DS_SCHED_ACTIVE;
++	}
 +	elapsed = next->time - prev->time;
 +	if (elapsed > (u64)READ_ONCE(ds_sched_hold_ms) * NSEC_PER_MSEC ||
-+	    next->runtime < prev->runtime || next->delay < prev->delay)
++	    next->runtime < prev->runtime || next->delay < prev->delay) {
++		*burst = (struct ds_burst){};
 +		return DS_SCHED_ACTIVE;
++	}
 +
 +	run = next->runtime - prev->runtime;
 +	wait = next->delay - prev->delay;
-+	if (run >= DS_MAX_RUN_NS && run >= elapsed / 2)
++	if (run >= DS_MAX_RUN_NS && run >= elapsed / 2) {
++		*burst = (struct ds_burst){};
 +		return DS_SCHED_COMPUTE;
-+	if (!can_boost || run < 25 * NSEC_PER_USEC || run >= DS_MAX_RUN_NS ||
-+	    sleep < 500 * NSEC_PER_USEC || sleep > elapsed ||
-+	    (sleep < run && wait < NSEC_PER_MSEC))
++	}
++	if (!can_boost || run >= DS_MAX_RUN_NS || sleep > elapsed) {
++		*burst = (struct ds_burst){};
++		return DS_SCHED_ACTIVE;
++	}
++	if (run < 25 * NSEC_PER_USEC &&
++	    (!prev->short_run || elapsed >= 2 * NSEC_PER_MSEC)) {
++		*burst = (struct ds_burst){};
++		return DS_SCHED_ACTIVE;
++	}
++
++	if (elapsed > DS_WINDOW_NS) {
++		*burst = (struct ds_burst){ elapsed, run, sleep, wait };
++	} else {
++		if (burst->elapsed + elapsed > DS_WINDOW_NS) {
++			burst->elapsed >>= 1;
++			burst->run >>= 1;
++			burst->sleep >>= 1;
++			burst->wait >>= 1;
++		}
++		burst->elapsed += elapsed;
++		burst->run += run;
++		burst->sleep += sleep;
++		burst->wait += wait;
++	}
++
++	if (burst->run >= DS_MAX_RUN_NS && burst->run >= burst->elapsed / 2) {
++		*burst = (struct ds_burst){};
++		return DS_SCHED_COMPUTE;
++	}
++	if (burst->run < 25 * NSEC_PER_USEC || burst->sleep < 500 * NSEC_PER_USEC ||
++	    (burst->sleep < burst->run && burst->wait < NSEC_PER_MSEC))
 +		return DS_SCHED_ACTIVE;
 +
 +	/* Avoid voting for low-duty timers. RT already has dispatch priority,
-+	 * so require real work (1/16 of the cycle) or visible queueing.
++	 * so require real work (1/32 of the recent window) or visible queueing.
 +	 */
-+	next->pulse = run >= elapsed / 16 || wait >= NSEC_PER_MSEC;
++	next->pulse = burst->run >= burst->elapsed / 32 ||
++		      wait >= NSEC_PER_MSEC || burst->wait >= NSEC_PER_MSEC;
 +	if (next->realtime && !next->pulse)
 +		return DS_SCHED_ACTIVE;
 +	next->short_run = true;
@@ -365,9 +414,9 @@ new file mode 100644
 +
 +#if defined(CONFIG_MEMCG) && defined(CONFIG_LRU_GEN)
 +static unsigned int ds_sched_mem_guard = 1;
++static unsigned int ds_sched_mem_swap = 80;
 +static atomic64_t ds_mem_hits = ATOMIC64_INIT(0);
 +
-+#define DS_MEM_SWAPPINESS 80
 +#define DS_MEM_NS (800 * NSEC_PER_MSEC)
 +
 +/* The memory controller can be on a separate v1 hierarchy. Store only the
@@ -389,7 +438,8 @@ new file mode 100644
 +	unsigned long flags;
 +	u64 id;
 +
-+	if (!s->pulse || !READ_ONCE(ds_sched_mem_guard) ||
++	if ((!s->pulse && s->cls != DS_SCHED_COMPUTE) ||
++	    !READ_ONCE(ds_sched_mem_guard) ||
 +	    READ_ONCE(ds_sched_mode) != 1 || !cgroup_subsys_enabled(memory_cgrp_subsys))
 +		return;
 +
@@ -420,10 +470,11 @@ new file mode 100644
 +{
 +	struct ds_mem_hint *hint;
 +	unsigned long flags;
++	unsigned int target = READ_ONCE(ds_sched_mem_swap);
 +	bool live;
 +	u64 id, now;
 +
-+	if (swappiness <= DS_MEM_SWAPPINESS || !READ_ONCE(ds_sched_mem_guard) ||
++	if (swappiness <= (int)target || !READ_ONCE(ds_sched_mem_guard) ||
 +	    READ_ONCE(ds_sched_mode) != 1 || !static_branch_likely(&ds_enabled) ||
 +	    scx_enabled() || cg->level != 2)
 +		return swappiness;
@@ -440,7 +491,7 @@ new file mode 100644
 +		return swappiness;
 +
 +	atomic64_inc(&ds_mem_hits);
-+	return DS_MEM_SWAPPINESS;
++	return target;
 +}
 +#else
 +static inline void ds_note_mem(struct task_struct *p, const struct ds_sample *s) {}
@@ -484,7 +535,7 @@ new file mode 100644
 +	bucket = &ds_history[hash_32(next.tid, DS_HISTORY_BITS)];
 +	raw_spin_lock_irqsave(&bucket->lock, flags);
 +	prev = ds_matches(&bucket->sample, p, next.cgid, next.epoch) ? &bucket->sample : NULL;
-+	next.cls = ds_classify(&next, prev, demand, sleep, can_boost);
++	next.cls = ds_classify(&bucket->burst, &next, prev, demand, sleep, can_boost);
 +	/* Enabling pressure changes the epoch. The first sample then has
 +	 * no predecessor and resets the window before accumulating again.
 +	 */
@@ -506,6 +557,7 @@ new file mode 100644
 +			atomic64_inc(&ds_rt_hits);
 +		WRITE_ONCE(ds_last_boost, jiffies);
 +	} else if (next.cls == DS_SCHED_COMPUTE) {
++		ds_note_mem(p, &next);
 +		atomic64_inc(&ds_compute_hits);
 +	}
 +}
@@ -513,9 +565,14 @@ new file mode 100644
 +
 +static void ds_reset(const unsigned int *mode)
 +{
++	int cpu;
++
 +	if (mode)
 +		WRITE_ONCE(ds_sched_mode, *mode);
 +	atomic_inc(&ds_epoch);
++	WRITE_ONCE(ds_reset_ns, ktime_get_boottime_ns());
++	for_each_possible_cpu(cpu)
++		WRITE_ONCE(per_cpu(ds_interactive_ns, cpu), 0);
 +	WRITE_ONCE(ds_last_wake, 0);
 +	WRITE_ONCE(ds_last_boost, 0);
 +}
@@ -620,7 +677,7 @@ new file mode 100644
 +		return true;
 +	rcu_read_lock();
 +	for_each_online_cpu(cpu) {
-+		if (ds_sched_task_class(rcu_dereference(cpu_curr(cpu))) != DS_SCHED_NONE) {
++		if (ds_sched_task_class(READ_ONCE(cpu_curr(cpu))) != DS_SCHED_NONE) {
 +			active = true;
 +			break;
 +		}
@@ -629,11 +686,18 @@ new file mode 100644
 +	return active;
 +}
 +
++static bool ds_burst_live(unsigned int extra_ms)
++{
++	/* Cheap negative test only; keep two ticks of slack for jiffies rounding. */
++	return static_branch_likely(&ds_enabled) && !scx_enabled() &&
++	       ds_live(READ_ONCE(ds_last_boost),
++		       DS_BURST_MS + extra_ms + 2 * (MSEC_PER_SEC / HZ));
++}
++
 +static bool ds_in_burst(void)
 +{
-+	/* A cheap negative test only. Each thread has a precise deadline. */
-+	return static_branch_likely(&ds_enabled) && !scx_enabled() &&
-+	       ds_live(READ_ONCE(ds_last_boost), 20 + MSEC_PER_SEC / HZ);
++	/* Each thread and vote still checks its own nanosecond deadline. */
++	return ds_burst_live(DIV_ROUND_UP(DS_ENQUEUE_MAX_US, USEC_PER_MSEC));
 +}
 +
 +/* Apply DS only inside the bounds already selected by Android and Linux. */
@@ -733,10 +797,12 @@ new file mode 100644
 +	*floor = 0;
 +	if (ds_in_burst())
 +		*floor = ds_vote_floor(cpu);
-+	else if (!READ_ONCE(ds_sched_uclamp_min))
++	else if (!READ_ONCE(ds_sched_uclamp_min) ||
++		 !static_branch_likely(&ds_enabled) || scx_enabled() ||
++		 !ds_live(READ_ONCE(ds_last_wake), READ_ONCE(ds_sched_hold_ms)))
 +		return false;
 +	rcu_read_lock();
-+	p = rcu_dereference(cpu_curr(cpu));
++	p = READ_ONCE(cpu_curr(cpu));
 +	cls = ds_sched_task_class(p);
 +	if (cls == DS_SCHED_INTERACTIVE || cls == DS_SCHED_ACTIVE) {
 +		struct uclamp_se uc_max = READ_ONCE(p->uclamp[UCLAMP_MAX]);
@@ -744,6 +810,9 @@ new file mode 100644
 +		if (uc_max.active)
 +			*floor = max_t(unsigned int, *floor,
 +				       ds_sched_util(cls, 0, 0, uc_max.value));
++		if (cls == DS_SCHED_INTERACTIVE)
++			WRITE_ONCE(per_cpu(ds_interactive_ns, cpu),
++				   ktime_get_boottime_ns());
 +	}
 +	rcu_read_unlock();
 +	return cls == DS_SCHED_INTERACTIVE;
@@ -759,7 +828,9 @@ new file mode 100644
 +		return false;
 +	rcu_read_lock();
 +	for_each_cpu(cpu, cpus) {
-+		if (ds_sched_task_class(rcu_dereference(cpu_curr(cpu))) == DS_SCHED_INTERACTIVE) {
++		if (ds_sched_task_class(READ_ONCE(cpu_curr(cpu))) == DS_SCHED_INTERACTIVE) {
++			WRITE_ONCE(per_cpu(ds_interactive_ns, cpu),
++				   ktime_get_boottime_ns());
 +			active = true;
 +			break;
 +		}
@@ -781,10 +852,30 @@ new file mode 100644
 +}
 +EXPORT_SYMBOL_GPL(ds_sched_uncap_smart_freq);
 +
++/* Keep the down-rate delay across brief inter-frame idle gaps on the same
++ * policy after an interactive thread has actually run there.
++ */
 +u64 ds_sched_policy_hold_ns(const struct cpumask *cpus)
 +{
-+	return ds_sched_policy_active(cpus) ?
-+		(u64)READ_ONCE(ds_sched_down_hold_us) * NSEC_PER_USEC : 0;
++	unsigned int hold_us = READ_ONCE(ds_sched_down_hold_us);
++	u64 hold_ns, now, reset_ns;
++	int cpu;
++
++	if (!hold_us || !ds_burst_live(DIV_ROUND_UP(hold_us, USEC_PER_MSEC)))
++		return 0;
++	hold_ns = (u64)hold_us * NSEC_PER_USEC;
++	if (ds_sched_policy_active(cpus))
++		return hold_ns;
++
++	now = ktime_get_boottime_ns();
++	reset_ns = READ_ONCE(ds_reset_ns);
++	for_each_cpu(cpu, cpus) {
++		u64 ts = READ_ONCE(per_cpu(ds_interactive_ns, cpu));
++
++		if (ts > reset_ns && now >= ts && now - ts < hold_ns)
++			return hold_ns;
++	}
++	return 0;
 +}
 +EXPORT_SYMBOL_GPL(ds_sched_policy_hold_ns);
 +
@@ -814,8 +905,11 @@ new file mode 100644
 +static unsigned int ds_mig_min = 25;
 +static unsigned int ds_mig_max = 95;
 +static unsigned int ds_prime_min = 64;
-+static unsigned int ds_enqueue_max = 4000;
++static unsigned int ds_enqueue_max = DS_ENQUEUE_MAX_US;
 +static unsigned int ds_down_hold_max = 100000;
++#if defined(CONFIG_MEMCG) && defined(CONFIG_LRU_GEN)
++static unsigned int ds_mem_swap_max = 200;
++#endif
 +
 +static int ds_sched_mode_proc(const struct ctl_table *table, int write,
 +			      void *buffer, size_t *lenp, loff_t *ppos)
@@ -879,6 +973,15 @@ new file mode 100644
 +		.proc_handler	= proc_douintvec_minmax,
 +		.extra1		= SYSCTL_ZERO,
 +		.extra2		= SYSCTL_ONE,
++	},
++	{
++		.procname	= "ds_sched_mem_swappiness",
++		.data		= &ds_sched_mem_swap,
++		.maxlen		= sizeof(unsigned int),
++		.mode		= 0644,
++		.proc_handler	= proc_douintvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= &ds_mem_swap_max,
 +	},
 +	{
 +		.procname	= "ds_sched_mem_hits",

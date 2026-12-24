@@ -189,7 +189,7 @@ diff --git a/walt.h b/walt.h
  	}
  
 -	return capacity * 1024 > uclamp_task_util(p) * margin;
-+	if (unlikely(ds_cls == DS_SCHED_INTERACTIVE)) {
++	if (unlikely(ds_cls >= DS_SCHED_ACTIVE)) {
 +		unsigned int up, dn;
 +
 +		ds_sched_walt_margins(&up, &dn);
@@ -335,18 +335,17 @@ diff --git a/walt_cfs.c b/walt_cfs.c
  	long target_max_spare_cap = 0;
  	unsigned long best_idle_cuml_util = ULONG_MAX;
  	unsigned int min_exit_latency = UINT_MAX;
-@@ -395,7 +444,9 @@
+@@ -395,7 +444,8 @@
  	}
  
  	/* fast path for packing_cpu */
 -	packing_cpu = walt_find_and_choose_cluster_packing_cpu(start_cpu, p);
-+	packing_cpu = (fbt_env->ds_cls == DS_SCHED_INTERACTIVE ||
-+		       fbt_env->ds_cls == DS_SCHED_COMPUTE) ? -1 :
++	packing_cpu = (fbt_env->ds_cls >= DS_SCHED_ACTIVE) ? -1 :
 +		      walt_find_and_choose_cluster_packing_cpu(start_cpu, p);
  	if (packing_cpu >= 0) {
  		fbt_env->fastpath = CLUSTER_PACKING_FASTPATH;
  		cpumask_set_cpu(packing_cpu, candidates);
-@@ -971,6 +1022,7 @@
+@@ -971,6 +1021,7 @@
  	struct walt_task_struct *wts;
  	int pipeline_cpu;
  	bool force_energy_eval = false;
@@ -354,7 +353,7 @@ diff --git a/walt_cfs.c b/walt_cfs.c
  
  	if (walt_is_many_wakeup(sibling_count_hint) && prev_cpu != cpu &&
  			cpumask_test_cpu(prev_cpu, p->cpus_ptr))
-@@ -1051,8 +1103,9 @@
+@@ -1051,8 +1102,9 @@
  		goto out;
  	}
  
@@ -365,7 +364,7 @@ diff --git a/walt_cfs.c b/walt_cfs.c
  	start_cpu = cpumask_first(&cpu_array[order_index][0]);
  
  	is_rtg = task_in_related_thread_group(p);
-@@ -1092,6 +1145,18 @@
+@@ -1092,6 +1144,18 @@
  		(task_boost == TASK_BOOST_STRICT_MAX);
  	fbt_env.skip_cpu = walt_is_many_wakeup(sibling_count_hint) ?
  			   cpu : -1;
@@ -384,7 +383,7 @@ diff --git a/walt_cfs.c b/walt_cfs.c
  
  	walt_find_best_target(NULL, candidates, p, &fbt_env, &force_energy_eval);
  
-@@ -1573,6 +1638,14 @@
+@@ -1573,6 +1637,14 @@
  	/* p and current are not mvp, junmp to oplus preemption decision */
  	if (!p_is_mvp && !curr_is_mvp) {
  		oplus_check_preempt_wakeup(rq, p, preempt, nopreempt);
@@ -411,40 +410,45 @@ diff --git a/walt_rt.c b/walt_rt.c
  {
  	int cpu;
  	unsigned long util, best_cpu_util = ULONG_MAX;
-@@ -172,6 +172,11 @@
+@@ -172,6 +172,13 @@
  				continue;
  #endif
  			util = cpu_util(cpu);
-+			/* Give an idle previous CPU a small cache-locality advantage
-+			 * only after the usual RT eligibility and load checks.
++			/* Avoid penalizing an idle previous CPU for the waking RT
++			 * task's own residual demand, after normal eligibility checks.
 +			 */
 +			if (interactive && cpu == task_cpu(task) && available_idle_cpu(cpu))
-+				util -= min_t(unsigned long, util, SCHED_CAPACITY_SCALE / 32);
++				util -= min_t(unsigned long, util,
++					      max_t(unsigned long, tutil,
++						    SCHED_CAPACITY_SCALE / 16));
  
  			lt = (walt_low_latency_task(cpu_rq(cpu)->curr) ||
  				walt_nr_rtg_high_prio(cpu));
-@@ -303,7 +308,7 @@
+@@ -303,9 +310,9 @@
  {
  	struct task_struct *curr;
  	struct rq *rq, *this_cpu_rq;
 -	bool may_not_preempt;
 +	bool may_not_preempt, interactive;
  	bool sync = !!(wake_flags & WF_SYNC);
- 	int ret, target = -1, this_cpu;
+-	int ret, target = -1, this_cpu;
++	int ret, target = -1, this_cpu, ds_cls;
  	struct cpumask *lowest_mask = NULL;
-@@ -379,7 +384,10 @@
+ 	int packing_cpu = -1;
+ 	int fastpath = NONE;
+@@ -379,7 +386,10 @@
  	ret = cpupri_find_fitness(&task_rq(task)->rd->cpupri, task, task,
  				lowest_mask, walt_rt_task_fits_capacity);
  
 -	packing_cpu = walt_find_and_choose_cluster_packing_cpu(0, task);
-+	interactive = sd_flag == SD_BALANCE_WAKE &&
-+		      ds_sched_task_class(task) == DS_SCHED_INTERACTIVE;
-+	if (!interactive)
++	ds_cls = sd_flag == SD_BALANCE_WAKE ? ds_sched_task_class(task) : DS_SCHED_NONE;
++	interactive = ds_cls == DS_SCHED_INTERACTIVE;
++	if (ds_cls < DS_SCHED_ACTIVE)
 +		packing_cpu = walt_find_and_choose_cluster_packing_cpu(0, task);
  	if (packing_cpu >= 0) {
  		while (packing_cpu < WALT_NR_CPUS) {
  			if (cpumask_test_cpu(packing_cpu, &wts->reduce_mask) &&
-@@ -403,9 +411,10 @@
+@@ -403,9 +413,10 @@
  
  	cpumask_and(&lowest_mask_reduced, lowest_mask, &wts->reduce_mask);
  	if (!cpumask_empty(&lowest_mask_reduced))
@@ -457,7 +461,7 @@ diff --git a/walt_rt.c b/walt_rt.c
  
  	/*
  	 * If cpu is non-preemptible, prefer remote cpu
-@@ -473,9 +482,10 @@
+@@ -473,9 +484,10 @@
  
  	cpumask_and(&lowest_mask_reduced, lowest_mask, &wts->reduce_mask);
  	if (!cpumask_empty(&lowest_mask_reduced))
