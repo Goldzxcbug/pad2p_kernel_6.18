@@ -11,6 +11,10 @@ on:
         description: Match a kernel using memcomp instead of zram (requires perf)
         type: boolean
         default: false
+      hmbird:
+        description: Match a kernel built with Fengchi Gaming Kernel / HMBird II
+        type: boolean
+        default: true
       variant:
         description: KernelSU LKM variant to build
         type: choice
@@ -32,6 +36,7 @@ jobs:
     env:
       OP13_PERF: ${{ inputs.perf && '1' || '0' }}
       OP13_MEMCOMP: ${{ inputs.memcomp && '1' || '0' }}
+      OP13_HMBIRD: ${{ inputs.hmbird && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
 

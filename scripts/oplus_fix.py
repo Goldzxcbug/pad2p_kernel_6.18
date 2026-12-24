@@ -894,21 +894,7 @@ EDITS = [
     # sched_ext (HMBird II): its tasks have priorities in the fair range too, and sched_assist and
     # locking_strategy must not treat them as fair-class tasks (their UX and locking lists handed them
     # to pick_next_task_fair(): __rb_erase_color NULL dereference). From Shaosu's HMBird II port
-    # (JlANBA/op13_hmbird_II_6.18)
-    ("sched/sched_assist/sa_common.h",
-     "static inline bool test_task_is_fair(struct task_struct *task)\n{\n"
-     "\tDEBUG_BUG_ON(!task);\n\n"
-     "\t/* valid CFS priority is MAX_RT_PRIO..MAX_PRIO-1 */\n",
-     "#ifdef CONFIG_SCHED_CLASS_EXT\n"
-     "extern const struct sched_class ext_sched_class;\n"
-     "#endif\n"
-     "static inline bool test_task_is_fair(struct task_struct *task)\n{\n"
-     "\tDEBUG_BUG_ON(!task);\n\n"
-     "#ifdef CONFIG_SCHED_CLASS_EXT\n"
-     "\tif (unlikely(task->sched_class == &ext_sched_class))\n"
-     "\t\treturn false;\n"
-     "#endif\n"
-     "\t/* valid CFS priority is MAX_RT_PRIO..MAX_PRIO-1 */\n"),
+    # (JlANBA/op13_hmbird_II_6.18). Applied only when OP13_HMBIRD=1 (via HMBIRD_EDITS below).
     ("sched/sched_assist/sa_balance.c",
      "if (!task_is_runnable(task))",
      "if (!oplus_task_is_runnable(task))"),
@@ -1510,6 +1496,23 @@ EDITS = [
      "bdev_file_open_by_dev(dev, BLK_OPEN_READ | BLK_OPEN_WRITE | BLK_OPEN_EXCL, THIS_MODULE, NULL)"),
 ]
 
+HMBIRD_EDITS = [
+    ("sched/sched_assist/sa_common.h",
+     "static inline bool test_task_is_fair(struct task_struct *task)\n{\n"
+     "\tDEBUG_BUG_ON(!task);\n\n"
+     "\t/* valid CFS priority is MAX_RT_PRIO..MAX_PRIO-1 */\n",
+     "#ifdef CONFIG_SCHED_CLASS_EXT\n"
+     "extern const struct sched_class ext_sched_class;\n"
+     "#endif\n"
+     "static inline bool test_task_is_fair(struct task_struct *task)\n{\n"
+     "\tDEBUG_BUG_ON(!task);\n\n"
+     "#ifdef CONFIG_SCHED_CLASS_EXT\n"
+     "\tif (unlikely(task->sched_class == &ext_sched_class))\n"
+     "\t\treturn false;\n"
+     "#endif\n"
+     "\t/* valid CFS priority is MAX_RT_PRIO..MAX_PRIO-1 */\n"),
+]
+
 
 # Every source: the top-level /proc directories OnePlus' modules share (/proc/oplus_mem, and
 # /proc/task_info under the names task_sched, task_cpustats and task_load give it) through the
@@ -1544,9 +1547,12 @@ def sweep(top):
 
 
 def main(argv):
+    edits = list(EDITS)
+    if os.environ.get("OP13_HMBIRD", "1") == "1":
+        edits.extend(HMBIRD_EDITS)
     n = sweep(argv[1])
     for dp, _dn, fns in os.walk(argv[1]):
-        for edit in EDITS:
+        for edit in edits:
             name, old, new = edit[:3]
             unless = edit[3] if len(edit) > 3 else None
             # a name with a directory part matches files whose path ends with it

@@ -105,9 +105,28 @@ EDITS = [
      "\tboost_util = walt_cl_boost_util(wg_cpu->cpu, boost_util, wg_cpu->walt_load.ed_active);\n"
      "#endif\n\n"
      "\tif (boost_util && boost_util >= *cur_util) {\n"),
-    # sched_ext (HMBird II): reset WALT enqueue/dequeue tracking when a task enters SCX, and do not
-    # panic on prev_on_rq / prev_on_rq_cpu mismatch while SCX is enabling/disabling (WALT already
-    # handles double_enqueue / double_dequeue accounting cleanly).
+    # OnePlus' core_ctl.c omitted the return statement in the !CONFIG_OPLUS_FEATURE_SCHED_EXT
+    # branch of apply_limits(), causing `if (!cluster->enable)` to guard the following pipeline check.
+    ("core_ctl.c",
+     "#if (!IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_EXT))\n"
+     "\tif (!cluster->enable)\n"
+     "#else\n"
+     "\tif (!cluster->enable || scx_enabled())\n"
+     "\t\treturn cluster->num_cpus;\n"
+     "#endif\n",
+     "#if (!IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_EXT))\n"
+     "\tif (!cluster->enable)\n"
+     "\t\treturn cluster->num_cpus;\t/* op13: restore missing return (scripts/walt_fix.py) */\n"
+     "#else\n"
+     "\tif (!cluster->enable || scx_enabled())\n"
+     "\t\treturn cluster->num_cpus;\n"
+     "#endif\n"),
+]
+
+# sched_ext (HMBird II): reset WALT enqueue/dequeue tracking when a task enters SCX, and do not
+# panic on prev_on_rq / prev_on_rq_cpu mismatch while SCX is enabling/disabling (WALT already
+# handles double_enqueue / double_dequeue accounting cleanly). Applied only when OP13_HMBIRD=1.
+HMBIRD_EDITS = [
     ("walt.c",
      "\tmemset(wts->prev_window_cpu, 0, sizeof(u32) * WALT_NR_CPUS);\n"
      "\twts->enqueue_after_migration = 0;\n}\n#endif\n",
@@ -169,8 +188,11 @@ EDITS = [
 
 def main(argv):
     d = argv[1]
+    edits = list(EDITS)
+    if os.environ.get("OP13_HMBIRD", "1") == "1":
+        edits.extend(HMBIRD_EDITS)
     n = bad = 0
-    for name, old, new in EDITS:
+    for name, old, new in edits:
         path = os.path.join(d, name)
         text = open(path, encoding="utf-8").read()
         if new and new in text:

@@ -128,13 +128,14 @@ Both workflows enable performance tuning by default, including on pushes to main
 
 The test-97 SLUB patch extends per-CPU sheaves to eligible kmalloc and general caches for objects up to 2 KiB. The tablet keeps SLAB freelist hardening and randomization. KASAN and KFENCE remain compiled in with KASAN disabled at boot and the KFENCE sampling interval set to zero.
 
-| Workflow options | Local environment | Memory configuration |
+| Workflow options | Local environment | Build configuration |
 |---|---|---|
-| Default | `OP13_PERF=1 OP13_MEMCOMP=0` | OnePlus hybridswap and zram |
-| Enable `perf` and `memcomp` | `OP13_PERF=1 OP13_MEMCOMP=1` | Experimental [memcomp](perf/memcomp) with LZ4, without zram |
-| Disable both | `OP13_PERF=0 OP13_MEMCOMP=0` | Untuned kernel with zram |
+| Default | `OP13_PERF=1 OP13_MEMCOMP=0 OP13_HMBIRD=1` | OnePlus hybridswap, zram and HMBird II |
+| Enable `perf` and `memcomp` | `OP13_PERF=1 OP13_MEMCOMP=1 OP13_HMBIRD=1` | Experimental [memcomp](perf/memcomp) with LZ4, without zram |
+| Disable `hmbird` | `OP13_HMBIRD=0` | Pure WALT kernel without `CONFIG_SCHED_CLASS_EXT`, HMBird II patches/SELinux rules or `oplus_bsp_sched_ext.ko` |
+| Disable `perf` and `memcomp` | `OP13_PERF=0 OP13_MEMCOMP=0` | Untuned kernel with zram |
 
-Set both variables with `export` before building locally. Start with a clean ACK checkout when switching profiles because the kernel patches change source files. Match the options in the standalone LKM workflow to your boot image.
+Set these variables with `export` before building locally. Start with a clean ACK checkout when switching profiles or `OP13_HMBIRD` because the kernel patches change source files. Match the options (including `hmbird`) in the standalone LKM workflow to your boot image.
 
 ### Upstream port history
 

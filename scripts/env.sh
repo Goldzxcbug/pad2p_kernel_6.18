@@ -63,7 +63,19 @@ mods_drop() {
 	[ "${OP13_MEMCOMP:-0}" = 1 ] && f+=("$ROOT/perf/memcomp/mods-drop.txt")
 	# OPD2413 uses peach_v2. An explicit empty override builds all variants.
 	printf '%s ' "${OP13_SKIP_WLAN_VARIANTS-qca_cld3_kiwi_v2 qca_cld3_peach}"
+	# Without HMBird II (OP13_HMBIRD=0), drop oplus_bsp_sched_ext so neither HMBird II nor
+	# OnePlus 13's /proc/hmbird_sched stub is built or packaged into the image.
+	[ "${OP13_HMBIRD:-1}" = 1 ] || printf '%s ' oplus_bsp_sched_ext
 	cat "${f[@]}" | grep -vE '^[[:space:]]*(#|$)' | tr '\n' ' '
+}
+
+# oplus_features_config OUT: filtered device/op13/oplus-features.config for this build's switches.
+oplus_features_config() {
+	if [ "${OP13_HMBIRD:-1}" = 1 ]; then
+		cp "$ROOT/device/op13/oplus-features.config" "$1"
+	else
+		grep -vE '^CONFIG_OPLUS_FEATURE_SCHED_EXT=' "$ROOT/device/op13/oplus-features.config" > "$1"
+	fi
 }
 
 # soc_autoconf OUT: the vendor configuration as code built outside the SoC tree must see it -- the SoC
@@ -91,7 +103,8 @@ soc_autoconf() {
 	# (register_mtrack_debugger), and modpost failed msm_kgsl -- and with it every image (run
 	# 45427714881). The GPU does not wait on a memory statistics module that may not build.
 	local drop=" "
-	[ "$2" = techpacks ] && drop=" CONFIG_OPLUS_FEATURE_MM_OSVELTE "
+	[ "$2" = techpacks ] && drop="$drop CONFIG_OPLUS_FEATURE_MM_OSVELTE "
+	[ "${OP13_HMBIRD:-1}" = 1 ] || drop="$drop CONFIG_OPLUS_FEATURE_SCHED_EXT "
 	awk -F= -v drop="$drop" '/^CONFIG_/ && !index(drop, " " $1 " ") { n = $1; if ($2 == "m") n = n "_MODULE"; printf "#ifndef %s\n#define %s 1\n#endif\n", n, n }' \
 		"$ROOT/device/op13/oplus-features.config" >> "$1"
 }

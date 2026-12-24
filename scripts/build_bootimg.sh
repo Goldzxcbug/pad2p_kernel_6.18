@@ -21,6 +21,7 @@ ST=$ROOT/device/op13/stock
 REL=$(cat "$O/include/config/kernel.release")
 # the bring-up logger (tools/prep_common.sh): its command line with OP13_LOGGER=1 only
 LOGGER=${OP13_LOGGER:-0}
+HMBIRD=${OP13_HMBIRD:-1}
 # Daily-driver boot options: an oops in a driver is not a panic (panic=5 reboots cleanly on a real
 # panic), the vendor's per-task area in task_struct (GKI sizes it at boot), no console on the debug
 # UART, proxy execution off, Qualcomm's CMA use. Bring-up ramoops/pstore logging and reboot hold
@@ -42,7 +43,7 @@ if [ "${OP13_PERF:-1}" = 1 ]; then BASE="$BASE kasan=off hardened_usercopy=off";
 FULL="op13_modload_tolerate=1 driver_async_probe=synaptics_tcm_spi,synaptics_tcm_hbp oplus_bsp_synaptics_tcm2.async_probe=1 msm_drm.k618_bl_level=1433 $BASE"
 [ "$LOGGER" = 1 ] && FULL="op13_deadline=60 op13_hold_reboot=1 $FULL panic=0"
 CMDLINE=${CMDLINE:-$FULL}
-echo "build_bootimg: logger $([ "$LOGGER" = 1 ] && echo on || echo off)"
+echo "build_bootimg: logger $([ "$LOGGER" = 1 ] && echo on || echo off), hmbird $([ "$HMBIRD" = 1 ] && echo on || echo off)"
 [ -f "$O/Module.symvers" ] || { echo "build_bootimg: build the kernel first"; exit 1; }
 # an image without the SoC modules cannot get past the first stage: none at all, rather than one
 # that only looks testable
@@ -178,8 +179,34 @@ python3 -I "$ROOT/scripts/mklists.py" "$T/rd-full/lib/modules" "$ST" "$B/full" "
 # Stripping and signing change file hashes but preserve the ELF build ID.
 # Record which compiled modules actually made the final CRC-checked layer.
 build_id() { llvm-readelf -n "$1" | awk '/Build ID:/ {print $3}'; }
-for src in "$S/coresight-funnel.ko" "$ROOT/out/vendormods/"{oplus_chg_v2,ufcs_class,qca_cld3_peach_v2,oplus_bsp_pogo_keyboard,oplus_bsp_mm_osvelte,oplus_audio_aw882xx}.ko \
-	"$ROOT/out/waltmods/oplus_bsp_sched_ext.ko"; do
+BUILD_ID_SRCS=(
+	"$S/coresight-funnel.ko"
+	"$ROOT/out/vendormods/"{oplus_chg_v2,ufcs_class,qca_cld3_peach_v2,oplus_bsp_pogo_keyboard,oplus_bsp_mm_osvelte,oplus_audio_aw882xx}.ko
+)
+if [ "$HMBIRD" = 1 ]; then
+	BUILD_ID_SRCS+=("$ROOT/out/waltmods/oplus_bsp_sched_ext.ko")
+else
+	for p in "$K/oplus_bsp_sched_ext.ko" "$T/rd/lib/modules/oplus_bsp_sched_ext.ko" "$T/rd-full/lib/modules/oplus_bsp_sched_ext.ko"; do
+		[ ! -e "$p" ] || { echo "build_bootimg: OP13_HMBIRD=0 but $p is present" >&2; exit 1; }
+	done
+	if grep -qx 'oplus_bsp_sched_ext\.ko' "$T/rd-full/lib/modules/k618_batch.load" "$T/rd-full/lib/modules/modules.load" 2>/dev/null; then
+		echo "build_bootimg: OP13_HMBIRD=0 but oplus_bsp_sched_ext.ko is in load lists" >&2
+		exit 1
+	fi
+	! grep -q '^CONFIG_SCHED_CLASS_EXT=y' "$O/.config" \
+		|| { echo "build_bootimg: OP13_HMBIRD=0 but CONFIG_SCHED_CLASS_EXT=y in $O/.config" >&2; exit 1; }
+	if awk '$3 == "ext_sched_class" || $3 == "scx_bpf_dispatch" || $3 == "scx_bpf_consume" { found = 1 } END { exit !found }' "$O/System.map"; then
+		echo "build_bootimg: OP13_HMBIRD=0 but $O/System.map still contains sched_ext/HMBird symbols" >&2
+		exit 1
+	fi
+	for marker in "SELinux: k618 applied HMBird II compatibility rules" "oplus_hmbird_proc"; do
+		if grep -aFq "$marker" "$O/arch/arm64/boot/Image"; then
+			echo "build_bootimg: OP13_HMBIRD=0 but kernel Image still contains HMBird marker: $marker" >&2
+			exit 1
+		fi
+	done
+fi
+for src in "${BUILD_ID_SRCS[@]}"; do
 	mod=$(basename "$src")
 	id=$(build_id "$src")
 	[ -n "$id" ] && [ "$id" = "$(build_id "$T/rd-full/lib/modules/$mod")" ] \

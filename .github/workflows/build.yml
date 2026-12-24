@@ -27,6 +27,10 @@ on:
         description: memcomp in place of zram (perf/memcomp, from walunt236; experimental, needs perf)
         type: boolean
         default: false
+      hmbird:
+        description: Fengchi Gaming Kernel / HMBird II (sched_ext driver, kernel hooks and SELinux rules)
+        type: boolean
+        default: true
 
 concurrency:
   group: build-${{ github.ref }}
@@ -43,6 +47,7 @@ jobs:
       OP13_LOGGER: ${{ inputs.logger && '1' || '0' }}
       OP13_PERF: ${{ (github.event_name == 'push' || inputs.perf) && '1' || '0' }}
       OP13_MEMCOMP: ${{ inputs.memcomp && '1' || '0' }}
+      OP13_HMBIRD: ${{ (github.event_name == 'push' || inputs.hmbird) && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -288,9 +293,22 @@ jobs:
           for ko in android17-6.18_kernelsu-kowsu.ko android17-6.18_kernelsu-official.ko android17-6.18_kernelsu-bakasu.ko; do
             [ -f "dist/$ko" ] || { echo "::error::no $ko"; fail=1; }
           done
-          # Do not publish a green build if HMBird fell back to the stock stub or failed CRC checks.
-          [ -s out/waltmods/oplus_bsp_sched_ext.ko ] && [ -s out/boot/stage/rd-full/lib/modules/oplus_bsp_sched_ext.ko ] \
-            || { echo "::error::HMBird II missing from boot-full"; fail=1; }
+          if [ "$OP13_HMBIRD" = 1 ]; then
+            # Do not publish a green build if HMBird fell back to the stock stub or failed CRC checks.
+            [ -s out/waltmods/oplus_bsp_sched_ext.ko ] && [ -s out/boot/stage/rd-full/lib/modules/oplus_bsp_sched_ext.ko ] \
+              || { echo "::error::HMBird II missing from boot-full"; fail=1; }
+          else
+            # With OP13_HMBIRD=0, no HMBird/sched_ext driver, config or kernel symbols may remain.
+            for p in out/waltmods/oplus_bsp_sched_ext.ko out/vendormods/oplus_bsp_sched_ext.ko out/boot/stage/rd-full/lib/modules/oplus_bsp_sched_ext.ko; do
+              [ ! -e "$p" ] || { echo "::error::OP13_HMBIRD=0 but $p exists"; fail=1; }
+            done
+            ! grep -q '^CONFIG_SCHED_CLASS_EXT=y' out/boot/full/kernel.config \
+              || { echo "::error::OP13_HMBIRD=0 but CONFIG_SCHED_CLASS_EXT=y"; fail=1; }
+            ! awk '$3 == "ext_sched_class" || $3 == "scx_bpf_dispatch" || $3 == "scx_bpf_consume" { found = 1 } END { exit !found }' out/gki/System.map \
+              || { echo "::error::OP13_HMBIRD=0 but vmlinux still has sched_ext/HMBird symbols"; fail=1; }
+            ! grep -aFq "SELinux: k618 applied HMBird II compatibility rules" out/gki/arch/arm64/boot/Image \
+              || { echo "::error::OP13_HMBIRD=0 but Image still has HMBird SELinux rules"; fail=1; }
+          fi
           # no OnePlus driver silently from the OnePlus 15 tree unless reviewed (scripts/check_op15_fallback.sh)
           bash scripts/check_op15_fallback.sh || fail=1
           [ -z "$fail" ] && echo "every step built; boot-full.img, AnyKernel3 and KernelSU LKMs are there"

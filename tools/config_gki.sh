@@ -68,6 +68,14 @@ $C/scripts/config --file "$O/.config" $args -d STATIC_USERMODEHELPER \
 # The performance tuning's configuration (perf/gki.conf, OP13_PERF=1, the default)
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PERF=${OP13_PERF:-1}
+HMBIRD=${OP13_HMBIRD:-1}
+# Fengchi Gaming Kernel / HMBird II (OP13_HMBIRD=1, default): requires CONFIG_SCHED_CLASS_EXT.
+# When disabled (OP13_HMBIRD=0), compile out sched_ext completely so no HMBird/SCX support exists.
+if [ "$HMBIRD" = 1 ]; then
+	$C/scripts/config --file "$O/.config" -e SCHED_CLASS_EXT
+else
+	$C/scripts/config --file "$O/.config" -d SCHED_CLASS_EXT
+fi
 # memcomp (OP13_MEMCOMP=1, perf/memcomp): no zram, so perf/gki.conf's zram switches cannot take: set
 # and checked without them, and perf/memcomp/gki.conf after it
 PCONF=$ROOT/perf/gki.conf
@@ -109,4 +117,10 @@ for c in HWMON CORESIGHT; do
 	grep -q "^# CONFIG_$c is not set" "$O/.config" || { echo "config_gki: CONFIG_$c still on"; exit 1; }
 done
 grep -q '^CONFIG_PID_IN_CONTEXTIDR=y' "$O/.config" || { echo "config_gki: CONFIG_PID_IN_CONTEXTIDR did not take"; exit 1; }
-echo "config_gki: ok ($(grep '^CONFIG_MODULE_SIG_HASH' "$O/.config")$([ "$PERF" = 1 ] && echo ", perf/gki.conf: $(grep -cvE '^[[:space:]]*(#|$)' "$ROOT/perf/gki.conf") switches")$([ "${OP13_MEMCOMP:-0}" = 1 ] && echo ", memcomp"))"
+if [ "$HMBIRD" = 1 ]; then
+	grep -q '^CONFIG_SCHED_CLASS_EXT=y' "$O/.config" || { echo "config_gki: CONFIG_SCHED_CLASS_EXT did not take"; exit 1; }
+else
+	grep -q '^# CONFIG_SCHED_CLASS_EXT is not set' "$O/.config" || { echo "config_gki: CONFIG_SCHED_CLASS_EXT still on with OP13_HMBIRD=0"; exit 1; }
+	! grep -q '^CONFIG_EXT_GROUP_SCHED=y' "$O/.config" || { echo "config_gki: CONFIG_EXT_GROUP_SCHED still on with OP13_HMBIRD=0"; exit 1; }
+fi
+echo "config_gki: ok ($(grep '^CONFIG_MODULE_SIG_HASH' "$O/.config")$([ "$PERF" = 1 ] && echo ", perf/gki.conf: $(grep -cvE '^[[:space:]]*(#|$)' "$ROOT/perf/gki.conf") switches")$([ "${OP13_MEMCOMP:-0}" = 1 ] && echo ", memcomp"), hmbird $([ "$HMBIRD" = 1 ] && echo on || echo off))"

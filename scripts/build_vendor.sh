@@ -89,7 +89,8 @@ prepare() {
 	for d in st nxp; do [ -d "$SRC/vendor/$d" ] && cp -r "$SRC/vendor/$d" "$T/vendor/"; done
 	for r in $QREPOS; do cp -r "$SRC/vendor/qcom/opensource/$r" "$T/vendor/qcom/opensource/"; done
 	# the definitions, read before the copy's fixes; OnePlus' macro file from that tree's kernel_platform
-	STOCK_CONFIG=$ROOT/out/soc-kconfig/.config:$ROOT/device/op13/oplus-features.config \
+	oplus_features_config "$W/oplus-features.config"
+	STOCK_CONFIG=$ROOT/out/soc-kconfig/.config:$W/oplus-features.config \
 	BZL_KVER=$KV BZL_MACROS=$SRC/kernel_platform/oplus/bazel python3 -I "$ROOT/scripts/bzl_eval.py" "$T" "$P/modules.json" \
 		vendor/oplus $(for r in $QREPOS; do echo "vendor/qcom/opensource/$r"; done)
 	# this port's fixes first as well: some patterns the reference's sweep would take wrongly
@@ -524,12 +525,21 @@ vendor/oplus/kernel/mm/mm_osvelte/memstat.h|op13: 6.18's ashmem is Rust
 vendor/oplus/kernel/charger/v2/charger_ic/oplus_hal_adsp.c|op13_fw_usb_type(resp_msg->value) : resp_msg->value;	/* op13 */
 vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|an error, not BUG() (scripts/oplus_fix.py)
 vendor/oplus/kernel/dfr/common/shutdown_detect/shutdown_detect.c|!bdev->bd_inode
-vendor/oplus/kernel/cpu/sched/sched_assist/sa_common.h|task->sched_class == &ext_sched_class
 vendor/qcom/opensource/wlan/qca-wifi-host-cmn/qdf/linux/src/qdf_nbuf_frag.c|page_frag_cache_drain(pf_cache);
 vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_cfg80211.c|no link id here (vendor_fix618.py)
 vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/inc/wlan_hdd_main.h|dev_ptr->wiphy
 vendor/qcom/opensource/wlan/qcacld-3.0/core/pld/src/pld_pcie.c|enum cnss_driver_status status)
 FIXES
+sa_common=$P1/tree/vendor/oplus/kernel/cpu/sched/sched_assist/sa_common.h
+if [ ! -f "$sa_common" ]; then
+	echo "build_vendor: fix check: no sa_common.h in the OnePlus 13 tree"; fixbad=1
+elif [ "${OP13_HMBIRD:-1}" = 1 ]; then
+	grep -qF -- 'task->sched_class == &ext_sched_class' "$sa_common" \
+		|| { echo "build_vendor: fix check: sa_common.h lacks 'task->sched_class == &ext_sched_class'"; fixbad=1; }
+else
+	! grep -qF -- 'task->sched_class == &ext_sched_class' "$sa_common" \
+		|| { echo "build_vendor: fix check: OP13_HMBIRD=0 but sa_common.h still has 'task->sched_class == &ext_sched_class'"; fixbad=1; }
+fi
 [ -z "$fixbad" ] || { echo "build_vendor: a OnePlus 13 driver fix did not land (above)"; exit 1; }
 echo "build_vendor: fix check: the OnePlus 13 tree has its driver fixes"
 if [ -d "$ROOT/src/touch-drivers" ]; then
@@ -714,11 +724,17 @@ done
 
 # HMBird II's oplus_bsp_sched_ext (scripts/build_walt.sh hmbird), with WALT: it links against
 # oplus_locking_strategy (g_opt_enable), which the OnePlus 13's tree builds only in the second chances
-if [ -f "$ROOT/out/waltmods/sched-walt.ko" ]; then
-	set +e
-	bash "$ROOT/scripts/build_walt.sh" hmbird > "$LOG/hmbird.txt" 2>&1
-	set -e
-	grep -E '^build_walt: |: (fatal )?error: |^ERROR: modpost' "$LOG/hmbird.txt" | tee -a "$LOG/summary.txt" || true
+if [ "${OP13_HMBIRD:-1}" = 1 ]; then
+	if [ -f "$ROOT/out/waltmods/sched-walt.ko" ]; then
+		set +e
+		bash "$ROOT/scripts/build_walt.sh" hmbird > "$LOG/hmbird.txt" 2>&1
+		set -e
+		grep -E '^build_walt: |: (fatal )?error: |^ERROR: modpost' "$LOG/hmbird.txt" | tee -a "$LOG/summary.txt" || true
+	fi
+else
+	rm -f "$OUTM/oplus_bsp_sched_ext.ko" "$ROOT/out/waltmods/oplus_bsp_sched_ext.ko"
+	sed -i '/^oplus_bsp_sched_ext$/d' "$ROOT/out/waltmods.list" 2> /dev/null || true
+	echo "build_vendor: HMBird II disabled (OP13_HMBIRD=0); skipping oplus_bsp_sched_ext" | tee -a "$LOG/summary.txt"
 fi
 
 n=$(still_wanted "$LOG/failed.txt")

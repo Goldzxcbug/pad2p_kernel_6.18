@@ -22,6 +22,12 @@ if [ "${OP13_MEMCOMP:-0}" = 1 ] && [ "$PERF" != 1 ]; then
 	exit 1
 fi
 echo "performance tuning: $([ "$PERF" = 1 ] && echo "on (OP13_PERF=1)" || echo "off")"
+# Fengchi Gaming Kernel / HMBird II (OP13_HMBIRD=1, the default; workflow "hmbird" input):
+# sched_ext BPF verifier/fair/watchdog patches, 6.12 kfunc aliases, SELinux policydb rules,
+# CONFIG_SCHED_CLASS_EXT, and the oplus_bsp_sched_ext module. With OP13_HMBIRD=0 none of these
+# are built into the kernel or modules.
+HMBIRD=${OP13_HMBIRD:-1}
+echo "hmbird: $([ "$HMBIRD" = 1 ] && echo "on (OP13_HMBIRD=1)" || echo "off (OP13_HMBIRD=0)")"
 
 # Backport the IPC exports needed by the modular Rust binderfs.
 IPC_EXPORTS=$ROOT/tools/patches/ipc-export-binderfs.patch
@@ -297,7 +303,7 @@ fi
 # BpfControl::getBpfStatus(), and kernel -> property_socket / opluscvt_socket / cpufreq rules
 # needed for built-in 6.18 oplusHmbirdBpfManager auto-start and game_pid auto-attach.
 SS=$C/security/selinux/ss/services.c
-if ! grep -q 'selinux_k618_patch_hmbird' $SS; then
+if [ "$HMBIRD" = 1 ] && ! grep -q 'selinux_k618_patch_hmbird' $SS; then
 	python3 -I - "$SS" <<'PY'
 import sys
 p = sys.argv[1]
@@ -406,6 +412,9 @@ open(p, "w").write(t)
 PY
 	grep -q 'selinux_k618_patch_hmbird' $SS || { echo "selinux hmbird rules: edit failed"; exit 1; }
 	echo "selinux: HMBird II policydb compatibility rules added"
+elif [ "$HMBIRD" != 1 ] && grep -q 'selinux_k618_patch_hmbird' $SS; then
+	echo "prep_common: OP13_HMBIRD=0 but $SS still contains HMBird SELinux rules; start from a clean src/common checkout" >&2
+	exit 1
 fi
 
 # vendor SMMU fault handlers on domains that already carry the DMA API's cookie. Only where the
@@ -1326,14 +1335,23 @@ echo "fgetpriority: $(git -C "$ROOT/src/fgetpriority" rev-parse --short HEAD) as
 # and loop over CPUs, and 6.18's verifier refused them; fair.c's vendor pick and newidle hooks
 # (OnePlus' sched_assist, written for 6.6) no longer hand a sched_ext task to the fair class, nor
 # retry for ever while sched_ext tasks are queued. Both only matter once a sched_ext scheduler is
-# loaded. Applied once (a patch that applies in reverse is in)
-for p in "$ROOT"/src/hmbird/patches/hmbird-ii/*.patch "$ROOT/tools/patches/hmbird-watchdog.patch"; do
-	[ -f "$p" ] || { echo "HMBird: no patches in src/hmbird (scripts/fetch.sh)"; exit 1; }
-	git -C "$C" apply --reverse --check "$p" 2> /dev/null && continue
-	git -C "$C" apply --check "$p" || { echo "HMBird: $(basename "$p") does not apply"; exit 1; }
-	git -C "$C" apply "$p"
-	echo "HMBird: $(basename "$p")"
-done
+# loaded. Applied once (a patch that applies in reverse is in). Only when OP13_HMBIRD=1.
+if [ "$HMBIRD" = 1 ]; then
+	for p in "$ROOT"/src/hmbird/patches/hmbird-ii/*.patch "$ROOT/tools/patches/hmbird-watchdog.patch"; do
+		[ -f "$p" ] || { echo "HMBird: no patches in src/hmbird (scripts/fetch.sh)"; exit 1; }
+		git -C "$C" apply --reverse --check "$p" 2> /dev/null && continue
+		git -C "$C" apply --check "$p" || { echo "HMBird: $(basename "$p") does not apply"; exit 1; }
+		git -C "$C" apply "$p"
+		echo "HMBird: $(basename "$p")"
+	done
+else
+	if grep -q 'BTF_TYPE_SAFE_RCU(struct rq)' "$C/kernel/bpf/verifier.c" \
+			|| grep -q 'this_rq->scx.nr_running' "$C/kernel/sched/fair.c" \
+			|| grep -q '"hmbird_II"' "$C/kernel/sched/ext.c"; then
+		echo "prep_common: OP13_HMBIRD=0 but src/common still has HMBird patches applied; start from a clean src/common checkout" >&2
+		exit 1
+	fi
+fi
 
 # Distill base BTF (.BTF.base) for in-tree modules too, not only KBUILD_EXTMOD: build_bootimg.sh
 # relinks vmlinux with the initramfs layer and cmdline, which can shift vmlinux's BTF type count.
@@ -1358,7 +1376,7 @@ fi
 # scx_bpf_dsq_move_to_local() with identical signatures and semantics. Keep thin __bpf_kfunc aliases
 # in the same BTF kfunc sets so prebuilt 6.12-ABI HMBird BPF skeletons load on 6.18.
 SCX_EXT=$C/kernel/sched/ext.c
-if ! grep -q 'op13: 6.12 sched_ext kfunc aliases' "$SCX_EXT"; then
+if [ "$HMBIRD" = 1 ] && ! grep -q 'op13: 6.12 sched_ext kfunc aliases' "$SCX_EXT"; then
 	python3 -I - "$SCX_EXT" <<'PY2'
 import sys
 p = sys.argv[1]; t = open(p).read()
@@ -1416,6 +1434,9 @@ BTF_ID_FLAGS(func, scx_bpf_consume)""",
 open(p, "w").write(t)
 PY2
 	echo "sched_ext: 6.12 kfunc aliases (scx_bpf_dispatch, scx_bpf_consume) added"
+elif [ "$HMBIRD" != 1 ] && grep -q 'op13: 6.12 sched_ext kfunc aliases' "$SCX_EXT"; then
+	echo "prep_common: OP13_HMBIRD=0 but $SCX_EXT still contains 6.12 sched_ext kfunc aliases; start from a clean src/common checkout" >&2
+	exit 1
 fi
 
 # the performance tuning (above)

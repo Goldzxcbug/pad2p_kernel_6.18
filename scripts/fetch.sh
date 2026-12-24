@@ -6,13 +6,19 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
 # path | url | revision [| mirror: the same commit elsewhere, tried when url does not answer]
+HMBIRD=${OP13_HMBIRD:-1}
 GKI_INPUTS=(
-	"src/hmbird|https://github.com/JlANBA/op13_hmbird_II_6.18.git|32a0b0273db9384a32d97da8629c2b2e2e248566"
 	"src/fgetpriority|https://github.com/aerath-stuff/fgetpriority.git|a02e9b38495a9e6fddc6452e6ea7fc273e871c67"
 	# ACK android17-6.18-lts (6.18.68, test-93)
 	"src/common|https://android.googlesource.com/kernel/common|32ad3c73f56946fe24e5d5c8a52c197b171d0692"
 	"ref_8550|https://github.com/JiaqiLi404/android_kernel_618_for_sm8550.git|c3956156ce7c4193c451dfda531fad72d35bfebb"
 )
+if [ "$HMBIRD" = 1 ]; then
+	GKI_INPUTS=(
+		"src/hmbird|https://github.com/JlANBA/op13_hmbird_II_6.18.git|32a0b0273db9384a32d97da8629c2b2e2e248566"
+		"${GKI_INPUTS[@]}"
+	)
+fi
 INPUTS=(
 	# AnyKernel3 master scripts and the separate 64-bit tool binaries.
 	"src/AnyKernel3|https://github.com/osm0sis/AnyKernel3.git|41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1"

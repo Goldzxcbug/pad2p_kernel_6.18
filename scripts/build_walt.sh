@@ -28,9 +28,16 @@ LOG=$ROOT/out/walt-log
 # built -- build_vendor.sh runs it after its second chances: it links against oplus_locking_strategy
 # (g_opt_enable), which the OnePlus 13's tree builds only there, after WALT (test-88 had it undefined)
 MODE=${1:-}
+HMBIRD=${OP13_HMBIRD:-1}
 [ -f "$S/Module.symvers" ] || { echo "build_walt: build the SoC modules first"; exit 1; }
 CONF=$W/soc-autoconf.h
 if [ "$MODE" = hmbird ]; then
+	if [ "$HMBIRD" != 1 ]; then
+		rm -f "$OUTM/oplus_bsp_sched_ext.ko"
+		sed -i '/^oplus_bsp_sched_ext$/d' "$ROOT/out/waltmods.list" 2> /dev/null || true
+		echo "build_walt: hmbird skipped (OP13_HMBIRD=0)"
+		exit 0
+	fi
 	[ -f "$W/walt/Module.symvers" ] && [ -f "$CONF" ] || { echo "build_walt: hmbird: no WALT built"; exit 1; }
 else
 	rm -rf "$W" "$OUTM" "$LOG" && mkdir -p "$W/inc/linux" "$OUTM" "$LOG"
@@ -49,7 +56,8 @@ fi
 SYMS="$S/Module.symvers $(find "$ROOT/out/vendor" "$ROOT/out/oplus" "$ROOT/out/extra" "$ROOT/out/soc-late" -name Module.symvers 2>/dev/null | tr '\n' ' ') $(ls "$ROOT"/out/tp-log/*.symvers 2>/dev/null | tr '\n' ' ')"
 # OnePlus' options for WALT (modules.bzl's copts) and its headers by OnePlus' paths
 # (and the CPU close loop's callbacks: the OnePlus 13's WALT has them, its oplus_bsp_close_loop uses them)
-COPTS="-DCONFIG_OPLUS_ADD_CORE_CTRL_MASK -DCONFIG_OPLUS_FEATURE_SCHED_ASSIST -DCONFIG_OPLUS_SCHED_HALT_MASK_PRT -DCONFIG_OPLUS_FEATURE_FRAME_BOOST -DCONFIG_OPLUS_FEATURE_SCHED_EXT -DCONFIG_OPLUS_FEATURE_GEAS -DCONFIG_OPLUS_FEATURE_CPU_CLOSE_LOOP"
+COPTS="-DCONFIG_OPLUS_ADD_CORE_CTRL_MASK -DCONFIG_OPLUS_FEATURE_SCHED_ASSIST -DCONFIG_OPLUS_SCHED_HALT_MASK_PRT -DCONFIG_OPLUS_FEATURE_FRAME_BOOST -DCONFIG_OPLUS_FEATURE_GEAS -DCONFIG_OPLUS_FEATURE_CPU_CLOSE_LOOP"
+[ "$HMBIRD" = 1 ] && COPTS="$COPTS -DCONFIG_OPLUS_FEATURE_SCHED_EXT"
 # OnePlus' scheduler headers (sa_fair.h, frame_group.h, ... and the per-task struct they reach) from
 # the tree OnePlus' sched_assist was built from (build_vendor.sh builds the whole group from one): the
 # OnePlus 13's as build_vendor.sh prepared it, else the OnePlus 15's
