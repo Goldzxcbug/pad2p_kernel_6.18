@@ -2,7 +2,7 @@
 
 A port of Google's Android Common Kernel **6.18** to the **OnePlus 13** (Snapdragon 8 Elite, SM8750 / `sun`), with all of the phone's vendor drivers rebuilt for 6.18.
 
-**Status:** boots to ColorOS 16 and ColorOS 17, 17.0.2.300 included (from test-96 on), with everything tested working. Latest build: **test-99** (2026-12-23) on 6.18.70, with KernelSU built in, walunt236's later performance work, fgetpriority, 100 W charging on any cable, the OnePlus 13's own Wi-Fi driver, HMBird II's kernel side and NoMount. It boots with SELinux enforcing. It installs with an AnyKernel3 zip that puts the kernel into your own `boot`. Builds are test releases.
+**Status:** boots to ColorOS 16 and ColorOS 17, 17.0.2.300 included (from test-96 on), with everything tested working. Latest build: **test-100** (2026-12-25) on 6.18.70, with KernelSU built in, walunt236's later performance work, fgetpriority, 100 W charging on any cable, the OnePlus 13's own Wi-Fi driver, HMBird II's kernel side and NoMount. It boots with SELinux enforcing. It installs with an AnyKernel3 zip that puts the kernel into your own `boot`. Builds are test releases.
 
 | | |
 |:--|:--|
@@ -37,7 +37,7 @@ Everything below works on test-88.
 
 - **Going back to stock `boot` on a ROM older than ColorOS 17.0.2.300 boot-loops into recovery** (test-92 on). test-92's image carries the patch level 2026-12-01; once it has booted, the keystore is at that level, and the ROM's own `boot` is a downgrade. Don't wipe `/data`: make your stock `boot.img` carry the same level with [`scripts/stock_boot.sh`](scripts/stock_boot.sh) (`bash scripts/stock_boot.sh boot.img`, needs python3, curl and openssl) and flash the `boot-spl2026-12-01.img` it writes. It's still the stock kernel, and no ROM update is needed.
 
-- **Standby drain is higher than stock** (issue #5): about 70–90 mA with the screen off on test-95, against 47 mA on the stock kernel on the same Wi-Fi. Wi-Fi wakes the phone as often on both; the difference is that on 6.18 the SoC never reaches its deepest sleep (`aosd`, `cxsd` and `ddr` in `qcom_stats` stay at 0). test-99 puts two 6.18 power defaults back to 6.6's, which may be the cause; nobody has measured the drain with it yet.
+- **Standby drain is higher than stock** (issue #5): about 70–90 mA with the screen off on test-95, against 47 mA on the stock kernel on the same Wi-Fi. Wi-Fi wakes the phone as often on both; the difference is that on 6.18 the SoC never reaches its deepest sleep (`aosd`, `cxsd` and `ddr` in `qcom_stats` stay at 0). test-99 puts two 6.18 power defaults back to 6.6's, which may be the cause; nobody has measured the drain with them yet.
 - **A CoreSight clock warning floods the kernel log** (issue #5): `qdss already disabled` / `qdss already unprepared` from `funnel_runtime_suspend`, many times a second while the phone is awake. Being worked on.
 
 Each release's notes list what changed and anything known to be broken in that build.
@@ -139,6 +139,7 @@ Also from the fork: KernelSU built in and every source but the kernel itself at 
 | Mobile data | IPA's GSI driver called `BUG()` when a data channel didn't start in time, a kernel panic instead of an error (walunt236) | The start timeout is returned as an error; every caller already handles it (test-97 on) |
 | Power | Two defaults differ from 6.6: `fw_devlink` is `rpm`, which keeps a device's suppliers powered while it is active (6.6: `on`), and a power domain the bootloader left on stays on until a callback Qualcomm's clock drivers never get | `fw_devlink=on` on the kernel command line, and the clock drivers' power domains opt out (test-98); effect on standby drain not measured yet ([#5](https://github.com/palazik/op13_kernel_6.18/issues/5)) |
 | Memory | The batched young-bit backport (from test-89 on) didn't skip the page-table entries it had already handled, so reclaim counted a large folio's mappings many times over | The handled entries are skipped, as in mainline (test-99) |
+| Memory | The slab allocator's per-CPU bookkeeping (sheaves, on nearly every cache from test-97 on) was charged to the cgroup of whichever app was running when it was allocated | It is no longer charged to the app (test-100, from [walunt236](https://github.com/walunt236/op13_kernel_6.18)) |
 | Kernel log | The haptics driver logged its debug messages as errors, and `smcinvoke` an expected case | Both are debug messages again (test-98, from [JlANBA](https://github.com/JlANBA/op13_kernel_6.18)) |
 
 ## Building
