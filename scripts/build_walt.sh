@@ -74,12 +74,14 @@ kmake() {
 	return $rc
 }
 
-# oplus_bsp_sched_ext: HMBird II, OnePlus' sched_ext scheduler driver (src/hmbird: OnePlus' OnePlus 15
-# release ported to 6.18 and ColorOS 17 by Shaosu), in place of the OnePlus 13's (a /proc-only stub).
+# oplus_bsp_sched_ext: HMBird II, OnePlus' sched_ext scheduler driver (src/hmbird: OnePlus' OnePlus 16
+# release, made for 6.18, adapted to the OnePlus 13's sched_assist by Shaosu; the OnePlus 15's before
+# test-100), in place of the OnePlus 13's (a /proc-only stub).
 # The scheduler itself is ColorOS' plugin, libhmbirdm.so, which its oplusHmbirdBpfManager loads on a
 # 6.12 or 6.18 kernel; without it this module stays idle. Its sources include the kernel's
 # kernel/sched/sched.h one directory above themselves: a link there. Built in hmbird mode (above), with
-# WALT on (CONFIG_SCHED_WALT, as its Kbuild) and against OnePlus' scheduler headers above
+# WALT on (CONFIG_SCHED_WALT, as its Kbuild) and against OnePlus' scheduler headers above; it includes
+# the SoC tree's trace-qcom-lpm.h. -mno-outline-atomics as its Kbuild
 hmbird() {
 	HB=$W/oplus_bsp_sched_ext
 	rm -rf "$HB"
@@ -88,7 +90,7 @@ hmbird() {
 	python3 -I "$ROOT/scripts/vendor_fix618.py" "$HB"
 	# its Kbuild's object list; its include paths (its author's build tree) are this build's
 	sed -i '/^ccflags-y/,$d' "$HB/Kbuild"
-	echo "ccflags-y += -I\$(src) -I\$(src)/hmbird_II -I\$(src)/hmbird_CameraScene -I$CPU -I$CPU/sched/sched_assist -I$CPU/sched/frame_boost -I$W/walt -DCONFIG_OPLUS_SYSTEM_KERNEL_QCOM=1 -DCONFIG_SCHED_WALT=1 $COPTS" >> "$HB/Kbuild"
+	echo "ccflags-y += -I\$(src) -I\$(src)/hmbird_II -I\$(src)/hmbird_CameraScene -I$CPU -I$CPU/sched/sched_assist -I$CPU/sched/frame_boost -I$W/walt -I$S/drivers/cpuidle/governors -DCONFIG_OPLUS_SYSTEM_KERNEL_QCOM=1 -DCONFIG_SCHED_WALT=1 -mno-outline-atomics $COPTS" >> "$HB/Kbuild"
 	grep -q '^oplus_bsp_sched_ext-y' "$HB/Kbuild" || { echo "build_walt: src/hmbird's Kbuild has no object list"; exit 1; }
 	if kmake "$HB" "$LOG/oplus_bsp_sched_ext.log" "$SYMS $W/walt/Module.symvers" && [ -f "$HB/oplus_bsp_sched_ext.ko" ]; then
 		# the OnePlus 13's stub, built by build_vendor.sh, makes way
