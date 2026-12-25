@@ -1,70 +1,39 @@
 #!/bin/bash
-# build_bootimg.sh: the boot image, to try with `fastboot boot` or to flash (with an AVB footer).
+# build_bootimg.sh: 打包 out/boot/boot-full.img（含 AVB hash footer）及 out/boot/full/ 下
+# 对应的符号与校验产物。
 #
-# Our module layer -- /lib/modules with the 6.18 modules (SoC, techpack, the kernel's own) and their
-# lists, plus the batch loader's helper /k618_umh -- is built into the kernel as its initramfs. The
-# kernel unpacks it AFTER the ramdisks the bootloader passes (tools/prep_common.sh, initramfs_last),
-# so the phone's own vendor_boot and init_boot ramdisks run, with our modules and lists in place of
-# the 6.6 ones. The device tree stays the stock one in vendor_boot. (The method is the reference
-# port's: k618_bootimg.sh, k618_irbuild.sh.)
-#
-# No OS version or patch level in the header: the stock boot.img has none (init_boot carries them),
-# and a different one would be a version change to the TEE.
-#
-# Output: out/boot/boot-full.img, matching symbols in out/boot/full, and
-# optionally boot.img (BUILD_MINIMAL_BOOT=1).
+# 6.18 模块层（/lib/modules + /k618_umh）作为内置 initramfs 编入内核，并在 bootloader 提供的
+# vendor_boot/init_boot ramdisk 之后解压（initramfs_last），在保持原厂设备树与 ramdisk 不变的
+# 前提下替换原厂 6.6 模块。
 set -e
 . "$(dirname "$0")/env.sh"
+
 B=$ROOT/out/boot
 T=$B/stage
 ST=$ROOT/device/op13/stock
 REL=$(cat "$O/include/config/kernel.release")
-# the bring-up logger (tools/prep_common.sh): its command line with OP13_LOGGER=1 only
-LOGGER=${OP13_LOGGER:-0}
-HMBIRD=${OP13_HMBIRD:-1}
-MEMCG_V2=${OP13_MEMCG_V2:-${OP13_GKI_ABI:-0}}
-# Daily-driver boot options: an oops in a driver is not a panic (panic=5 reboots cleanly on a real
-# panic), the vendor's per-task area in task_struct (GKI sizes it at boot), no console on the debug
-# UART, proxy execution off, Qualcomm's CMA use. Bring-up ramoops/pstore logging and reboot hold
-# are disabled by default and enabled only when OP13_LOGGER=1.
+
 RAMOOPS="printk.devkmsg=on log_buf_len=16M op13_ramoops=0x240000@0x880000000 ramoops.mem_address=0x880000000 ramoops.mem_size=0x240000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x200000 ramoops.record_size=0 ramoops.ftrace_size=0 ramoops.mem_type=0 ramoops.ecc=0 loglevel=7 ramoops.console_pin=98304"
-BASE="sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0"
-# fw_devlink=on, 6.6's default. 6.18's is "rpm": every supplier the DT names (clock controllers, IOMMUs,
-# the CoreSight graph) is also kept runtime-active for as long as a consumer is. The phone's DT and its
-# 6.6 drivers were made for "on". With "rpm" a consumer that never idles can keep a clock controller, and
-# the rails it votes for (MMCX, MX), on, and the CoreSight funnels follow every consumer of theirs
-# (issue #5: the SoC's sleep counters stay at 0, the funnels cycle many times a second)
-BASE="$BASE fw_devlink=on"
-# the performance tuning (OP13_PERF=1): hardware-tag KASAN and the usercopy checks off at boot
-if [ "${OP13_PERF:-1}" = 1 ]; then BASE="$BASE kasan=off hardened_usercopy=off"; fi
-[ "$LOGGER" = 1 ] && BASE="$BASE $RAMOOPS"
-# driver_async_probe: the touch screen's drivers (scripts/build_extra.sh) probe in the background, so
-# the batch loader does not wait on a touch controller that takes long or never answers. That alone
-# was not enough: loading a module ends with async_synchronize_full(), so the batch still waited on
-# that background probe, and when it oopsed (test-31) the boot stopped there for good.
-# oplus_bsp_synaptics_tcm2.async_probe=1 (k618_load hands it to the module) sets the module's
-# async_probe_requested, which skips that wait
-# msm_drm.k618_bl_level=1433: the brightness the panel comes up with (the OnePlus 13 panels' own
-# default, oplus,dsi-brightness-default-level 0x599 of 0xffe). Without OnePlus' unpublished display
-# extension it stayed at full brightness (test-56)
+BASE="sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0 fw_devlink=on"
+if [ "$OP13_PERF" = 1 ]; then
+	BASE="$BASE kasan=off hardened_usercopy=off"
+fi
+[ "$OP13_LOGGER" = 1 ] && BASE="$BASE $RAMOOPS"
 FULL="op13_modload_tolerate=1 driver_async_probe=synaptics_tcm_spi,synaptics_tcm_hbp oplus_bsp_synaptics_tcm2.async_probe=1 msm_drm.k618_bl_level=1433 $BASE"
-[ "$LOGGER" = 1 ] && FULL="op13_deadline=60 op13_hold_reboot=1 $FULL panic=0"
+[ "$OP13_LOGGER" = 1 ] && FULL="op13_deadline=60 op13_hold_reboot=1 $FULL panic=0"
 CMDLINE=${CMDLINE:-$FULL}
-echo "build_bootimg: logger $([ "$LOGGER" = 1 ] && echo on || echo off), hmbird $([ "$HMBIRD" = 1 ] && echo on || echo off), memcg $([ "$MEMCG_V2" = 1 ] && echo v2 || echo v1)"
+
+echo "build_bootimg: rel=$REL, logger=$([ "$OP13_LOGGER" = 1 ] && echo on || echo off), hmbird=$([ "$OP13_HMBIRD" = 1 ] && echo on || echo off), perf=$OP13_PERF, memcomp=$OP13_MEMCOMP"
 [ -f "$O/Module.symvers" ] || { echo "build_bootimg: build the kernel first"; exit 1; }
-# an image without the SoC modules cannot get past the first stage: none at all, rather than one
-# that only looks testable
 [ -f "$S/Module.symvers" ] && [ "$(find "$S" -name '*.ko' | wc -l)" -ge 50 ] \
 	|| { echo "build_bootimg: the SoC modules are missing (see the SoC build): no image"; exit 1; }
-# Rebuild only generated files. Keep local partition backups, diagnostic logs
-# and the content-verified AVB tool cache across rebuilds.
-rm -rf "$T" "$B"/{helpers,full,ak3-stage}
-rm -f "$B"/{boot-full.img,boot.img,diag-nolayer.img,boot.img.avb.txt,boot-full.img.avb.txt,AnyKernel3-pad2p.zip,vendor-dropped.txt}
-mkdir -p "$T/rd/lib/modules" "$T/mods/lib/modules/$REL/kernel" "$B/helpers"
 
-# the batch loader (a module) and its helper (a static program: the first-stage ramdisk has no libc)
-# (not the reference's k618_probe, which writes the log onto the rawdump partition: no image writes
-# a partition of this phone -- pstore's console holds the log)
+# 仅清理生成的产物，保留本地备份以及经过内容校验的 AVB 工具缓存。
+rm -rf "$T" "$B"/{helpers,full,ak3-stage}
+rm -f "$B"/{boot-full.img,boot-full.img.avb.txt,AnyKernel3-pad2p.zip,vendor-dropped.txt}
+mkdir -p "$T/rd/lib/modules" "$T/mods/lib/modules/$REL/kernel" "$B/helpers" "$B/full"
+
+# 编译批量加载模块（k618_load.ko）及静态辅助程序（/k618_umh）。
 cp "$ROOT/modules/k618_load.c" "$B/helpers/"
 echo "obj-m += k618_load.o" > "$B/helpers/Kbuild"
 "${KMAKE[@]}" M="$B/helpers" modules > "$B/helpers/build.log" 2>&1 || { tail -20 "$B/helpers/build.log"; exit 1; }
@@ -72,9 +41,7 @@ clang --target=aarch64-linux-gnu -O2 -nostdlib -static -ffreestanding -fno-stack
 	-fuse-ld=lld -Wl,--build-id=none -s -o "$T/rd/k618_umh" "$ROOT/modules/k618_umh.c"
 chmod 755 "$T/rd/k618_umh"
 
-# the modules: vendor ones (SoC, techpack, helpers) stripped and signed with the kernel's key --
-# GKI's module protection refuses unsigned modules some of its symbols -- and the kernel's own from
-# modules_install (already stripped and signed), where no vendor module has the same name
+# 裁剪调试信息并使用本次内核构建生成的临时签名密钥为 vendor 模块签名。
 K=$T/mods/lib/modules/$REL/kernel
 SIGN() { "$O/scripts/sign-file" sha256 "$O/certs/signing_key.pem" "$O/certs/signing_key.x509" "$1"; }
 for f in $(find "$S" -name '*.ko') "$ROOT"/out/tpmods/*.ko "$ROOT"/out/oplusmods/*.ko "$ROOT"/out/extramods/*.ko "$ROOT"/out/vendormods/*.ko "$ROOT"/out/waltmods/*.ko "$B"/helpers/*.ko; do
@@ -82,37 +49,21 @@ for f in $(find "$S" -name '*.ko') "$ROOT"/out/tpmods/*.ko "$ROOT"/out/oplusmods
 	llvm-strip --strip-debug -o "$K/$(basename "$f")" "$f"
 	SIGN "$K/$(basename "$f")"
 done
-# Left out of the boot: qcom-dload-mode (loading it in first stage deadlocks fastboot boot on
-# OPD2413; clean-reboot DLOAD clearing is handled directly in qcom_scm_shutdown() via soc_fix.py).
-# Also the SoC's GPU governors (governor_msm_adreno_tz, governor_gpubw_mon): KGSL (the OnePlus 15's)
-# registers its own copies of both, built from its own headers (env.sh's soc_autoconf keeps those
-# options from it). Loaded first, the SoC's took the name "msm-adreno-tz", KGSL's registration
-# failed with -EINVAL and KGSL turned GPU frequency scaling off ("Failed to add adreno tz governor:
-# -22", test-70). Nothing else uses them.
-# Keep qcom_dynamic_ramoops in daily builds so the stock DT /soc/qcom_ramoops node
-# (ramoops-region) binds to pstore's ramoops driver and preserves /sys/fs/pstore/console-ramoops-0
-# across crashes, matching stock 6.6. Drop it only when OP13_LOGGER=1, where the bring-up
-# command line registers built-in ramoops directly.
-# And oplus_bsp_memleak_detect, a debug module: the OnePlus 13's does not build on 6.18 (mm/slab.h
-# internals), and the OnePlus 15's carries 6.12 copies of the slab allocator's structures (which 6.18
-# changed: sheaves, barn) and hooks kmalloc_slab when it loads (kmalloc_debug=1): slab corruption.
-# Nothing depends on it (walunt236/op13_kernel_6.18, 53d169b)
-# Both PM8008 drivers have the same internal module name. Keep the QPNP
-# qcom_pm8008-regulator.ko specified in OPD2413's vendor_dlkm.load.
+
+# 移除冲突或排除的模块（除非 OP13_LOGGER=1 已启用内置 ramoops，否则保留 qcom_dynamic_ramoops）。
 DROP="qcom-pm8008-regulator qcom-dload-mode governor_msm_adreno_tz governor_gpubw_mon $(mods_drop)"
-[ "$LOGGER" = 1 ] && DROP="$DROP qcom_dynamic_ramoops"
+[ "$OP13_LOGGER" = 1 ] && DROP="$DROP qcom_dynamic_ramoops"
 for d in $DROP; do rm -f "$K/$d.ko"; done
-# modules the boot cannot do without: a techpack that failed to link leaves them out without stopping
-# its build (test-26 lost securemsm and msm_drm that way, and with them KeyMint and the display);
-# dwc3-msm and usb_f_gsi: USB, adb
+
+# 检查启动/显示/加密/USB 必需的核心模块。
 for m in smcinvoke_dlkm qseecom_dlkm si_core_module mem_object msm_drm msm_kgsl qcom_ice ufshcd-crypto-qti oplus_mdmfeature \
 	dwc3-msm usb_f_gsi; do
 	[ -f "$K/$m.ko" ] || { echo "build_bootimg: $m.ko is missing (see its build log): no image"; exit 1; }
 done
+
 vendor_n=$(ls "$K" | wc -l)
 canon() { basename "$1" .ko | tr '-' '_'; }
 declare -A HAVE
-# Do not reintroduce excluded modules via modules_install.
 for d in $DROP; do HAVE[${d//-/_}]=1; done
 for f in "$K"/*.ko; do HAVE[$(canon "$f")]=1; done
 gki_n=0
@@ -122,19 +73,11 @@ while read -r f; do
 done < <(find "$ROOT/out/gki-staging" -name '*.ko')
 echo "build_bootimg: $vendor_n vendor modules, $gki_n of the kernel's own"
 
-# the kernel's built-in module lists: modprobe takes a dependency on a built-in driver as met
 cp "$O/modules.builtin" "$O/modules.builtin.modinfo" "$T/mods/lib/modules/$REL/"
-# the drivers new to the boot -- those scripts/build_vendor.sh brought over, WALT (build_walt.sh:
-# the scheduler modules it needs are among build_vendor.sh's) and the SoC modules built only since
-# build_soc.sh sets the options sun_perf leaves off (out/soc-forced.txt): in boot.img's layer
-# unloaded, loaded last in boot-full.img's (mklists.py). One whose symbol versions differ is left out
-# with what needs it, instead of costing the image (below)
 NEW=$B/vendormods.list
 cat "$ROOT/out/vendormods.list" "$ROOT/out/waltmods.list" "$ROOT/out/soc-forced.txt" 2>/dev/null | sort -u > "$NEW" || : > "$NEW"
-# boot.img holds the new ones, less those both images load (device/op13/boot-load.txt)
-NEW_BOOT=$B/vendormods-held.list
-grep -vxF -f <(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$ROOT/device/op13/boot-load.txt" 2>/dev/null) "$NEW" > "$NEW_BOOT" \
-	|| cp "$NEW" "$NEW_BOOT"
+
+# 执行 depmod、mklists 及完整符号版本 CRC 校验（仅剔除符号不匹配的新增 vendor 驱动）。
 for try in 1 2 3 4; do
 	rm -rf "$T/rd/lib/modules" && mkdir -p "$T/rd/lib/modules"
 	depmod -b "$T/mods" -F "$O/System.map" -e "$REL" 2> "$B/depmod.err" || true
@@ -143,24 +86,19 @@ for try in 1 2 3 4; do
 	cp "$K"/*.ko "$T/rd/lib/modules/"
 	sed -e 's|kernel/|/lib/modules/|g' "$M/modules.dep" > "$T/rd/lib/modules/modules.dep"
 	cp "$M/modules.alias" "$M/modules.softdep" "$M/modules.builtin" "$M/modules.builtin.modinfo" "$T/rd/lib/modules/"
-	# boot.img: the new drivers in the layer, loaded by nothing (boot-full.img loads them, below)
-	python3 -I "$ROOT/scripts/mklists.py" "$T/rd/lib/modules" "$ST" "$B" "$NEW_BOOT" hold
-	# every versioned import of every module against its provider (the kernel or another module of the
-	# layer): one that differs is refused at load, so no image (the reference's k618_stage_crc.py)
+	python3 -I "$ROOT/scripts/mklists.py" "$T/rd/lib/modules" "$ST" "$B/full" "$NEW"
 	set +e
 	python3 -I "$REF/k618_stage_crc.py" "$O/Module.symvers" "$T/rd/lib/modules" > "$B/crc.txt"
 	rc=$?
 	set -e
 	tail -12 "$B/crc.txt"
 	[ $rc = 0 ] && break
-	# only new drivers may go: anything else that differs stops the image as before
 	bad=$(grep -v '^k618_stage_crc:' "$B/crc.txt" | grep -oE '^[^ :]+:' | tr -d ':' | sort -u)
 	drop=
 	for m in $bad; do
 		grep -qx "$m" "$NEW" || { echo "build_bootimg: symbol versions differ (above): no image"; exit 1; }
 		drop="$drop $m"
 	done
-	# with every module that needs one of them
 	while :; do
 		more=$(for d in $drop; do grep -E "[ /]$d\.ko( |\$)" "$M/modules.dep" | cut -d: -f1; done | xargs -r -n1 basename | sed 's/\.ko$//' | sort -u)
 		new=$(comm -13 <(echo "$drop" | tr ' ' '\n' | sort -u) <(echo "$more" | sort -u))
@@ -172,40 +110,33 @@ for try in 1 2 3 4; do
 	[ $try = 4 ] && { echo "build_bootimg: symbol versions still differ: no image"; exit 1; }
 done
 
-# CRC filtering can remove modules that built successfully. Check the final tablet layer.
+# CRC 过滤后确认 OPD2413 平板必需驱动均存在。
 for m in qca_cld3_peach_v2 oplus_bsp_pogo_keyboard oplus_bsp_mm_osvelte qcom_pm8008-regulator; do
 	[ -s "$K/$m.ko" ] || { echo "build_bootimg: missing OPD2413 driver $m.ko"; exit 1; }
 done
 
-# boot-full.img: boot.img's layer with every driver build_vendor.sh brought over loaded too -- at the
-# end of the batch, probing in the background (mklists.py). Apart, so a new driver that hangs in its
-# init cannot cost the boot test.
-cp -a --reflink=auto "$T/rd" "$T/rd-full"
-mkdir -p "$B/full"
-python3 -I "$ROOT/scripts/mklists.py" "$T/rd-full/lib/modules" "$ST" "$B/full" "$NEW"
-# Stripping and signing change file hashes but preserve the ELF build ID.
-# Record which compiled modules actually made the final CRC-checked layer.
+# 校验 HMBird II 契约（与 CONFIG_SCHED_CLASS_EXT 解耦，后者为保持 GKI ABI 始终为 y）。
 build_id() { llvm-readelf -n "$1" | awk '/Build ID:/ {print $3}'; }
 BUILD_ID_SRCS=(
 	"$S/coresight-funnel.ko"
 	"$ROOT/out/vendormods/"{oplus_chg_v2,ufcs_class,qca_cld3_peach_v2,oplus_bsp_pogo_keyboard,oplus_bsp_mm_osvelte,oplus_audio_aw882xx}.ko
 )
-if [ "$HMBIRD" = 1 ]; then
+if [ "$OP13_HMBIRD" = 1 ]; then
 	BUILD_ID_SRCS+=("$ROOT/out/waltmods/oplus_bsp_sched_ext.ko")
 else
-	for p in "$K/oplus_bsp_sched_ext.ko" "$T/rd/lib/modules/oplus_bsp_sched_ext.ko" "$T/rd-full/lib/modules/oplus_bsp_sched_ext.ko"; do
+	for p in "$K/oplus_bsp_sched_ext.ko" "$T/rd/lib/modules/oplus_bsp_sched_ext.ko"; do
 		[ ! -e "$p" ] || { echo "build_bootimg: OP13_HMBIRD=0 but $p is present" >&2; exit 1; }
 	done
-	if grep -qx 'oplus_bsp_sched_ext\.ko' "$T/rd-full/lib/modules/k618_batch.load" "$T/rd-full/lib/modules/modules.load" 2>/dev/null; then
+	if grep -qx 'oplus_bsp_sched_ext\.ko' "$T/rd/lib/modules/k618_batch.load" "$T/rd/lib/modules/modules.load" 2>/dev/null; then
 		echo "build_bootimg: OP13_HMBIRD=0 but oplus_bsp_sched_ext.ko is in load lists" >&2
 		exit 1
 	fi
-	! grep -q '^CONFIG_SCHED_CLASS_EXT=y' "$O/.config" \
-		|| { echo "build_bootimg: OP13_HMBIRD=0 but CONFIG_SCHED_CLASS_EXT=y in $O/.config" >&2; exit 1; }
-	if awk '$3 == "ext_sched_class" || $3 == "scx_bpf_dispatch" || $3 == "scx_bpf_consume" { found = 1 } END { exit !found }' "$O/System.map"; then
-		echo "build_bootimg: OP13_HMBIRD=0 but $O/System.map still contains sched_ext/HMBird symbols" >&2
-		exit 1
-	fi
+	for symbol in scx_bpf_dispatch scx_bpf_consume; do
+		if awk -v s="$symbol" '$3 == s { found = 1 } END { exit !found }' "$O/System.map"; then
+			echo "build_bootimg: OP13_HMBIRD=0 but $O/System.map still contains HMBird alias $symbol" >&2
+			exit 1
+		fi
+	done
 	for marker in "SELinux: k618 applied HMBird II compatibility rules" "oplus_hmbird_proc"; do
 		if grep -aFq "$marker" "$O/arch/arm64/boot/Image"; then
 			echo "build_bootimg: OP13_HMBIRD=0 but kernel Image still contains HMBird marker: $marker" >&2
@@ -213,36 +144,29 @@ else
 		fi
 	done
 fi
-if [ "${OP13_MEMCOMP:-0}" != 1 ] && [ -f "$K/oplus_bsp_hybridswap_zram.ko" ]; then
+
+# 校验 HybridSwap 的 memcg v2 cgroup 符号。
+if [ "$OP13_MEMCOMP" != 1 ] && [ -f "$K/oplus_bsp_hybridswap_zram.ko" ]; then
 	hs_undef=$(llvm-nm -u "$K/oplus_bsp_hybridswap_zram.ko" | awk '{print $NF}')
-	if [ "$MEMCG_V2" = 1 ]; then
-		echo "$hs_undef" | grep -qx 'cgroup_add_dfl_cftypes' \
-			|| { echo "build_bootimg: OP13_MEMCG_V2=1 but oplus_bsp_hybridswap_zram.ko lacks cgroup_add_dfl_cftypes" >&2; exit 1; }
-		if echo "$hs_undef" | grep -qx 'cgroup_add_legacy_cftypes'; then
-			echo "build_bootimg: OP13_MEMCG_V2=1 but oplus_bsp_hybridswap_zram.ko still imports cgroup_add_legacy_cftypes" >&2
-			exit 1
-		fi
-	else
-		echo "$hs_undef" | grep -qx 'cgroup_add_legacy_cftypes' \
-			|| { echo "build_bootimg: OP13_MEMCG_V2=0 but oplus_bsp_hybridswap_zram.ko lacks cgroup_add_legacy_cftypes" >&2; exit 1; }
-		if echo "$hs_undef" | grep -qx 'cgroup_add_dfl_cftypes'; then
-			echo "build_bootimg: OP13_MEMCG_V2=0 but oplus_bsp_hybridswap_zram.ko still imports cgroup_add_dfl_cftypes" >&2
-			exit 1
-		fi
+	echo "$hs_undef" | grep -qx 'cgroup_add_dfl_cftypes' \
+		|| { echo "build_bootimg: oplus_bsp_hybridswap_zram.ko lacks cgroup_add_dfl_cftypes" >&2; exit 1; }
+	if echo "$hs_undef" | grep -qx 'cgroup_add_legacy_cftypes'; then
+		echo "build_bootimg: oplus_bsp_hybridswap_zram.ko still imports cgroup_add_legacy_cftypes" >&2
+		exit 1
 	fi
 fi
+
 for src in "${BUILD_ID_SRCS[@]}"; do
 	mod=$(basename "$src")
 	id=$(build_id "$src")
-	[ -n "$id" ] && [ "$id" = "$(build_id "$T/rd-full/lib/modules/$mod")" ] \
+	[ -n "$id" ] && [ "$id" = "$(build_id "$T/rd/lib/modules/$mod")" ] \
 		|| { echo "build_bootimg: $mod missing or mismatched in boot-full" >&2; exit 1; }
 	printf '%s\t%s\n' "$id" "$(realpath --relative-to="$ROOT" "$src")"
 done > "$B/full/module-build-ids.tsv"
 
-# Every module carrying split .BTF in boot-full must also carry .BTF.base so the kernel relocates
-# its split BTF cleanly against the relinked vmlinux (otherwise libbpf aborts scanning module BTFs).
+# 确保所有带分离 .BTF 的模块同时包含 .BTF.base，以支持重链接后的干净重定位。
 if grep -q '^CONFIG_DEBUG_INFO_BTF_MODULES=y' "$O/.config"; then
-	python3 -I - "$T/rd-full/lib/modules" <<'PY'
+	python3 -I - "$T/rd/lib/modules" <<'PY'
 import os, struct, sys
 
 def has_sections(path):
@@ -273,61 +197,39 @@ print(f"build_bootimg: BTF.base check passed ({btf_cnt} modules)")
 PY
 fi
 
-# the layer, built into the kernel: INITRAMFS_SOURCE set and the Image relinked (INITRAMFS_FORCE
-# stays off, or the phone's own ramdisks would not be unpacked at all)
-(cd "$T/rd" && find lib k618_umh | sort | cpio -o -H newc -R 0:0 --quiet) > "$B/initramfs.cpio"
-(cd "$T/rd-full" && find lib k618_umh | sort | cpio -o -H newc -R 0:0 --quiet) > "$B/initramfs-full.cpio"
-echo "build_bootimg: layer $(du -h "$B/initramfs.cpio" | cut -f1) uncompressed"
+# 将 zstd 压缩的 initramfs 模块层打包进 Image，并生成 96 MB AVB 签名的 boot-full.img。
+(cd "$T/rd" && find lib k618_umh | sort | cpio -o -H newc -R 0:0 --quiet) > "$B/initramfs-full.cpio"
+echo "build_bootimg: layer $(du -h "$B/initramfs-full.cpio" | cut -f1) uncompressed"
 cp "$O/Module.symvers" "$B/Module.symvers.before"
-# diag-nolayer.img: the same kernel without our modules, loading the phone's 6.6 ones (which it
-# refuses, without op13_modload_tolerate): first-stage init gives up and reboots on its own within a
-# minute or so -- if the kernel itself gets that far. It stays on the logo only if it does not.
-python3 "$ROOT/src/mkbootimg/mkbootimg.py" --header_version 4 --kernel "$O/arch/arm64/boot/Image" \
-	--cmdline "$BASE" -o "$B/diag-nolayer.img"
-# The layer zstd-compressed (RD_ZSTD, INITRAMFS_COMPRESSION_ZSTD; the choice exists only once
-# INITRAMFS_SOURCE is set, so here): uncompressed, boot-full.img was larger than the OnePlus 13's
-# 96 MB boot partition -- it booted with fastboot boot, but could not be flashed. From
-# JlANBA/op13_kernel_6.18 (5bfd0de)
+
 BOOT_PART=$((96 * 1024 * 1024))
-# The command line built into the kernel too (CONFIG_CMDLINE, after gki_defconfig's own; the kernel
-# puts the bootloader's after it, CMDLINE_EXTEND), not only in the image's header: from the flashed
-# partition the phone booted without it -- stuck at the ColorOS logo, then recovery (test-83) --
-# while with fastboot boot it had it. JlANBA/op13_kernel_6.18 builds it in so and flashes the image;
-# the header keeps it as well, as there.
 GKI_CMDLINE=$(sed -n 's/^CONFIG_CMDLINE="\(.*\)"$/\1/p' "$O/.config")
-GKI_CMDLINE=${GKI_CMDLINE%" $CMDLINE"}	# a run stopped before the restore below
+GKI_CMDLINE=${GKI_CMDLINE%" $CMDLINE"}
 [[ "$GKI_CMDLINE" == *kvm-arm.mode=protected*bootconfig* ]] \
 	|| { echo "build_bootimg: gki_defconfig's command line is gone: $GKI_CMDLINE"; exit 1; }
-relink() {	# relink <initramfs> <image>
-	"$C/scripts/config" --file "$O/.config" --set-str INITRAMFS_SOURCE "$1" -d INITRAMFS_FORCE \
-		-e RD_ZSTD -e INITRAMFS_COMPRESSION_ZSTD --set-str CMDLINE "$GKI_CMDLINE $CMDLINE"
-	"${KMAKE[@]}" olddefconfig > /dev/null
-	grep -qxF "CONFIG_CMDLINE=\"$GKI_CMDLINE $CMDLINE\"" "$O/.config" \
-		|| { echo "build_bootimg: the command line did not go into the kernel"; exit 1; }
-	"${KMAKE[@]}" "${AFDO[@]}" -j"$J" Image > "$B/relink.log" 2>&1 || { tail -30 "$B/relink.log"; exit 1; }
-	# the exports and their CRCs must stay what the modules were built against
-	cmp -s <(awk -F'\t' '$3 == "vmlinux"' "$B/Module.symvers.before" | sort) <(sort "$O/vmlinux.symvers") \
-		|| { echo "build_bootimg: the relinked kernel's exports differ from the modules' build"; exit 1; }
-	python3 "$ROOT/src/mkbootimg/mkbootimg.py" --header_version 4 --kernel "$O/arch/arm64/boot/Image" \
-		--cmdline "$CMDLINE" -o "$2"
-	grep -q '^CONFIG_INITRAMFS_COMPRESSION_ZSTD=y' "$O/.config" \
-		|| { echo "build_bootimg: the layer is not zstd-compressed"; exit 1; }
-	local size; size=$(stat -c %s "$2")
-	echo "build_bootimg: $(basename "$2") $size bytes (boot partition $BOOT_PART)"
-	[ "$size" -le "$BOOT_PART" ] || { echo "build_bootimg: $(basename "$2") is larger than the 96 MB boot partition"; exit 1; }
-}
-# The AVB hash footer, as on the stock boot image: the image padded to the whole partition, then its
-# vbmeta (a hash descriptor and boot's properties) and the footer at the partition's end. Without it,
-# a flashed image is refused and the phone stops in fastboot (`fastboot boot` does not verify the
-# partition, so it booted). Signed with AOSP's test key: an unlocked bootloader accepts any key. The
-# properties are the stock boot's (device/op13/stock/avb-boot.txt): the bootloader reports a flashed
-# boot's to the TEE, and without them the kernel stopped at the logo and restarted into recovery.
-# avbtool pinned (avbtool 1.3.0) and checked, as walunt236/op13_kernel_6.18 (opt/pack_avb.sh) packs
-# his flashable image, with the same properties.
+
+"$C/scripts/config" --file "$O/.config" --set-str INITRAMFS_SOURCE "$B/initramfs-full.cpio" \
+	-d INITRAMFS_FORCE -e RD_ZSTD -e INITRAMFS_COMPRESSION_ZSTD \
+	--set-str CMDLINE "$GKI_CMDLINE $CMDLINE"
+"${KMAKE[@]}" olddefconfig > /dev/null
+grep -qxF "CONFIG_CMDLINE=\"$GKI_CMDLINE $CMDLINE\"" "$O/.config" \
+	|| { echo "build_bootimg: the command line did not go into the kernel"; exit 1; }
+"${KMAKE[@]}" "${AFDO[@]}" -j"$J" Image > "$B/relink.log" 2>&1 || { tail -30 "$B/relink.log"; exit 1; }
+cmp -s <(awk -F'\t' '$3 == "vmlinux"' "$B/Module.symvers.before" | sort) <(sort "$O/vmlinux.symvers") \
+	|| { echo "build_bootimg: the relinked kernel's exports differ from the modules' build"; exit 1; }
+python3 "$ROOT/src/mkbootimg/mkbootimg.py" --header_version 4 --kernel "$O/arch/arm64/boot/Image" \
+	--cmdline "$CMDLINE" -o "$B/boot-full.img"
+grep -q '^CONFIG_INITRAMFS_COMPRESSION_ZSTD=y' "$O/.config" \
+	|| { echo "build_bootimg: the layer is not zstd-compressed"; exit 1; }
+size=$(stat -c %s "$B/boot-full.img")
+echo "build_bootimg: boot-full.img $size bytes (boot partition $BOOT_PART)"
+[ "$size" -le "$BOOT_PART" ] || { echo "build_bootimg: boot-full.img is larger than the 96 MB boot partition"; exit 1; }
+
+# 使用固定版本的 AOSP avbtool 1.3.0 与测试密钥添加匹配原厂属性的 AVB hash footer。
 AVB_REV=761178607206f4cb2af79ed9eec52d8cbd814adb
 AVB=$B/avb
 mkdir -p "$AVB"
-avb_get() {	# avb_get <path in platform/external/avb> <sha256> <out>
+avb_get() {
 	[ "$(sha256sum "$3" 2>/dev/null | cut -d' ' -f1)" = "$2" ] && return
 	curl -fsSL --retry 5 "https://android.googlesource.com/platform/external/avb/+/$AVB_REV/$1?format=TEXT" \
 		| base64 -d > "$3.tmp"
@@ -340,27 +242,22 @@ avb_prop() { sed -n "s/^$1=//p" "$ST/avb-boot.txt"; }
 AVB_OSV=$(avb_prop os_version); AVB_SPL=$(avb_prop security_patch); AVB_FP=$(avb_prop fingerprint)
 [[ "$AVB_OSV" =~ ^[0-9]+(\.[0-9]+){0,2}$ && "$AVB_SPL" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ && "$AVB_FP" =~ ^[^[:space:]]+/[^[:space:]]+:[^[:space:]]+$ ]] \
 	|| { echo "build_bootimg: device/op13/stock/avb-boot.txt: os_version '$AVB_OSV', security_patch '$AVB_SPL', fingerprint '$AVB_FP'"; exit 1; }
-avb_footer() {	# avb_footer <image>
-	python3 -I "$AVB/avbtool.py" add_hash_footer --image "$1" --partition_size "$BOOT_PART" \
-		--partition_name boot --algorithm SHA256_RSA4096 --key "$AVB/testkey_rsa4096.pem" \
-		--prop "com.android.build.boot.os_version:$AVB_OSV" \
-		--prop "com.android.build.boot.fingerprint:$AVB_FP" \
-		--prop "com.android.build.boot.security_patch:$AVB_SPL"
-	python3 -I "$AVB/avbtool.py" info_image --image "$1" > "$1.avb.txt"
-	grep -q "Image size: *$BOOT_PART bytes" "$1.avb.txt" && grep -q "Partition Name: *boot" "$1.avb.txt" \
-		&& grep -qF "com.android.build.boot.os_version -> '$AVB_OSV'" "$1.avb.txt" \
-		&& grep -qF "com.android.build.boot.fingerprint -> '$AVB_FP'" "$1.avb.txt" \
-		&& grep -qF "com.android.build.boot.security_patch -> '$AVB_SPL'" "$1.avb.txt" \
-		&& [ "$(stat -c %s "$1")" = "$BOOT_PART" ] || { echo "build_bootimg: $(basename "$1"): no AVB footer"; cat "$1.avb.txt"; exit 1; }
-	echo "build_bootimg: $(basename "$1"): AVB footer (boot, os_version $AVB_OSV, security_patch $AVB_SPL)"
-}
-relink "$B/initramfs-full.cpio" "$B/boot-full.img"
-avb_footer "$B/boot-full.img"
-# A minimal relink replaces vmlinux and the restore below changes .config.
-# Preserve the full image's symbol file and build inputs while they match.
+
+python3 -I "$AVB/avbtool.py" add_hash_footer --image "$B/boot-full.img" --partition_size "$BOOT_PART" \
+	--partition_name boot --algorithm SHA256_RSA4096 --key "$AVB/testkey_rsa4096.pem" \
+	--prop "com.android.build.boot.os_version:$AVB_OSV" \
+	--prop "com.android.build.boot.fingerprint:$AVB_FP" \
+	--prop "com.android.build.boot.security_patch:$AVB_SPL"
+python3 -I "$AVB/avbtool.py" info_image --image "$B/boot-full.img" > "$B/boot-full.img.avb.txt"
+grep -q "Image size: *$BOOT_PART bytes" "$B/boot-full.img.avb.txt" && grep -q "Partition Name: *boot" "$B/boot-full.img.avb.txt" \
+	&& grep -qF "com.android.build.boot.os_version -> '$AVB_OSV'" "$B/boot-full.img.avb.txt" \
+	&& grep -qF "com.android.build.boot.fingerprint -> '$AVB_FP'" "$B/boot-full.img.avb.txt" \
+	&& grep -qF "com.android.build.boot.security_patch -> '$AVB_SPL'" "$B/boot-full.img.avb.txt" \
+	&& [ "$(stat -c %s "$B/boot-full.img")" = "$BOOT_PART" ] || { echo "build_bootimg: boot-full.img: no AVB footer"; cat "$B/boot-full.img.avb.txt"; exit 1; }
+echo "build_bootimg: boot-full.img: AVB footer (boot, os_version $AVB_OSV, security_patch $AVB_SPL)"
+
 cp "$O/vmlinux.unstripped" "$B/full/vmlinux"
 cp "$O/.config" "$B/full/kernel.config"
-# prep_common.sh adjusts the copy exposed through /proc/config.gz for VINTF.
 cp "$O/kernel/config_data.gz" "$B/full/config.gz"
 cp "$B/relink.log" "$B/full/relink.log"
 cp "$B/crc.txt" "$B/full/crc.txt"
@@ -371,17 +268,10 @@ test -s "$B/full/build-id.txt"
 	sha256sum boot-full.img full/vmlinux full/kernel.config full/config.gz full/build-id.txt \
 		full/module-build-ids.tsv Module.symvers.before full/crc.txt > full/SHA256SUMS
 )
-if [ "${BUILD_MINIMAL_BOOT:-0}" = 1 ]; then
-	relink "$B/initramfs.cpio" "$B/boot.img"
-	avb_footer "$B/boot.img"
-fi
-# back to a kernel without the layer, so the next module build sees the configuration it expects
+
+# 恢复不含 initramfs 层的 .config，确保后续树外模块构建面对干净的 GKI 配置。
 "$C/scripts/config" --file "$O/.config" --set-str INITRAMFS_SOURCE "" --set-str CMDLINE "$GKI_CMDLINE"
 "${KMAKE[@]}" olddefconfig > /dev/null
 echo "build_bootimg: $REL, $(ls "$T"/rd/lib/modules/*.ko | wc -l) modules in the layer"
 ls -la "$B/boot-full.img" | awk '{print "build_bootimg: boot-full.img", $5, "bytes"}'
 sha256sum "$B/boot-full.img" | cut -c1-16
-if [ -f "$B/boot.img" ]; then
-	ls -la "$B/boot.img" | awk '{print "build_bootimg: boot.img", $5, "bytes"}'
-	sha256sum "$B/boot.img" | cut -c1-16
-fi

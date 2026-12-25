@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Read-only OPD2413 checks. Run with no flags for a snapshot.
-Use --duration 1800 --interval 5 for active workloads, preferably on wireless ADB.
-Do not poll during standby. Collect separate snapshots before and after sleep.
-Compare repeated runs with --compare out/checks/*-game*/report.json.
+"""OPD2413 只读健康与负载采样工具。不带参数运行时采集单次快照。
+活跃负载测试请使用 --duration 1800 --interval 5（建议通过无线 ADB）。
+待机期间请勿轮询，应在休眠前后分别采集独立快照。
+可通过 --compare out/checks/*-game*/report.json 对比多次运行结果。
 """
 import argparse
 import collections
@@ -18,7 +18,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 FULL = ROOT / "out/boot/full"
 
-# Android's /proc/uptime includes suspended time, /proc/timer_list uses monotonic time.
+# Android 的 /proc/uptime 包含休眠时间，/proc/timer_list 使用单调时钟。
 SAMPLE = r"""
 [ "$(id -u)" = 0 ] || exit 2
 readval() {
@@ -178,7 +178,7 @@ def health(data, ids, events_path):
     values["netd_probe_seen"] = "bpf: allowing Android netd array self-test (mode 2)" in log
     checks = {}
     for module, expected in ids.items():
-        # Little-endian ELF NT_GNU_BUILD_ID with a 20-byte descriptor.
+        # 小端序 ELF NT_GNU_BUILD_ID，带 20 字节描述符。
         match = re.search(r"040000001400000003000000474e5500([0-9a-f]{40})",
                           values.pop("id." + module, ""))
         actual = match[1] if match else None
@@ -253,7 +253,7 @@ def summarize(rows):
 
 
 def compare(paths):
-    """Only aggregate the same scene, build, scheduler and power source."""
+    """仅聚合相同场景、内核构建、调度器与供电状态的采样报告。"""
     groups = collections.defaultdict(list)
     for path in paths:
         report = json.loads(path.read_text())
@@ -295,8 +295,8 @@ def compare(paths):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--serial")
-    ap.add_argument("--container", help="Droidspaces memory group name (CGv2 or CGv1), e.g. Ubuntu26")
-    ap.add_argument("--duration", type=int, default=0, help="active workload seconds")
+    ap.add_argument("--container", help="Droidspaces 内存分组名（CGv2 或 CGv1），例如 Ubuntu26")
+    ap.add_argument("--duration", type=int, default=0, help="活跃负载采样时长（秒）")
     ap.add_argument("--interval", type=int, default=5)
     ap.add_argument("--label", default="check")
     ap.add_argument("--compare", type=Path, nargs="+", metavar="REPORT")

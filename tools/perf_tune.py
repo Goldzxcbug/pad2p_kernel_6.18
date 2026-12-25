@@ -1,21 +1,20 @@
 #!/usr/bin/env python3
-"""perf_tune.py <kernel src> <perf dir>: the performance tuning's source changes to ACK 6.18, run by
-tools/prep_common.sh with OP13_PERF=1 (its configuration: perf/gki.conf, tools/config_gki.sh).
-From walunt236/op13_kernel_6.18 (opt/apply_inject.py), on 6.18.67:
+"""perf_tune.py <kernel src> <perf dir>：面向 ACK 6.18 的性能调优源码改动，
+在 OP13_PERF=1 时由 tools/prep_common.sh 调用（配套配置见 perf/gki.conf 与 tools/config_gki.sh）。
+移植自 walunt236/op13_kernel_6.18（opt/apply_inject.py），基于 6.18.67：
 
-- ADIOS (I/O scheduler) and BBRv3 (TCP congestion control), and later kernels' fast paths backported
-  to 6.18.67 (folio_zero_user, CONT_PTE vmap, MGLRU, page freeing, pipe, poll, pid, namei, file locks,
-  bio cache, zs_free, AccECN), perf/patches and perf/backports
-- memcomp in place of zram (OP13_MEMCOMP=1; experimental), perf/memcomp
-- SLUB per-CPU sheaves for the hot caches, and Oryon as BBML2 without TLB conflict aborts
-- code generation for the OnePlus 13's Oryon cores (-mcpu=oryon-1), -O3 on the hot
-  paths of the kernel and of 17 vendor modules, 16-byte function alignment, AutoFDO without
-  machine-function splitting (not the fork's ThinLTO: GitHub's runner ran out of memory linking it)
-- LZ4 decompression with NEON (EROFS, zram), perf/lz4armv8.S
-- f2fs (background GC merged, ATGC, urgent GC every 50 ms, fsync threshold), dentry cache pressure,
-  NEXT_BUDDY/LB_MIN, a larger SELinux AVC cache
+- ADIOS（I/O 调度器）与 BBRv3（TCP 拥塞控制），以及回移植至 6.18.67 的新版内核热路径
+  （folio_zero_user、CONT_PTE vmap、MGLRU、页释放、pipe、poll、pid、namei、文件锁、
+  bio 缓存、zs_free、AccECN），位于 perf/patches 与 perf/backports
+- 用 memcomp 替代 zram（OP13_MEMCOMP=1；实验性），位于 perf/memcomp
+- 为高频缓存启用 SLUB 每 CPU sheaves，并将 Oryon 标记为无 TLB 冲突异常的 BBML2
+- 面向一加 13 Oryon 核心的代码生成（-mcpu=oryon-1），对内核热路径及 17 个厂商模块启用 -O3，
+  16 字节函数对齐，AutoFDO 禁用机器函数拆分（未采用原分支的 ThinLTO：GitHub runner 链接时 OOM）
+- NEON 加速 LZ4 解压（EROFS、zram），位于 perf/lz4armv8.S
+- f2fs（合并后台 GC、ATGC、50 ms 紧急 GC、fsync 阈值）、dentry 缓存压力、
+  NEXT_BUDDY/LB_MIN 以及更大的 SELinux AVC 缓存
 
-Each change is checked against its anchor (exactly one hit) and skipped once made. Idempotent."""
+每项改动均按唯一锚点校验（必须恰好匹配一次），已应用则自动跳过，保证幂等。"""
 
 import os
 import re
@@ -45,7 +44,7 @@ def write(rel, text):
 
 
 def edit(rel, old, new, done=None):
-    """old -> new in rel, once; skipped when `done` (default: new) is already there"""
+    """在 rel 中将 old 替换为 new（仅一次）；若已存在 `done`（默认即 new）则跳过"""
     t = read(rel)
     if (done or new) in t:
         return
@@ -55,13 +54,13 @@ def edit(rel, old, new, done=None):
 
 
 def clang_takes(*flags):
-    """the compiler on PATH (scripts/env.sh's) accepts these flags"""
+    """检查 PATH 上的编译器（来自 scripts/env.sh）是否接受指定编译选项"""
     r = subprocess.run(["clang", "--target=aarch64-linux-gnu", "-x", "c", "-c", "-", "-o", os.devnull, *flags],
                        input=b"int f(int a) { return a + 1; }\n", capture_output=True)
     return r.returncode == 0
 
 
-# ---- ADIOS and BBRv3 (perf/patches); later kernels' fast paths (perf/backports); memcomp ----
+# ---- ADIOS 与 BBRv3（perf/patches）；新版内核热路径（perf/backports）；memcomp ----
 def patches(d):
     for p in sorted(os.listdir(os.path.join(PERF, d))):
         if not p.endswith(".patch"):
@@ -77,9 +76,9 @@ def patches(d):
         changed.append(p)
 
 
-# ---- code generation ----
+# ---- 代码生成优化 ----
 POLLY = "-mllvm -polly -mllvm -polly-vectorizer=stripmine"
-O3 = "-O3 -mno-global-merge"	# LLVM's GlobalMerge at -O3 breaks the per-CPU variables' BTF
+O3 = "-O3 -mno-global-merge"	# LLVM 在 -O3 下的 GlobalMerge 会破坏每 CPU 变量的 BTF
 
 
 def codegen():
@@ -93,7 +92,7 @@ def codegen():
         sys.exit("perf_tune: the compiler refuses the Oryon tuning flags (LLVM 22 needed)")
     polly = POLLY if clang_takes("-O3", *POLLY.split()) else ""
     if not polly:
-        # Some distributions package Polly as a separate LLVM pass plugin.
+        # 部分发行版将 Polly 作为独立的 LLVM pass 插件打包。
         resource = subprocess.check_output(["clang", "-print-resource-dir"], text=True).strip()
         plugin = os.path.realpath(os.path.join(resource, "../../LLVMPolly.so"))
         flag = f"-fpass-plugin={plugin}"
@@ -103,12 +102,12 @@ def codegen():
         print(f"perf_tune: Polly enabled: {polly}")
     else:
         print("perf_tune: the compiler has no Polly: its loop optimisations left out")
-    # arch/arm64/Makefile: for the kernel and every module built against it
+    # arch/arm64/Makefile：作用于内核本体及所有针对其构建的模块
     edit("arch/arm64/Makefile", "CC_FLAGS_NO_FPU\t:= -mgeneral-regs-only\n",
          "CC_FLAGS_NO_FPU\t:= -mgeneral-regs-only\n# op13 perf: Oryon (tools/perf_tune.py)\n"
          f"KBUILD_CFLAGS += {tune}\n", done="# op13 perf: Oryon")
 
-    # -O3 on the hot paths (per object, or the whole directory)
+    # 对热路径启用 -O3（按单目标文件或整个目录）
     o3 = {
         "block": ["adios", "blk-cgroup"],
         "drivers/android": ["binder", "binder_alloc"],
@@ -137,7 +136,7 @@ def codegen():
         rel = f"{d}/Makefile"
         t = read(rel)
         if mark in t:
-            # Refresh only our generated flags when switching toolchains.
+            # 切换工具链时仅刷新本脚本生成的编译参数。
             if d in ("lib/zstd", "lib/crc", "lib/crypto"):
                 before, _, after = t.partition(mark)
                 updated, count = re.subn(r"^ccflags-y \+= " + re.escape(O3) + r".*$",
@@ -153,10 +152,10 @@ def codegen():
         if d in whole:
             lines.append(f"ccflags-y += {whole[d].strip()}")
         write(rel, t + ("" if t.endswith("\n") else "\n") + mark + "\n".join(lines) + "\n")
-    # lib/lz4 has its own -O3
+    # lib/lz4 自身已带有 -O3
     edit("lib/lz4/Makefile", "ccflags-y += -O3\n", f"ccflags-y += {O3}\n")
 
-    # 17 hot vendor modules at -O3 (Makefile.lib's c_flags, by module name)
+    # 17 个高频厂商模块启用 -O3（通过 Makefile.lib 的 c_flags 按模块名匹配）
     hot = ("sched_walt msm_kgsl msm_drm ipam oplus_bsp_hybridswap_zram qca_cld3_peach_v2 rmnet_core "
            "rmnet_perf rmnet_shs rmnet_offload gsim ipanetm oplus_bsp_synaptics_tcm2 oplus_locking_strategy "
            "oplus_binder_strategy sched_penalty qrtr")
@@ -165,27 +164,27 @@ def codegen():
          f"OP13_HOT_MODS := {hot}\n"
          f"c_flags += $(if $(and $(part-of-module),$(filter $(OP13_HOT_MODS),$(call name-fix-token,$(modname)))),{O3})\n",
          done="# op13 perf: hot vendor modules")
-    # inlining at -O3 grows some vendor functions' frames past 2 KB (camera_extension,
-    # qca_cld3_peach_v2): 3 KB for modules built outside the tree (16 KB stacks); the kernel's stays
+    # -O3 内联会使部分厂商模块函数栈帧超过 2 KB（camera_extension、qca_cld3_peach_v2）：
+    # 树外模块放宽至 3 KB（16 KB 内核栈）；内核本体保持原阈值
     edit("scripts/Makefile.extrawarn", "KBUILD_CFLAGS += -Wframe-larger-than=$(CONFIG_FRAME_WARN)\n",
          "KBUILD_CFLAGS += -Wframe-larger-than=$(CONFIG_FRAME_WARN)\n"
          "# op13 perf: external modules' frames (tools/perf_tune.py)\n"
          "ifneq ($(KBUILD_EXTMOD),)\nKBUILD_CFLAGS += -Wframe-larger-than=3072\nendif\n",
          done="# op13 perf: external modules' frames")
-    # no DWARF for external modules when nothing reads it (no MODVERSIONS, no module BTF): stripped anyway
+    # 无消费方（无 MODVERSIONS 且无模块 BTF）时不为外部模块生成 DWARF：最终也会被 strip
     edit("scripts/Makefile.debug", "KBUILD_CFLAGS\t+= $(DEBUG_CFLAGS)\n",
          "# op13 perf: no DWARF for external modules nothing reads it from (tools/perf_tune.py)\n"
          "ifneq ($(if $(KBUILD_EXTMOD),,1)$(CONFIG_MODVERSIONS)$(CONFIG_DEBUG_INFO_BTF_MODULES),)\n"
          "KBUILD_CFLAGS += $(DEBUG_CFLAGS)\nendif\n", done="# op13 perf: no DWARF")
-    # 16-byte function alignment (FUNCTION_ALIGNMENT 16, perf/gki.conf), assembly included
+    # 16 字节函数对齐（FUNCTION_ALIGNMENT 16，见 perf/gki.conf），含汇编实现
     edit("arch/arm64/Kconfig", "\tselect FUNCTION_ALIGNMENT_4B\n",
          "\tselect FUNCTION_ALIGNMENT_4B\n\tselect FUNCTION_ALIGNMENT_16B\t# op13 perf\n")
     edit("arch/arm64/lib/clear_page.S", "SYM_FUNC_START(__pi_clear_page)", "\t.p2align 4\nSYM_FUNC_START(__pi_clear_page)")
 
 
 def autofdo():
-    # AutoFDO (perf/kernel.afdo, scripts/build_gki.sh): no machine-function splitting -- LLVM 22 jumps
-    # into the split-off cold parts without a BTI landing pad
+    # AutoFDO（perf/kernel.afdo，scripts/build_gki.sh）：禁用机器函数拆分 —— LLVM 22 跳转到
+    # 拆分出的冷代码段时缺少 BTI landing pad
     for old in ("  CFLAGS_AUTOFDO_CLANG += -fsplit-machine-functions\n",
                 "  RUSTFLAGS_AUTOFDO_CLANG += -Cllvm-args=-split-machine-functions\n",
                 "  KBUILD_LDFLAGS += $(call ld-option,-plugin-opt=-function-splitting=all,-plugin-opt=-split-machine-functions)\n"):
@@ -213,8 +212,8 @@ def lz4():
          "asmlinkage int _lz4_decompress_asm(u8 **dst_ptr, u8 *dst_begin, u8 *dst_end,\n"
          "\t\t\t\t   const u8 **src_ptr, const u8 *src_end, bool dip);\n"
          "#endif\n", done="_lz4_decompress_asm(u8 **dst_ptr")
-    # the NEON path for whole blocks into a buffer apart from the input only: EROFS decompresses in
-    # place (input and output overlapping), and the assembly copies 63 bytes past its margin
+    # 仅在整块解压到与输入不重叠的独立缓冲区时走 NEON 路径：EROFS 会原地解压
+    # （输入输出重叠），且汇编实现会在边界外多拷贝 63 字节
     edit(rel, "\tif ((endOnInput) && unlikely(srcSize == 0))\n\t\treturn -1;\n",
          "\tif ((endOnInput) && unlikely(srcSize == 0))\n\t\treturn -1;\n"
          "\n#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON) && !defined(STATIC)\n"
@@ -240,8 +239,8 @@ def tunables():
     edit("fs/f2fs/gc.h", "#define DEF_GC_THREAD_URGENT_SLEEP_TIME\t500\t/* 500 ms */",
          "#define DEF_GC_THREAD_URGENT_SLEEP_TIME\t50\t/* 50 ms, op13 perf */")
     edit("fs/f2fs/segment.h", "#define DEF_MIN_FSYNC_BLOCKS\t8", "#define DEF_MIN_FSYNC_BLOCKS\t20\t/* op13 perf */")
-    # f2fs: background GC in its own thread merged with the foreground one; ATGC (age-threshold GC)
-    # on adaptive read-write mounts, cleared again when the mount asks for mode=lfs
+    # f2fs：合并独立后台 GC 线程与前台 GC；在自适应读写挂载上启用 ATGC（按年龄阈值 GC），
+    # 若挂载指定 mode=lfs 则重新关闭
     edit("fs/f2fs/super.c", "\tif (f2fs_sb_has_readonly(sbi))\n\t\tF2FS_OPTION(sbi).active_logs = NR_CURSEG_RO_TYPE;",
          "\tset_opt(sbi, GC_MERGE);\t/* op13 perf */\n"
          "\tif (f2fs_sb_has_readonly(sbi))\n\t\tF2FS_OPTION(sbi).active_logs = NR_CURSEG_RO_TYPE;")
@@ -258,7 +257,7 @@ def tunables():
          "\terr = f2fs_sanity_check_options(sbi, false);\n")
     for feat in ("NEXT_BUDDY", "LB_MIN"):
         edit("kernel/sched/features.h", f"SCHED_FEAT({feat}, false)", f"SCHED_FEAT({feat}, true)")
-    # SELinux's access vector cache: 512 slots -> 32768
+    # SELinux 访问向量缓存（AVC）：512 槽位 -> 32768
     t = read("security/selinux/avc.c")
     if not re.search(r"#define\s+AVC_CACHE_SLOTS\s+32768\b", t):
         for name in ("AVC_CACHE_SLOTS", "AVC_DEF_CACHE_THRESHOLD"):
@@ -266,24 +265,23 @@ def tunables():
             if k != 1:
                 sys.exit(f"perf_tune: security/selinux/avc.c: {name} found {k} times")
         write("security/selinux/avc.c", t)
-    # a CPU going offline: an IRQ that cannot move is not a warning on a phone
+    # CPU 下线时无法迁移的 IRQ 在手机场景下无需作为告警输出
     edit("kernel/irq/cpuhotplug.c", 'pr_warn_ratelimited("IRQ%u: set affinity failed(%d).\\n",',
          'pr_debug_ratelimited("IRQ%u: set affinity failed(%d).\\n",')
-    # GKI's selects of what perf/gki.conf switches off
+    # 为 perf/gki.conf 关闭的选项补充 GKI select 依赖条件
     edit("init/Kconfig.gki", "\tselect HMM_MIRROR if (DRM)\n", "\tselect HMM_MIRROR if (DRM && MMU_NOTIFIER)\n")
     edit("init/Kconfig.gki", "        select CAN_RX_OFFLOAD\n", "        select CAN_RX_OFFLOAD if (CAN_DEV && CAN_NETLINK)\n")
 
 
 def fault_retry():
-    """Barry Song's "mm: reduce mmap_lock contention and improve page fault performance" v2
-    (linux-mm, 2026-04-30, under review), patches 1, 2, 4 and 5 (3 only moves folio_lock_or_retry()),
-    as walunt236/op13_kernel_6.18 ported it to 6.18 (88113c8, on his phone from his run #56 on).
-    A fault under the per-VMA lock that drops it only to wait for I/O retries under the per-VMA lock
-    again (VM_FAULT_RETRY_VMA) instead of falling back to mmap_lock, and an uptodate folio whose lock
-    is busy (a concurrent PTE installation, brief) is waited for without dropping the lock. The
-    author's numbers, an app's warm start on an 8 GB phone: mmap_lock read acquisitions -71%, read
-    wait -96%, write wait -81%. VM_FAULT_RETRY_VMA takes the free 0x008000; arm64's check sits before
-    the vendor hook android_vh_arm64_do_page_fault_retry_vma_lock (no module here registers it)"""
+    """Barry Song 的 "mm: reduce mmap_lock contention and improve page fault performance" v2
+    （linux-mm，2026-04-30，评审中），取补丁 1、2、4、5（补丁 3 仅移动 folio_lock_or_retry()），
+    按 walunt236/op13_kernel_6.18 移植到 6.18 的方式应用（88113c8，自 #56 起实机运行）。
+    在 per-VMA 锁下发生缺页、仅因等待 I/O 而释放锁时，改为继续在 per-VMA 锁下重试
+    （VM_FAULT_RETRY_VMA）而非回退到 mmap_lock；对锁正被短暂占用的 uptodate folio
+    （并发安装 PTE）则不释放锁直接等待。作者在 8 GB 手机应用温启动测试中的实测数据：
+    mmap_lock 读获取 -71%，读等待 -96%，写等待 -81%。VM_FAULT_RETRY_VMA 使用空闲位 0x008000；
+    arm64 检查点位于厂商钩子 android_vh_arm64_do_page_fault_retry_vma_lock 之前（此处无模块注册该钩子）"""
     m = "\t/* op13 perf: retry under the per-VMA lock (tools/perf_tune.py) */\n"
     edit("include/linux/mm_types.h",
          "\tVM_FAULT_COMPLETED      = (__force vm_fault_t)0x004000,\n",
@@ -334,11 +332,11 @@ def fault_retry():
          "\treturn ret | (retry_by_vma_lock ? VM_FAULT_RETRY_VMA : 0);\n}\n")
 
 
-# ---- SLUB sheaves (walunt236, opt/common_fix.py) ----
-# 6.18 gives only vma and maple_node per-CPU sheaves; the busiest caches get them too (dentry, filp,
-# skbuff_head_cache, anon_vma and its chains, zsmalloc's handles, LSM file blobs, vmap_area, pid,
-# radix-tree nodes): batched frees and allocations past the slab freelists. A sheaf cache is never
-# merged, and slub_debug ignores the setting
+# ---- SLUB sheaves（walunt236，opt/common_fix.py）----
+# 6.18 默认仅为 vma 与 maple_node 启用每 CPU sheaves；此处扩展至最繁忙的缓存（dentry、filp、
+# skbuff_head_cache、anon_vma 及其 chain、zsmalloc 句柄、LSM 文件 blob、vmap_area、pid、
+# radix-tree 节点），以绕过 slab freelist 批量分配/释放。启用 sheaf 的缓存不会合并，
+# 且 slub_debug 会忽略该配置
 def sheaves():
     edit("fs/file_table.c",
          "\t\t.freeptr_offset = offsetof(struct file, f_freeptr),\n"
@@ -565,13 +563,12 @@ def sheaves():
          "\t\t\tSLAB_PANIC | SLAB_RECLAIM_ACCOUNT);\n")
 
 
-# ---- BBML2 (walunt236, opt/common_fix.py) ----
-# With rodata=full (Android's default) the linear map is 4 KB pages: TLB pressure on page cache, slab
-# and network buffers. On CPUs with BBML2 that never raise TLB conflict aborts, 6.18 maps it with
-# blocks and splits them in place when permissions change. Every one of the OnePlus 13's Oryon cores
-# reports ID_AA64MMFR2_EL1.BBM = 2; Qualcomm has not attested "no conflict aborts", so the list's
-# Oryon entry is walunt236's experiment (boot, loading ~600 modules, splits the map a lot: it
-# would show there)
+# ---- BBML2（walunt236，opt/common_fix.py）----
+# 在 rodata=full（Android 默认）下线性映射使用 4 KB 页，对 page cache、slab 与网络缓冲区造成
+# TLB 压力。在支持 BBML2 且永不触发 TLB 冲突异常的 CPU 上，6.18 会用大块映射并在权限变化时
+# 原地拆分。一加 13 所有 Oryon 核心均上报 ID_AA64MMFR2_EL1.BBM = 2；高通尚未正式声明
+# “无冲突异常”，因此列表中的 Oryon 条目属于 walunt236 的实验性配置（启动加载约 600 个模块会
+# 大量拆分映射，若有异常会立刻暴露）
 def bbml2():
     edit("arch/arm64/kernel/cpufeature.c",
          "\t\tMIDR_ALL_VERSIONS(MIDR_AMPERE1A),\n\t\t{}\n\t};\n\n\t/* Does our cpu guarantee to never raise TLB conflict aborts? */\n",
@@ -580,13 +577,12 @@ def bbml2():
          "\t\t{}\n\t};\n\n\t/* Does our cpu guarantee to never raise TLB conflict aborts? */\n")
 
 
-# ---- memcomp (walunt236's opt/memcomp; OP13_MEMCOMP=1, the workflow's memcomp input) ----
-# Reclaimed anonymous and shmem pages compressed into zsmalloc and mapped back through a swap entry
-# type of their own, with no block device: in place of zram (perf/memcomp/gki.conf turns zram off,
-# env.sh's mods_drop leaves out OnePlus' zram modules). nakixii's series ported to 6.18 with Android's
-# vendor hooks, a reclaim policy in place of OnePlus' zram_opt, a direct LZ4 path and cold-page LZ4HC
-# recompression. Experimental: off unless asked for. In walunt236's order: after the fault retry,
-# before the backports
+# ---- memcomp（walunt236 的 opt/memcomp；OP13_MEMCOMP=1，对应工作流 memcomp 输入）----
+# 将回收的匿名页与 shmem 页压缩进 zsmalloc，并通过专用 swap entry 类型映射回内存，无需块设备，
+# 用于替代 zram（perf/memcomp/gki.conf 会关闭 zram，env.sh 的 mods_drop 会剔除一加 zram 模块）。
+# 该系列移植自 nakixii 至 6.18，集成 Android 厂商钩子、替代一加 zram_opt 的回收策略、LZ4 直通路径
+# 与冷页 LZ4HC 重压缩。属实验性特性，默认关闭。遵循 walunt236 顺序：位于 fault_retry 之后、
+# backports 之前
 def memcomp():
     if os.environ.get("OP13_MEMCOMP", "0") != "1":
         return
@@ -599,11 +595,11 @@ def memcomp():
         write("mm/Makefile", t + ("" if t.endswith("\n") else "\n") + f"# op13 perf: memcomp -O3 (tools/perf_tune.py)\nCFLAGS_memcomp.o += {O3}\n")
 
 
-# ---- the bootloader's command-line overrides (walunt236, opt/common_fix.py, e12d862) ----
-# With CMDLINE_EXTEND the bootloader's arguments come after gki_defconfig's, and OnePlus' bring two that
-# undo the kernel's: nohugevmalloc (88 vmalloc areas of 2 MB or more, ~805 MB with f2fs' 52 MB segment
-# tables, back on 4 KB pages) and stack_depot_disable=off (gki_defconfig's =on turned back: a 16 MB
-# order-12 hash table taken from memblock at boot). The first is ignored, the second can only disable
+# ---- 引导程序命令行覆盖处理（walunt236，opt/common_fix.py，e12d862）----
+# 启用 CMDLINE_EXTEND 后 bootloader 参数会追加在 gki_defconfig 之后，而一加传入的两项参数会抵消
+# 内核配置：nohugevmalloc（使 88 个 >=2 MB、总计约 805 MB 含 f2fs 52 MB 段表的 vmalloc 区域退回
+# 4 KB 页）以及 stack_depot_disable=off（覆盖 gki_defconfig 的 =on，导致启动时从 memblock 划走
+# 16 MB order-12 哈希表）。此处忽略前者，后者仅允许置为禁用
 def bootloader_args():
     edit("mm/vmalloc.c",
          "static int __init set_nohugevmalloc(char *str)\n{\n\tvmap_allow_huge = false;\n\treturn 0;\n}\n",
@@ -619,20 +615,19 @@ def bootloader_args():
          "\tif (!ret && val)\n\t\tstack_depot_disabled = true;\n\treturn ret;\n}\n")
 
 
-# ---- hot text on a 2 MB boundary (walunt236, opt/common_fix.py, 63d87b8 then f622e2f) ----
-# AutoFDO puts hot functions in .text.hot; starting it on a 2 MB (PMD block) boundary keeps it out of
-# .text.unlikely's block, so the hot code sits in as few 2 MB iTLB blocks as it can. At most 2 MB of
-# padding in the Image (zeros: next to nothing compressed)
+# ---- 将热点代码段对齐到 2 MB 边界（walunt236，opt/common_fix.py，63d87b8 及 f622e2f）----
+# AutoFDO 会将热点函数放入 .text.hot；使其起始于 2 MB（PMD 块）边界可与 .text.unlikely 隔离开，
+# 让热点代码尽量集中在最少的 2 MB iTLB 块中。Image 最多增加 2 MB 全零填充（压缩后几乎不占体积）
 def hot_text():
     edit("include/asm-generic/vmlinux.lds.h",
          "\t\tTEXT_UNLIKELY\t\t\t\t\t\t\\\n\t\t. = ALIGN(PAGE_SIZE);\t\t\t\t\t\\\n\t\tTEXT_HOT\t\t\t\t\t\t\\\n",
          "\t\tTEXT_UNLIKELY\t\t\t\t\t\t\\\n\t\t. = ALIGN(SZ_2M);\t/* op13 perf: 2 MB, a PMD block (tools/perf_tune.py) */\t\\\n\t\tTEXT_HOT\t\t\t\t\t\t\\\n")
 
 
-# ---- binder's debug messages off the hot path (walunt236, opt/common_fix.py, 2959916) ----
-# binder_debug() is an out-of-line varargs function that binder_ioctl and binder_transaction call on
-# every transaction only for it to test the debug mask; the test moves to the call sites (a macro),
-# the message to a noinline slow path. binder_alloc_debug's test gets unlikely()
+# ---- 将 binder 调试输出移出热路径（walunt236，opt/common_fix.py，2959916）----
+# binder_debug() 是非内联变参函数，binder_ioctl 与 binder_transaction 每次事务都会调用它仅为了
+# 检查调试掩码；此处将掩码判断前移到调用点（宏），输出保留在 noinline 慢路径，并为
+# binder_alloc_debug 的判断加上 unlikely()
 def binder_debug():
     edit("drivers/android/binder.c",
          "static __printf(2, 3) void binder_debug(int mask, const char *format, ...)\n{\n",

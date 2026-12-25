@@ -1,12 +1,11 @@
 #!/bin/bash
-# build_tp.sh [name ...]: Qualcomm's techpack driver repos (secure world, synx, fences, MMRM, DSP,
-# display, GPU, video ...) built for sun as external modules against out/gki and the SoC build, in
-# dependency order, each one's Module.symvers handed to the ones after it. Adapted from the
-# reference's k618_tp.sh (kalama) to sun.
+# build_tp.sh [name ...]: 为 sun 平台构建 Qualcomm techpack 驱动仓库（secure world、synx、
+# fences、MMRM、DSP、显示、GPU、视频等），以 out/gki 和 SoC 构建产物为基底，按依赖顺序逐一作为
+# 树外模块编译，并将各仓库的 Module.symvers 传递给后续仓库。改写自参考移植的 k618_tp.sh（kalama）。
 #
-# Sources: OnePlus' SM8850 release (src/mods8850), copied fresh into src/vendor/qcom/opensource on
-# every run and fixed there (the reference's generic 6.12 -> 6.18 fixes, scripts/tp_fix.py, and its
-# API sweeps, k618_fix618.py). Modules collected in out/tpmods, a log per repo in out/tp-log.
+# 源码来源：OnePlus SM8850 开源包（src/mods8850），每次运行都会全新同步到 src/vendor/qcom/opensource
+# 并应用修复（参考移植的通用 6.12 -> 6.18 修复、scripts/tp_fix.py 及 API 批量迁移脚本 k618_fix618.py）。
+# 构建产物汇总至 out/tpmods，各仓库构建日志位于 out/tp-log。
 set -e
 . "$(dirname "$0")/env.sh"
 TP=$ROOT/src/vendor/qcom/opensource
@@ -20,9 +19,9 @@ mkdir -p "$TP" "$OUTM" "$LOG"
 for t in $REPOS_ALL; do
 	rsync -a --delete "$SRC/$t/" "$TP/$t/"
 done
-# Nine trace headers reach a neighbour repo as ../../../../vendor/qcom/opensource/... from the
-# kernel's include/trace (Qualcomm's layout: kernel_platform/common next to vendor/). Here the
-# kernel is src/common, so the techpacks are one level less up: src/vendor/qcom/opensource.
+# 有 9 个 trace 头文件按 Qualcomm 目录布局（kernel_platform/common 与 vendor/ 并列）从内核
+# include/trace 以 ../../../../vendor/qcom/opensource/... 引用相邻仓库。本仓库内核位于 src/common，
+# 因此 techpack 目录少向上一级，即 src/vendor/qcom/opensource。
 grep -rlZ '\.\./\.\./\.\./\.\./vendor/qcom/opensource' "$TP" | xargs -0 -r \
 	sed -i 's#\.\./\.\./\.\./\.\./vendor/qcom/opensource#../../../vendor/qcom/opensource#g'
 python3 -I "$ROOT/scripts/tp_fix.py" "$REF" "$TP"
@@ -31,15 +30,14 @@ for d in "$TP"/*; do
 	python3 -I "$REF/k618_fix618.py" "$d" | grep -v 'k618_fix618: 0 files changed' | sed "s|^|$(basename "$d"): |" || true
 done
 
-# KGSL takes its chipset options from Kleaf (config/sun_perf_gpuconf); for `make M=` they become
-# make variables and, for the C code, a forced-include header
+# KGSL 在 Kleaf 中通过 config/sun_perf_gpuconf 获取芯片平台选项；在 `make M=` 模式下
+# 将其转换为 make 变量，并生成强制包含的 C 头文件
 GPUCONF=$TP/graphics-kernel/config/sun_perf_gpuconf
-# ... less those the OnePlus 13's own sun_perf_gpuconf turns off ("# CONFIG_X=y" there): its KGSL
-# allocates from KGSL's page pools, not through shmem (QCOM_KGSL_USE_SHMEM, and PROCESS_RECLAIM on
-# top of it). Through shmem every GPU buffer is a shmem file's pages, charged to the allocating
-# app's memory cgroup and the shmem accounting: ColorOS' per-app limits refused the large ones
-# ("kgsl_sharedmem_alloc() failed" for 6-18 MB Vulkan images: black screenshots, Telegram's and
-# the AOD's artifacts on ColorOS 17)
+# ……同时排除 OnePlus 13 自有 sun_perf_gpuconf 中关闭的选项（以 "# CONFIG_X=y" 标出）：
+# OnePlus 13 的 KGSL 从自身页池分配内存而非走 shmem（QCOM_KGSL_USE_SHMEM 及依赖它的 PROCESS_RECLAIM）。
+# 若走 shmem，每个 GPU 缓冲区都会计入应用内存 cgroup 与 shmem 统计，ColorOS 的单应用上限会拒绝
+# 大缓冲区（6–18 MB Vulkan 图像报 "kgsl_sharedmem_alloc() failed"，导致 ColorOS 17 黑屏截图及
+# Telegram/AOD 花屏）
 OP13GPU=$ROOT/src/mods8750/vendor/qcom/opensource/graphics-kernel/config/sun_perf_gpuconf
 GPUOFF=$(sed -n -E 's/^#[[:space:]]*(CONFIG_[A-Z0-9_]+)=y.*/\1/p' "$OP13GPU" 2>/dev/null | tr '\n' ' ')
 gpuconf() {
@@ -60,7 +58,7 @@ GPUVARS=$(gpuconf | grep -v '"' | tr '\n' ' ')
 	done
 } > "$TP/graphics-kernel/gki_sun_gpuconf.h"
 
-# headers the multimedia repos take from one another (Kleaf passes them as exported includes)
+# 多媒体仓库之间互相引用的头文件目录（Kleaf 以 exported includes 传入）
 MMINC="%T/synx-kernel/msm/synx %T/synx-kernel/include %T/synx-kernel/include/uapi
        %T/synx-kernel/include/uapi/synx/media %T/mm-drivers/hw_fence/include
        %T/mm-drivers/hfi_core/inc %T/mm-drivers/msm_ext_display/include
@@ -68,7 +66,7 @@ MMINC="%T/synx-kernel/msm/synx %T/synx-kernel/include %T/synx-kernel/include/uap
        %T/securemsm-kernel %T/securemsm-kernel/include %T/securemsm-kernel/include/linux
        %T/dsp-kernel/include"
 
-# name | directory (M=) | make variables | extra include dirs | extra flags
+# 名称 | 目录 (M=) | make 变量 | 额外头文件目录 | 额外编译参数
 REPOS=(
 	"securemsm|securemsm-kernel|SSG_MODULE_ROOT=%D CONFIG_DISABLE_TEST_MODULES=y|%T/securemsm-kernel/include %T/securemsm-kernel/include/linux|"
 	"synx|synx-kernel|SYNX_ROOT=%D|"
@@ -80,11 +78,11 @@ REPOS=(
 	"hfi_core|mm-drivers/hfi_core|MSM_HFI_CORE_ROOT=%P/|%M|"
 	"display|display-drivers|DISPLAY_ROOT=%D CONFIG_DRM_MSM=m|%M|-include %T/k618_oplus_stub.h"
 	"graphics|graphics-kernel|KGSL_PATH=%D $GPUVARS CONFIG_ARM_SMMU=y|%M %C/drivers/devfreq|-include %T/graphics-kernel/gki_sun_gpuconf.h -DCONFIG_ARM_SMMU=1"
-	# video: this release has no sun platform sources (driver/platform/sun) -- they are in the
-	# OnePlus 13's own 6.6 tree; left out until they are brought over (not needed to boot)
+	# video：当前开源包缺少 sun 平台源码（driver/platform/sun，位于 OnePlus 13 的 6.6 代码树中），
+	# 暂不在此构建（非启动必需）
 )
 
-# The vendor configuration as the techpacks see it (env.sh)
+# 供 techpack 使用的 vendor 配置头文件（定义见 env.sh）
 TPCONF=$ROOT/out/tp-autoconf.h
 soc_autoconf "$TPCONF" techpacks
 
@@ -105,8 +103,8 @@ for entry in "${REPOS[@]}"; do
 	EI=; for i in $incs; do EI="$EI -I$i"; done
 	start=$(date +%s)
 	set +e
-	# CONFIG_ARCH_SUN: the chipset each Kbuild keys its configuration off. NOSTDINC_FLAGS puts the
-	# SoC tree's headers before the kernel's own, as the SoC build itself does
+	# CONFIG_ARCH_SUN：各 Kbuild 选择平台配置的开关。NOSTDINC_FLAGS 将 SoC 代码树头文件置于
+	# 内核自身头文件之前，与 SoC 构建保持一致
 	# shellcheck disable=SC2086
 	"${KMAKE[@]}" M="$D" modules -k -j"$J" KERNEL_SRC="$C" KERNEL_ROOT="$C" \
 		CONFIG_ARCH_SUN=y KBUILD_EXTRA_SYMBOLS="$SYMS" \

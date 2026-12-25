@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the prepared Erhai UART quirk and ACK argument parser with simulated OF nodes."""
+"""使用模拟 OF 节点测试已就绪的 Erhai UART 兼容补丁与 ACK 参数解析器。"""
 from pathlib import Path
 import subprocess
 import tempfile

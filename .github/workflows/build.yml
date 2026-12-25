@@ -1,44 +1,36 @@
-name: build
+name: 构建内核
 
 on:
   workflow_dispatch:
     inputs:
-      gki_abi:
-        description: Strict Google Android 17 GKI 6.18 ABI alignment (android17-6.18-kg6; implies memcg_v2, keeps ABI-safe perf opts)
-        type: boolean
-        default: false
-      memcg_v2:
-        description: Google GKI 6.18 memcg v2 mode (CONFIG_MEMCG_V1=n, HybridSwap v2, ColorOS 16 boot-only v2 compat; experimental)
-        type: boolean
-        default: false
       hmbird:
-        description: Fengchi Gaming Kernel / HMBird II (sched_ext driver, kernel hooks and SELinux rules)
+        description: 启用风驰游戏内核 / HMBird II（关闭后为纯 WALT，两者均保持 Google GKI 6.18 ABI 兼容）
         type: boolean
         default: true
       perf:
-        description: Performance tuning (perf/, tools/perf_tune.py; from walunt236/op13_kernel_6.18)
+        description: 启用 ABI 安全性能调优（perf/gki.conf、BBRv3、ADIOS、AutoFDO 与上游回移补丁）
         type: boolean
         default: true
       memcomp:
-        description: memcomp in place of zram (perf/memcomp, from walunt236; experimental, needs perf)
+        description: 使用 memcomp 替代 zram（perf/memcomp；实验性，依赖 perf）
         type: boolean
         default: false
       kname:
-        description: Custom kernel release suffix (OP13_KNAME; empty = -Gold_bug, or -android17-6-Gold_bug with gki_abi)
+        description: 自定义内核版本后缀（OP13_KNAME；留空默认 -android17-6-Gold_bug）
         type: string
         default: ''
       ksu_lkm:
-        description: KernelSU LKM variant to build alongside boot-full.img (choose none to skip)
+        description: 可选本地编译 KernelSU LKM（默认 none；官方 android17-6.18-kg6 .ko 可直接加载）
         type: choice
-        default: all
+        default: none
         options:
+          - none
           - all
           - kowsu
           - kernelsu
           - bakasu
-          - none
       logger:
-        description: Bring-up logger (RAM log, boot deadline, held restarts; tools/prep_common.sh)
+        description: 启用启动排障日志（早期 ramoops、锁头日志、超时 dump、拦截自动重启；tools/prep_logger.sh）
         type: boolean
         default: false
 
@@ -55,25 +47,22 @@ jobs:
       CCACHE_MAXSIZE: 9G
       CCACHE_COMPRESS: 'true'
       OP13_LOGGER: ${{ inputs.logger && '1' || '0' }}
+      OP13_HMBIRD: ${{ inputs.hmbird && '1' || '0' }}
       OP13_PERF: ${{ inputs.perf && '1' || '0' }}
       OP13_MEMCOMP: ${{ inputs.memcomp && '1' || '0' }}
-      OP13_HMBIRD: ${{ inputs.hmbird && '1' || '0' }}
-      OP13_GKI_ABI: ${{ inputs.gki_abi && '1' || '0' }}
-      OP13_MEMCG_V2: ${{ (inputs.memcg_v2 || inputs.gki_abi) && '1' || '0' }}
       OP13_KNAME: ${{ inputs.kname }}
+      OP13_KSU_LKM: ${{ inputs.ksu_lkm || 'none' }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Free disk space
+      - name: 清理宿主机磁盘空间
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
             /usr/local/share/boost /usr/share/swift /usr/local/.ghcup
           sudo docker image prune -af > /dev/null || true
           df -h /
 
-      # 32 GB of swap on /mnt (never less than 16): the runner has 16 GB, and lost communication when
-      # a link ran out of it (ThinLTO, test-79)
-      - name: Swap
+      - name: 配置构建 Swap 交换空间
         run: |
           sudo swapoff -a || true
           avail=$(df --output=avail -BG /mnt | tail -1 | tr -dc 0-9)
@@ -83,58 +72,48 @@ jobs:
           sudo mkswap -q /mnt/op13.swap && sudo swapon /mnt/op13.swap
           free -h; df -h /mnt
 
-      - name: Restore host tools (pahole, bindgen)
+      - name: 恢复宿主机工具缓存（pahole、bindgen）
         uses: actions/cache@v4
         with:
           path: ~/host-tools
           key: host-tools-pahole1.30-bindgen0.72.1-noble
 
-      - name: Host packages
+      - name: 安装构建工具链与依赖
         run: |
-          # LLVM 22 from apt.llvm.org: the major Android built android17-6.18 with (its pinned
-          # clang-r584948c is 22.0.1; the LTS branch moved to r596125, build.config.constants -- the
-          # kernel builds with either, and every module is ours); Ubuntu 24.04 only has up to 19, and
-          # googlesource serves the r584948c archive too slowly for every run (a54c64a)
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
           echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list > /dev/null
           sudo apt-get update -qq
           sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev libdw-dev zlib1g-dev cmake cpio lz4 zstd \
             ccache kmod python3 clang-22 lld-22 llvm-22 zip unzip qemu-user-static
           /usr/lib/llvm-22/bin/clang --version | head -1
-          # pahole (the kernel's BTF): Ubuntu 24.04's 1.25 stops at 4096 per-CPU variables and writes
-          # BTF 6.18's resolve_btfids refuses ("load BTF from vmlinux.unstripped: Invalid argument",
-          # run 45375007648); 1.30 from its release tag
-          # (pahole and bindgen are kept in ~/host-tools between runs: built once, not every time)
           T=$HOME/host-tools
           bash scripts/install_pahole.sh "$T"
           echo "$T/bin" >> "$GITHUB_PATH"
           export PATH=$T/bin:$PATH
           pahole --version
-          # Rust (CONFIG_RUST, as gki_defconfig: Android's ashmem is a Rust driver in 6.18, and the
-          # Rust binder module): rustc 1.91.1 as build.config.constants pins (RUSTC_VERSION), with
-          # the standard library's source, and bindgen on clang 22's libclang
           rustup toolchain install 1.91.1 --profile minimal --component rust-src --component rustfmt > /dev/null
           rustup default 1.91.1
-          # bindgen 0.71+ (6.18's rust/bindgen_parameters uses --with-attribute-custom-enum; Ubuntu's
-          # 0.66.1 refused it, run 45406978150)
           [ -x "$T/bin/bindgen" ] || cargo install -q bindgen-cli --version 0.72.1 --locked --root "$T"
           echo "LIBCLANG_PATH=/usr/lib/llvm-22/lib" >> "$GITHUB_ENV"
           rustc --version; bindgen --version
 
-      - name: Sources
+      - name: 拉取内核与驱动源码
         run: bash scripts/fetch.sh
 
-      - name: Restore ccache
+      - name: 恢复 ccache 编译缓存
         uses: actions/cache/restore@v4
         with:
           path: .ccache
           key: ccache-${{ github.run_id }}
           restore-keys: ccache-
 
-      - name: Build GKI kernel
+      - name: 编译 GKI 6.18 内核
         run: bash scripts/build_gki.sh
 
-      - name: Upload GKI configuration and symbol versions
+      - name: 校验 Google GKI 6.18 ABI 一致性
+        run: python3 tools/check_gki_abi.py --compare-configs
+
+      - name: 上传 GKI 配置与符号表
         uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -146,51 +125,44 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-      - name: Build SoC modules (sun)
+      - name: 编译 SoC 驱动模块（sun）
         id: soc
         continue-on-error: true
         run: bash scripts/build_soc.sh
 
-      - name: Build techpack modules (sun)
+      - name: 编译高通 Techpack 驱动模块
         id: tp
         continue-on-error: true
         run: bash scripts/build_tp.sh
 
-      - name: Build OnePlus boot modules
+      - name: 编译一加引导模块
         id: oplus
         continue-on-error: true
         run: bash scripts/build_oplus.sh
 
-      - name: Build OnePlus extra modules (touch)
+      - name: 编译一加扩展模块（触控等）
         id: extra
         continue-on-error: true
         run: bash scripts/build_extra.sh
 
-      # (WALT too: scripts/build_walt.sh, run by build_vendor.sh between OnePlus' modules it needs and
-      # those that need it)
-      - name: Build every other OnePlus driver (from OnePlus' Bazel definitions) and WALT
+      - name: 编译一加厂商驱动与 WALT/HMBird II
         id: vendor
         continue-on-error: true
         run: bash scripts/build_vendor.sh
 
-      # msm_drm from the OnePlus 13's own display sources with OnePlus' display extension: it links
-      # against OnePlus' modules, so after them; build_tp.sh's OnePlus 15 one stays if it fails
-      - name: Display driver (the OnePlus 13's, with OnePlus' extension)
+      - name: 编译一加显示驱动（含显示扩展）
         id: display
         continue-on-error: true
         run: bash scripts/build_display.sh
 
-      # saved before the boot image: a runner lost in its relink (ThinLTO, test-79) took every
-      # compile of the run with it
-      - name: Save ccache
+      - name: 保存 ccache 编译缓存
         if: always()
         uses: actions/cache/save@v4
         with:
           path: .ccache
           key: ccache-${{ github.run_id }}
 
-      # memory printed every two minutes, so a lost runner's log still says whether it was memory
-      - name: Boot image
+      - name: 打包 boot-full.img 启动镜像
         id: bootimg
         continue-on-error: true
         run: |
@@ -199,17 +171,13 @@ jobs:
           trap "kill $! 2>/dev/null" EXIT
           bash scripts/build_bootimg.sh
 
-      - name: Build KernelSU LKMs (KowSU / Official / BakaSU)
+      - name: 编译 KernelSU LKM（可选）
         id: ksu_lkm
         if: inputs.ksu_lkm != 'none'
         continue-on-error: true
-        run: bash scripts/build_ksu_lkm.sh "${{ inputs.ksu_lkm || 'all' }}"
+        run: bash scripts/build_ksu_lkm.sh "${{ inputs.ksu_lkm }}"
 
-      # the AnyKernel3 zip (scripts/build_ak3.sh: boot-full's kernel into the tablet's own boot, so its AVB
-      # footer and patch level stay the ROM's), then flashed onto fake boot partitions with its own
-      # AnyKernel3 steps (scripts/test_ak3.sh): a stock-like boot and boot-full itself. The zip's tools are
-      # arm64 and run under qemu-user on the runner
-      - name: AnyKernel3 zip
+      - name: 打包并测试 AnyKernel3 卡刷包
         id: ak3
         if: steps.bootimg.outcome == 'success'
         continue-on-error: true
@@ -220,7 +188,7 @@ jobs:
           bash scripts/test_ak3.sh out/boot/AnyKernel3-pad2p.zip
           bash scripts/test_ak3.sh out/boot/AnyKernel3-pad2p.zip out/boot/boot-full.img
 
-      - name: Collect
+      - name: 归集产物与日志
         if: always()
         run: |
           ccache -s || true
@@ -253,20 +221,19 @@ jobs:
             out/gki/.config > dist/logs/toolchain.txt || true
           cp out/*.log out/*.txt dist/logs/ 2>/dev/null || true
           cp out/soc-kconfig/.config dist/logs/soc.config 2>/dev/null || true
-          # Keep local backups and unrelated device logs out of artifacts.
-          for image in boot-full.img boot.img diag-nolayer.img AnyKernel3-pad2p.zip; do
+          for image in boot-full.img AnyKernel3-pad2p.zip; do
             if [ -f "out/boot/$image" ]; then cp "out/boot/$image" dist/; fi
           done
           cp out/ksu-lkm/*.ko out/ksu-lkm/ksu-revisions.txt dist/ 2>/dev/null || true
           cp src/pins.lock dist/logs/ 2>/dev/null || true
-          cp out/boot/{boot-full.img.avb.txt,boot.img.avb.txt,crc.txt,first-stage-missing.txt,second-stage-missing.txt,vendor-dropped.txt,relink.log,depmod.err} dist/logs/ 2>/dev/null || true
+          cp out/boot/{boot-full.img.avb.txt,crc.txt,vendor-dropped.txt,relink.log,depmod.err} dist/logs/ 2>/dev/null || true
           (cd dist && find . -maxdepth 1 -type f \( -name '*.img' -o -name '*.zip' -o -name '*.ko' \) -print0 \
             | sort -z | xargs -0 -r sha256sum > SHA256SUMS)
           cp -r out/boot/stage/rd/lib/modules dist/layer-modules 2>/dev/null && rm -f dist/layer-modules/*.ko || true
           echo "soc modules: $(ls dist/soc/*.ko 2>/dev/null | wc -l), techpack modules: $(ls dist/tp/*.ko 2>/dev/null | wc -l)"
           du -sh dist/*
 
-      - name: Upload boot-full.img, AnyKernel3 and KernelSU LKMs
+      - name: 上传 boot-full.img 与 AnyKernel3 产物
         uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -279,19 +246,15 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-      - uses: actions/upload-artifact@v4
+      - name: 上传完整构建归档
+        uses: actions/upload-artifact@v4
         if: always()
         with:
           name: op13-618-${{ github.run_number }}
           path: dist/
           retention-days: 14
 
-      # The build steps above go on after a failure (continue-on-error), so the rest still builds and
-      # the logs are uploaded -- which alone marks the run green whatever failed (run 46434057203:
-      # no SoC module and no image, "success"). The run fails here if any of them failed, or if
-      # there is no boot-full.img. (A good build has no failed step: modules that do not build are
-      # dropped inside the steps.)
-      - name: Result
+      - name: 汇总校验构建结果
         if: always()
         run: |
           fail=
@@ -301,7 +264,7 @@ jobs:
               "boot image=${{ steps.bootimg.outcome }}" "AnyKernel3=${{ steps.ak3.outcome }}"; do
             [ "${s#*=}" = success ] || { echo "::error::${s%%=*}: ${s#*=}"; fail=1; }
           done
-          ksu_lkm="${{ inputs.ksu_lkm || 'all' }}"
+          ksu_lkm="${{ inputs.ksu_lkm || 'none' }}"
           if [ "$ksu_lkm" != none ]; then
             [ "${{ steps.ksu_lkm.outcome }}" = success ] || { echo "::error::KernelSU LKM: ${{ steps.ksu_lkm.outcome }}"; fail=1; }
           fi
@@ -319,22 +282,19 @@ jobs:
             [ -f "dist/$ko" ] || { echo "::error::no $ko"; fail=1; }
           done
           if [ "$OP13_HMBIRD" = 1 ]; then
-            # Do not publish a green build if HMBird fell back to the stock stub or failed CRC checks.
-            [ -s out/waltmods/oplus_bsp_sched_ext.ko ] && [ -s out/boot/stage/rd-full/lib/modules/oplus_bsp_sched_ext.ko ] \
+            [ -s out/waltmods/oplus_bsp_sched_ext.ko ] && [ -s out/boot/stage/rd/lib/modules/oplus_bsp_sched_ext.ko ] \
               || { echo "::error::HMBird II missing from boot-full"; fail=1; }
           else
-            # With OP13_HMBIRD=0, no HMBird/sched_ext driver, config or kernel symbols may remain.
-            for p in out/waltmods/oplus_bsp_sched_ext.ko out/vendormods/oplus_bsp_sched_ext.ko out/boot/stage/rd-full/lib/modules/oplus_bsp_sched_ext.ko; do
+            for p in out/waltmods/oplus_bsp_sched_ext.ko out/vendormods/oplus_bsp_sched_ext.ko out/boot/stage/rd/lib/modules/oplus_bsp_sched_ext.ko; do
               [ ! -e "$p" ] || { echo "::error::OP13_HMBIRD=0 but $p exists"; fail=1; }
             done
-            ! grep -q '^CONFIG_SCHED_CLASS_EXT=y' out/boot/full/kernel.config \
-              || { echo "::error::OP13_HMBIRD=0 but CONFIG_SCHED_CLASS_EXT=y"; fail=1; }
-            ! awk '$3 == "ext_sched_class" || $3 == "scx_bpf_dispatch" || $3 == "scx_bpf_consume" { found = 1 } END { exit !found }' out/gki/System.map \
-              || { echo "::error::OP13_HMBIRD=0 but vmlinux still has sched_ext/HMBird symbols"; fail=1; }
+            grep -q '^CONFIG_SCHED_CLASS_EXT=y' out/boot/full/kernel.config \
+              || { echo "::error::OP13_HMBIRD=0 must keep CONFIG_SCHED_CLASS_EXT=y for GKI ABI"; fail=1; }
+            ! awk '$3 == "scx_bpf_dispatch" || $3 == "scx_bpf_consume" { found = 1 } END { exit !found }' out/gki/System.map \
+              || { echo "::error::OP13_HMBIRD=0 but vmlinux still has HMBird kfunc aliases"; fail=1; }
             ! grep -aFq "SELinux: k618 applied HMBird II compatibility rules" out/gki/arch/arm64/boot/Image \
               || { echo "::error::OP13_HMBIRD=0 but Image still has HMBird SELinux rules"; fail=1; }
           fi
-          # no OnePlus driver silently from the OnePlus 15 tree unless reviewed (scripts/check_op15_fallback.sh)
           bash scripts/check_op15_fallback.sh || fail=1
-          [ -z "$fail" ] && echo "every step built; boot-full.img, AnyKernel3 and KernelSU LKMs are there"
+          [ -z "$fail" ] && echo "every step built; boot-full.img and AnyKernel3 are ready"
           [ -z "$fail" ]

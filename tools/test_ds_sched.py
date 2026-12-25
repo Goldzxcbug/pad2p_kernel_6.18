@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile the DS patch's policy code on the host. Locks and clocks are simulated."""
+"""在宿主机上编译测试 DS 补丁的调度策略代码（锁与时钟均通过桩函数模拟）。"""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -928,7 +928,7 @@ def main():
     assert "ds_cls >= DS_SCHED_ACTIVE" in walt
     assert "ds_sched_allow_preempt(p, c))" in walt
     assert "fbt_env.fastpath = DS_IDLE_PRIME_FASTPATH" in walt
-    # A closing brace can match an unchanged line of unified diff context.
+    # 闭合花括号可能命中 unified diff 中的未修改上下文行。
     cfs = added_file(walt, "walt_cfs.c", context=True)
     search = cfs.split("static int ds_idle_prime(", 1)[1].split("\n}", 1)[0]
     idle = "static int ds_idle_prime(" + search + "\n}\n"

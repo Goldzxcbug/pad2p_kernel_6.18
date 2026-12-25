@@ -1,49 +1,43 @@
 #!/usr/bin/env python3
-"""walt_fix.py <dir>: 6.12 -> 6.18 fixes for WALT (the SM8850 SoC repo's kernel/sched/walt, a copy
-under out/walt, after the reference's k618_fix618.py and scripts/vendor_fix618.py). Idempotent: an
-edit whose new text is there already (a removal: whose old text is gone) is skipped; otherwise old
-text that is missing is an error."""
+"""walt_fix.py <dir>：WALT（SM8850 SoC 仓库的 kernel/sched/walt，复制到 out/walt 并已执行参考仓
+k618_fix618.py 与 scripts/vendor_fix618.py 后）的 6.12 -> 6.18 修复。具备幂等性：新文本已存在
+（或删除项的旧文本已消失）则跳过；否则找不到旧文本即报错。"""
 
 import os
 import sys
 
-# (file, old, new)
+# (文件, 旧文本, 新文本)
 EDITS = [
-    # 6.18's pick_task() takes the rq_flags (a class may drop the rq lock with them: sched_ext's
-    # balance): migrate_tasks() holds the ones its caller pinned
+    # 6.18 中 pick_task() 接收 rq_flags（调度类可能借此临时释放 rq 锁，如 sched_ext 的 balance）：
+    # migrate_tasks() 持有调用方 pin 住的 rf
     ("walt_halt.c",
      "\t\tnext = pick_task(rq);\n",
      "\t\tnext = pick_task(rq, rf);\t/* op13: 6.18 (scripts/walt_fix.py) */\n"),
-    # 6.16 removed CONFIG_SCHED_DEBUG and made the rq clock checks unconditional: orf has to carry
-    # RQCF_UPDATED always, or a second migration after switching back to the dying rq trips
-    # assert_clock_updated() in dequeue_task() (WARN at sched.h:1726, test-70's dmesg)
+    # 6.16 移除 CONFIG_SCHED_DEBUG 并使 rq 时钟检查无条件生效：orf 必须始终携带 RQCF_UPDATED，
+    # 否则切回即将下线的 rq 做二次迁移会在 dequeue_task() 触发 assert_clock_updated()（sched.h:1726 WARN，test-70）
     ("walt_halt.c",
      "#ifdef CONFIG_SCHED_DEBUG\n\t/* note the clock update in orf */\n"
      "\torf.clock_update_flags |= RQCF_UPDATED;\n#endif\n",
      "\t/* note the clock update in orf: 6.16+ always (scripts/walt_fix.py) */\n"
      "\torf.clock_update_flags |= RQCF_UPDATED;\n"),
-    # 6.18's struct binder_transaction has no need_reply: a transaction that waits for a reply is one
-    # that is neither one-way nor itself a reply
+    # 6.18 的 struct binder_transaction 移除 need_reply：等待回复的事务即既非单向也非回复本身
     ("walt_cfs.c",
      "bndrtrans && bndrtrans->need_reply && ",
      "bndrtrans && !bndrtrans->is_async && !bndrtrans->is_reply && "),
-    # android_vh_binder_restore_priority passes the transaction alone, from the thread whose priority
-    # is restored (6.12 passed that thread, always `current` there)
+    # android_vh_binder_restore_priority 现仅传事务本身，由待恢复优先级的线程调用（6.12 曾显式传入该线程，恒为 current）
     ("walt_cfs.c",
      "static void binder_restore_priority_hook(void *data,\n"
      "\t\t\t\tstruct binder_transaction *bndrtrans, struct task_struct *task)\n{\n",
      "static void binder_restore_priority_hook(void *data,\n"
      "\t\t\t\tstruct binder_transaction *bndrtrans)\n{\n"
      "\tstruct task_struct *task = current;\t/* op13: 6.18 (scripts/walt_fix.py) */\n"),
-    # kernel/sched/sched.h declares set_next_entity() (6.18 added `first`); WALT's own stale
-    # declaration of it goes -- WALT never calls it
+    # kernel/sched/sched.h 已声明 set_next_entity()（6.18 新增 first 参数）；删去 WALT 自身未使用的陈旧声明
     ("walt_cfs.c",
      "extern void set_next_entity(struct cfs_rq *cfs_rq, struct sched_entity *se);\n",
      ""),
-    # OnePlus' CPU close loop (oplus_bsp_close_loop) steers the governor's utilization through two
-    # callbacks it registers with WALT and asks WALT for a frequency update: this tree calls the first
-    # callback but defines neither, nor the functions close_loop calls -- the OnePlus 13's own WALT
-    # (its 6.6 vendor kernel's kernel/sched/walt) has all of it, taken from there
+    # 一加 CPU 闭环模块（oplus_bsp_close_loop）通过向 WALT 注册的两个回调调控 governor 利用率，
+    # 并请求 WALT 触发调频：本源码树仅调用了第一个回调但两处均未定义，也缺少供 close_loop 调用的函数——
+    # 完整移植自 OnePlus 13 自带 WALT（6.6 厂商内核 kernel/sched/walt）
     ("walt.h",
      "#if IS_ENABLED(CONFIG_OPLUS_FEATURE_FRAME_BOOST)\n#include <frame_boost/frame_group.h>\n#endif\n",
      "#if IS_ENABLED(CONFIG_OPLUS_FEATURE_FRAME_BOOST)\n#include <frame_boost/frame_group.h>\n#endif\n\n"
@@ -105,8 +99,8 @@ EDITS = [
      "\tboost_util = walt_cl_boost_util(wg_cpu->cpu, boost_util, wg_cpu->walt_load.ed_active);\n"
      "#endif\n\n"
      "\tif (boost_util && boost_util >= *cur_util) {\n"),
-    # OnePlus' core_ctl.c omitted the return statement in the !CONFIG_OPLUS_FEATURE_SCHED_EXT
-    # branch of apply_limits(), causing `if (!cluster->enable)` to guard the following pipeline check.
+    # 一加 core_ctl.c 在 apply_limits() 的 !CONFIG_OPLUS_FEATURE_SCHED_EXT 分支遗漏了 return 语句，
+    # 导致 `if (!cluster->enable)` 意外吞掉了后续的 pipeline 检查。
     ("core_ctl.c",
      "#if (!IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_EXT))\n"
      "\tif (!cluster->enable)\n"
@@ -123,9 +117,9 @@ EDITS = [
      "#endif\n"),
 ]
 
-# sched_ext (HMBird II): reset WALT enqueue/dequeue tracking when a task enters SCX, and do not
-# panic on prev_on_rq / prev_on_rq_cpu mismatch while SCX is enabling/disabling (WALT already
-# handles double_enqueue / double_dequeue accounting cleanly). Applied only when OP13_HMBIRD=1.
+# sched_ext（HMBird II）：任务进入 SCX 时重置 WALT 的入队/出队状态，并在 SCX 启停切换期间不对
+# prev_on_rq / prev_on_rq_cpu 不一致触发 panic（WALT 本身已妥善处理 double_enqueue / double_dequeue
+# 记账）。仅在 OP13_HMBIRD=1 时应用。
 HMBIRD_EDITS = [
     ("walt.c",
      "\tmemset(wts->prev_window_cpu, 0, sizeof(u32) * WALT_NR_CPUS);\n"
@@ -198,7 +192,7 @@ def main(argv):
         if new and new in text:
             continue
         if not new and old not in text:
-            continue		# a removal made already
+            continue		# 删除项已完成
         if old not in text:
             print(f"walt_fix: {name}: text to change not found: {old[:60]!r}")
             bad += 1

@@ -1,32 +1,29 @@
 #!/bin/bash
-# build_vendor.sh: every OnePlus driver the stock phone loads, from OnePlus' own sources as its Bazel
-# build defines them -- not a hand-made list. Two passes:
+# build_vendor.sh: 按 OnePlus 自身 Bazel 定义自动构建原厂设备加载的全部 OnePlus 驱动，
+# 而非手工维护列表。分为两轮（pass）：
 #
-#   pass 1  the OnePlus 13's own 6.6 tree (src/mods8750): OnePlus' modules, Qualcomm's techpacks as
-#           that tree has them, Qualcomm's touch-drivers techpack, the NFC chips' drivers, and the
-#           driver directories of the OnePlus 13's own vendor kernel (src/msm8750, scripts/fetch.sh)
-#   pass 2  what pass 1 could not build, again from OnePlus' 6.12 tree for the OnePlus 15
-#           (src/mods8850): the same ColorOS 16 drivers, already ported past most of the kernel
-#           changes 6.6 -> 6.12 (the scheduler's vendor hooks, block layer, dma-fence, ...)
+#   pass 1  OnePlus 13 自有 6.6 代码树（src/mods8750）：OnePlus 模块、该树自带的 Qualcomm techpack、
+#           Qualcomm touch-drivers techpack、NFC 芯片驱动，以及 OnePlus 13 原厂 vendor 内核的
+#           驱动目录（src/msm8750，见 scripts/fetch.sh）
+#   pass 2  pass 1 未能构建的模块，改从 OnePlus 15 的 6.12 代码树（src/mods8850）再次尝试：
+#           同属 ColorOS 16 驱动，已由官方完成大部分 6.6 -> 6.12 内核适配（调度器 vendor hook、
+#           块设备层、dma-fence 等）
 #
-# Each pass:
-#  1. copies the sources into out/vendor/<pass>/tree;
-#  2. scripts/bzl_eval.py runs the BUILD.bazel/.bzl files there (Starlark, run as Python with Bazel's
-#     built-ins stubbed) and records every module: sources, include directories, defines, copts,
-#     defconfig, the modules it links against; then the copy goes through the 6.12 -> 6.18 sweeps
-#     (k618_fix618.py, tp_fix.py) and this port's own (oplus_fix.py, vendor_fix618.py);
-#  3. scripts/vendor_kbuild.py writes a Kbuild.<module> per module into its package and the build
-#     order: the wanted modules and what they need, less what is built already;
-#  4. builds each: make -k M=<package> MO=<obj>/<module> OPMOD=<module> (-k: every file that does not
-#     compile is in the log, not only the first), against the GKI build, the SoC
-#     configuration (forced in, env.sh) and the Module.symvers of everything built before it;
-#  5. builds the wanted modules that have only plain Makefiles (scripts/vendor_mkplan.py): each
-#     directory once, with the options that switch them on.
+# 每轮流程：
+#  1. 将源码复制到 out/vendor/<pass>/tree；
+#  2. scripts/bzl_eval.py 解析该树中的 BUILD.bazel/.bzl（以 Python 桩模拟 Bazel 内置函数运行 Starlark），
+#     记录每个模块的源码、头文件目录、宏定义、copts、defconfig 及依赖模块；随后对副本执行 6.12 -> 6.18
+#     批量迁移（k618_fix618.py、tp_fix.py）与本移植专属修复（oplus_fix.py、vendor_fix618.py）；
+#  3. scripts/vendor_kbuild.py 为各模块生成 Kbuild.<module> 并规划构建顺序：按需构建目标模块及其
+#     依赖，跳过已构建模块；
+#  4. 逐个构建：make -k M=<package> MO=<obj>/<module> OPMOD=<module>（-k 保证日志记录所有编译失败的
+#     文件，而非遇首个错误即停），以 GKI 内核、强制引入的 SoC 配置（env.sh）及前置所有模块的
+#     Module.symvers 为基底；
+#  5. 构建仅有普通 Makefile 的目标模块（scripts/vendor_mkplan.py）：每个目录按所需开关编译一次。
 #
-# A module that fails is left out with the ones that need it; the boot image is made without it.
-# Modules in out/vendormods (their names in out/vendormods.list, for mklists.py: they load last,
-# probing in the background), a log each in out/vendor-log, the summary in out/vendor-log/summary.txt
-# and the modules no pass built in out/vendor-log/failed.txt.
+# 失败模块会连同依赖它的模块一并跳过；boot 镜像仍可继续打包。产物收集至 out/vendormods
+# （模块名写入 out/vendormods.list 供 mklists.py 排在最后并后台探测），各模块日志位于 out/vendor-log，
+# 汇总在 out/vendor-log/summary.txt，两轮均未构建出的模块记录于 out/vendor-log/failed.txt。
 set -e
 . "$(dirname "$0")/env.sh"
 W=$ROOT/out/vendor
@@ -35,26 +32,24 @@ LOG=$ROOT/out/vendor-log
 ST=$ROOT/device/op13/stock
 [ -f "$S/Module.symvers" ] || { echo "build_vendor: build the SoC modules first"; exit 1; }
 rm -rf "$W" "$OUTM" "$LOG" && mkdir -p "$W" "$OUTM" "$LOG"
-# one make jobserver for the module builds that run side by side (fd 9, $J tokens): a module builds
-# with as many CPUs as are free -- with -j1 each, the big ones (Wi-Fi) compiled one file at a time
-# after the rest were done (~11 min of run 45427714881)
+# 为并发执行的模块构建创建统一的 make jobserver（fd 9，共 $J 个令牌）：大模块可动态利用全部空闲 CPU；
+# 若每个模块仅用 -j1，大型模块（如 Wi-Fi）在其余模块完成后只能单文件串行编译（run 45427714881 耗时约 11 分钟）
 mkfifo "$W/jobserver" && exec 9<>"$W/jobserver" && rm -f "$W/jobserver"
 printf '%*s' "$J" '' | tr ' ' '+' >&9
 JOBSERVER="-j --jobserver-auth=9,9"
 CONF=$W/soc-autoconf.h
 soc_autoconf "$CONF"
 : > "$LOG/summary.txt"
-: > "$W/sg-held.txt"	# (the scheduler group's, below)
+: > "$W/sg-held.txt"	# 调度器模块组暂留列表（见下文）
 
-# what the other builds make already (SoC, techpacks, the kernel's own, OnePlus' boot and touch
-# modules): not made again
+# 前置构建已生成的模块（SoC、techpack、内核树内模块、OnePlus 启动与触控模块）不再重复构建
 HAVE=$W/have
 mkdir -p "$HAVE"
 for f in $(find "$S" "$ROOT/out/gki-staging" "$ROOT/out/tpmods" "$ROOT/out/oplusmods" "$ROOT/out/extramods" -name '*.ko' 2>/dev/null); do
 	: > "$HAVE/$(basename "$f")"
 done
-# nor the modules left out (device/op13/mods-drop.txt, env.sh's mods_drop), counted as had -- but
-# oplus_lock_torture, whose second chance builds it anyway (build_bootimg.sh leaves it out)
+# 排除列表中的模块（device/op13/mods-drop.txt、env.sh 的 mods_drop）也标记为已拥有，
+# 但 oplus_lock_torture 除外（其在二次重试中仍会构建，由 build_bootimg.sh 最终排除）
 MODS_DROP=$(mods_drop)
 for d in $MODS_DROP; do
 	[ "$d" = oplus_lock_torture ] && continue
@@ -62,63 +57,57 @@ for d in $MODS_DROP; do
 done
 echo "build_vendor: left out (device/op13/mods-drop.txt): $MODS_DROP" | tee -a "$LOG/summary.txt"
 SYMS="$S/Module.symvers $(ls "$ROOT"/out/tp-log/*.symvers "$ROOT"/out/oplus/*/Module.symvers "$ROOT"/out/extra/*/Module.symvers 2>/dev/null | tr '\n' ' ')"
-# the OnePlus 13 vendor kernel's device-tree bindings (the other chipsets' clocks), after every other
-# header: only those, its linux/ headers are 6.6's
+# OnePlus 13 vendor 内核的设备树绑定头文件（其他平台时钟等），置于所有头文件搜索路径末尾；
+# 仅引入 dt-bindings，避免引入其 6.6 版本的 linux/ 头文件
 mkdir -p "$W/inc8750"
 [ -d "$ROOT/src/msm8750/include/dt-bindings" ] && ln -sfn "$ROOT/src/msm8750/include/dt-bindings" "$W/inc8750/dt-bindings"
 ok=0; bad=0
 
-# prepare <pass dir> <modules source> [kernel version it is written for, 6.6]: the build copy of one source tree, its module definitions
-# (<pass dir>/modules.json), its fixes and the include directory its OnePlus headers are reached by
+# prepare <pass 目录> <模块源码树> [目标内核版本，默认 6.6]：准备源码副本、解析模块定义
+# （<pass 目录>/modules.json）、应用兼容性修复，并构建 OnePlus 头文件包含目录
 prepare() {
 	local P=$1 SRC=$2 KV=${3:-6.6} T=$1/tree r d h p
 	mkdir -p "$T/vendor/qcom/opensource" "$P/inc/soc/oplus" "$P/inc/linux"
 	QREPOS=$(cd "$SRC/vendor/qcom/opensource" && ls -d -- */ | tr -d / | grep -v -- '-devicetree$' | tr '\n' ' ')
 	cp -r --reflink=auto "$SRC/vendor/oplus" "$T/vendor/oplus"
-	# Patch the charger before expanding Bazel's symlinks into copies.
+	# 在将 Bazel 目录软链接展开为实体副本前先打充电驱动补丁。
 	git -C "$ROOT" apply --directory="${T#"$ROOT"/}" "$ROOT/scripts/supervooc-dpdm.patch"
 	git -C "$ROOT" apply --directory="${T#"$ROOT"/}" "$ROOT/scripts/supervooc-shutdown.patch"
 	[ "${P##*/}" = op13 ] && git -C "$ROOT" apply --directory="${T#"$ROOT"/}" "$ROOT/scripts/bouncing-ds-sched.patch"
-	# directory links inside the tree become copies, as Bazel's sandbox has them: through a link,
-	# "<dir>/../x" resolves next to the link's target (charger/bazel/v2 -> ../v2: v2's
-	# <../voocphy/...> found the old v1 voocphy, duplicate definitions in oplus_chg_v2)
+	# 将树内目录软链接替换为实际拷贝，以匹配 Bazel 沙箱行为：若保留软链接，"<dir>/../x" 会基于链接目标
+	# 解析（如 charger/bazel/v2 -> ../v2 导致 v2 的 <../voocphy/...> 误找到旧 v1 voocphy 引发重复定义）
 	find "$T/vendor/oplus" -type l -xtype d | while read -r l; do
 		tgt=$(readlink -f "$l")
 		case $tgt in "$T"/*) rm "$l" && cp -r --reflink=auto "$tgt" "$l" ;; esac
 	done
 	for d in st nxp; do [ -d "$SRC/vendor/$d" ] && cp -r --reflink=auto "$SRC/vendor/$d" "$T/vendor/"; done
 	for r in $QREPOS; do cp -r --reflink=auto "$SRC/vendor/qcom/opensource/$r" "$T/vendor/qcom/opensource/"; done
-	# the definitions, read before the copy's fixes; OnePlus' macro file from that tree's kernel_platform
+	# 在修改副本之前先解析 Bazel 模块定义；宏定义取自对应源码树的 kernel_platform
 	oplus_features_config "$W/oplus-features.config"
 	STOCK_CONFIG=$ROOT/out/soc-kconfig/.config:$W/oplus-features.config \
 	BZL_KVER=$KV BZL_MACROS=$SRC/kernel_platform/oplus/bazel python3 -I "$ROOT/scripts/bzl_eval.py" "$T" "$P/modules.json" \
 		vendor/oplus $(for r in $QREPOS; do echo "vendor/qcom/opensource/$r"; done)
-	# this port's fixes first as well: some patterns the reference's sweep would take wrongly
-	# (an hrtimer callback from a table)
+	# 先应用本移植修复，避免参考移植的通用批量替换误伤特定模式（如结构体表中的 hrtimer 回调）
 	python3 -I "$ROOT/scripts/vendor_fix618.py" "$T/vendor" > /dev/null
-	# the reference's sweep over the whole copy, its files on every CPU (scripts/par_fix618.py: the
-	# same per-file fixes; one after another it took ~4 min a pass)
+	# 利用全部 CPU 并行执行参考移植的批量 API 迁移（scripts/par_fix618.py，与单线程等价但避免每轮耗时约 4 分钟）
 	python3 -I "$ROOT/scripts/par_fix618.py" "$REF" "$J" "$T"/vendor/* "$T"/msm8750 2>&1 \
 		| grep -v 'k618_fix618: 0 files changed' || true
 	for d in "$T"/vendor/* "$T"/msm8750; do
 		[ -d "$d" ] && python3 -I "$ROOT/scripts/oplus_fix.py" "$d"
 	done
-	# the reference's 6.12 -> 6.18 techpack fixes (not its Xiaomi or 5.15 ones), as build_tp.sh, and
-	# the API changes these sources meet (scripts/vendor_fix618.py)
+	# 应用参考移植的 6.12 -> 6.18 techpack 修复（跳过其 Xiaomi 与 5.15 相关改动，同 build_tp.sh），
+	# 以及本源码树遇到的 6.18 API 适配（scripts/vendor_fix618.py）
 	python3 -I "$ROOT/scripts/tp_fix.py" "$REF" "$T/vendor/qcom/opensource"
 	python3 -I "$ROOT/scripts/vendor_fix618.py" "$T/vendor" "$T/msm8750"
-	# trace headers name their own directory relative to the kernel's include/trace, in their tree's
-	# layout (../../../vendor/..., ../../kernel/oplus_cpu/...): each relative one becomes the absolute
-	# directory of the header that defines it -- where the trace file it names is there: OnePlus'
-	# camera cam_trace_custom.h says "." for Qualcomm's cam_trace.h in another directory, found
-	# through the include path as before (camera: "cam_module_utils/./cam_trace.h not found")
+	# trace 头文件按原树布局使用相对内核 include/trace 的路径（../../../vendor/...、../../kernel/oplus_cpu/...）：
+	# 若对应 trace 文件就在当前目录，则改写为该头文件所在目录的绝对路径；否则保留原路径以便通过 -I 查找
+	# （如 OnePlus 相机 cam_trace_custom.h 写 "." 以引用另一目录中的 Qualcomm cam_trace.h）
 	grep -rlZ --include='*.h' --include='*.c' -E 'define[[:space:]]+[A-Z0-9_]*TRACE_INCLUDE_PATH[[:space:]]+\.' "$T" | while IFS= read -r -d '' h; do
 		f=$(sed -n -E 's#^[[:space:]]*\#[[:space:]]*define[[:space:]]+TRACE_INCLUDE_FILE[[:space:]]+([^[:space:]]+).*#\1#p' "$h" | head -1)
 		[ -n "$f" ] || f=$(basename "$h" .h)
 		[ -e "$(dirname "$h")/$f.h" ] || continue
-		# the path goes through the preprocessor: a component GNU C predefines as a macro (linux,
-		# unix: 1) would turn into "1" (Wi-Fi: "qca-wifi-host-cmn/qdf/1/src/qdf_tracepoint_defs.h
-		# not found"), so such a directory is reached through a link with a plain name
+		# TRACE_INCLUDE_PATH 会经过 C 预处理器展开：路径中若包含 GNU C 预定义宏名（linux、unix 等，展开为 1），
+		# 会导致找不到头文件（如 Wi-Fi 报 qdf/1/src/qdf_tracepoint_defs.h not found），因此通过无冲突短名软链接中转
 		d=$(dirname "$h")
 		if echo "/$d/" | grep -qE '/(linux|unix|arm|aarch64|i386)/'; then
 			mkdir -p "$P/tracedirs"
@@ -128,8 +117,7 @@ prepare() {
 		fi
 		sed -i -E "s#(define[[:space:]]+[A-Z0-9_]*TRACE_INCLUDE_PATH[[:space:]]+)\.[^[:space:]]*#\1$d#" "$h"
 	done
-	# the charger's generated IC tables (its Bazel rule oplus_chg_ic_cfg runs this script), where its
-	# header target (oplus_chg_v2_ic_cfg_headers) has them
+	# 生成充电驱动的 IC 配置表（对应 Bazel 规则 oplus_chg_ic_cfg），输出到头文件目标（oplus_chg_v2_ic_cfg_headers）位置
 	local CHG=$T/vendor/oplus/kernel/charger/bazel
 	if [ -f "$CHG/v2/scripts/ic_cfg_parse.py" ]; then
 		for d in oplus_chg_ic_cfg oplus_chg_v2_ic_cfg; do
@@ -139,8 +127,8 @@ prepare() {
 				|| echo "build_vendor: the charger's IC tables were not made ($P/charger-ic-cfg.log)"
 		done
 	fi
-	# the headers OnePlus' kernel tree has under include/soc/oplus and include/linux, by those paths;
-	# boot's as a whole set in each place (oplus_project.h includes oplus_project_data_ocdt.h next to it)
+	# 按 OnePlus 内核树 include/soc/oplus 与 include/linux 路径布置头文件软链接；
+	# boot/include 整组映射（oplus_project.h 会引用同目录的 oplus_project_data_ocdt.h）
 	local K=$T/vendor/oplus/kernel
 	lnk() { [ -e "$2" ] && { mkdir -p "$P/inc/$(dirname "$1")"; ln -sfn "$2" "$P/inc/$1"; }; return 0; }
 	for h in "$K"/boot/include/*.h; do
@@ -161,53 +149,46 @@ prepare() {
 	lnk linux/pogo_common.h "$K/device_info/pogo_keyboard/pogo_common.h"
 	lnk soc/oplus/oplus_trackpoint_report.h "$T/vendor/qcom/opensource/display-drivers/oplus/common/trackpoint/oplus_trackpoint_report.h"
 	lnk st_uapi.h "$T/vendor/st/opensource/driver/include/uapi/linux/nfc/st_uapi.h"
-	# the UFS trace events moved into the UFS core (6.x): by their old path
+	# 6.x 中 UFS trace 头文件已迁入 UFS 核心目录，此处按旧路径兼容映射
 	lnk trace/events/ufs.h "$C/drivers/ufs/core/ufs_trace.h"
 	lnk ufs_trace.h "$C/drivers/ufs/core/ufs_trace.h"
 	lnk ufs_trace_types.h "$C/drivers/ufs/core/ufs_trace_types.h"
 	lnk pinctrl-msm.h "$S/drivers/pinctrl/qcom/pinctrl-msm.h"
 	lnk trace/events/ufs_trace_types.h "$C/drivers/ufs/core/ufs_trace_types.h"
-	# zsmalloc is the kernel's (GKI's zsmalloc.ko): its 6.18 header, not the SoC repo's copy of
-	# 6.12's (include/linux/zsmalloc.h there, ahead of the kernel's: zs_map_object, 3-argument
-	# zs_malloc), which hybridswap's zram calls into (scripts/oplus_fix.py)
+	# zsmalloc 使用内核自身版本（GKI 的 zsmalloc.ko）：引入 6.18 头文件而非 SoC 仓库中优先匹配的
+	# 6.12 副本（zs_map_object、三参 zs_malloc），供 HybridSwap zram 调用（见 scripts/oplus_fix.py）
 	lnk linux/zsmalloc.h "$C/include/linux/zsmalloc.h"
-	# OnePlus' cpu tree as its kernel has it (kernel/oplus_cpu): includes of "../kernel/oplus_cpu/..."
-	# resolve from the include directory above
+	# 还原 OnePlus 内核树的 kernel/oplus_cpu 路径，使 "../kernel/oplus_cpu/..." 相对包含可正常解析
 	mkdir -p "$P/kernel" && ln -sfn "$K/cpu" "$P/kernel/oplus_cpu"
-	# and the rest of what the SoC repo links into OnePlus' tree, from this tree (env.sh)
+	# 用本源码树覆写 SoC 仓库指向 OnePlus 目录的其余头文件软链接（见 env.sh）
 	oplus_overlay "$P/inc" "$T/vendor/oplus"
 }
 
-# mk_loop <plan>: the Makefile directories of a plan (build()'s P, T), each made once
+# mk_loop <plan>：按计划逐目录构建纯 Makefile 模块（复用 build() 中的 P、T 变量）
 mk_loop() {
 	local dir opts names tag MO vars defs o rc n o1 MO1 ko
 	while IFS='|' read -r dir opts names; do
 		tag=$(basename "$P")-mk-$(echo "$dir" | tr '/' '_')
 		MO=$P/obj/$tag
 		mkdir -p "$MO"
-		# a Qualcomm phone, as OnePlus' kernel configuration says for every OnePlus module
-		# (CONFIG_OPLUS_SYSTEM_KERNEL_QCOM=y; their Bazel builds' "qcom" defines): Makefiles choose
-		# their sources by it -- cpufreq_bouncing's and kernel_fb's are MediaTek's without it
+		# 声明为 Qualcomm 平台（与 OnePlus 内核配置及 Bazel "qcom" 宏一致）：
+		# Makefile 据此选择平台源码（例如无此宏时 cpufreq_bouncing 与 kernel_fb 会误选 MediaTek 实现）
 		vars="CONFIG_OPLUS_SYSTEM_KERNEL_QCOM=y"; defs="-DCONFIG_OPLUS_SYSTEM_KERNEL_QCOM=1"
-		# OnePlus' CPU and scheduler modules, as OnePlus built them, for a kernel with WALT
-		# (CONFIG_SCHED_WALT=m; the SoC here is configured without): sched_assist's WALT side
-		# (qcom_rearrange_pipeline_preferred_cpus, which WALT calls), task_overload's WALT demand. On
-		# the stock phone sched_assist, frame_boost and task_overload use only WALT's headers --
-		# WALT links against them, not they against it.
+		# OnePlus CPU 与调度模块按带 WALT 内核配置编译（CONFIG_SCHED_WALT=m，尽管 SoC 默认关闭）：
+		# 启用 sched_assist 的 WALT 路径（qcom_rearrange_pipeline_preferred_cpus）与 task_overload 的
+		# WALT 负载统计。原厂设备上这些模块仅依赖 WALT 头文件，由 WALT 反向链接它们。
 		case $dir in vendor/oplus/kernel/cpu/*) defs="$defs -DCONFIG_SCHED_WALT_MODULE=1" ;; esac
 		for o in $opts; do vars="$vars $o=m"; defs="$defs -D${o}_MODULE=1"; done
-		# the roots the directory's Android Makefile hands its Kbuild (KBUILD_OPTIONS += X_ROOT=
-		# $(KERNEL_SRC)/$(M)[/..]): NFC's Kbuild includes $(NFC_ROOT)/config/gki_nfc.conf
+		# 解析目录内 Android Makefile 传给 Kbuild 的根目录变量（KBUILD_OPTIONS += X_ROOT=$(KERNEL_SRC)/$(M)[/..]），
+		# 例如 NFC 的 Kbuild 会包含 $(NFC_ROOT)/config/gki_nfc.conf
 		if [ -f "$T/$dir/Makefile" ]; then
 			for o in $(sed -n -E 's#^[[:space:]]*KBUILD_OPTIONS[[:space:]]*\+?=[[:space:]]*([A-Za-z0-9_]+)=\$\(KERNEL_SRC\)/\$\(M\)(/[^[:space:]]*)?[[:space:]]*$#\1=\2#p' "$T/$dir/Makefile"); do
 				vars="$vars ${o%%=*}=$T/$dir${o#*=}"
 			done
 		fi
-		# the symbol versions of everything built so far, less those of the modules this make makes
-		# itself (its Makefile may make again one built already: modpost refuses an export twice) --
-		# only those: obj-m and obj-$(CONFIG_X) with X one of ours or on in the kernel's configuration.
-		# The rest stay (pinctrl-tuna needs the SoC's pinctrl-msm, which sits in the same Makefile
-		# behind an option that is off here).
+		# 汇总前置已构建符号表，但剔除本次 make 自身即将编译的模块（避免同一符号被重复导出遭 modpost 拒绝）——
+		# 仅剔除 obj-m 及命中本次开关或内核已启用配置的 obj-$(CONFIG_X)，保留其他符号（如 pinctrl-tuna
+		# 需要 SoC 的 pinctrl-msm，后者同在 Makefile 中但开关关闭）。
 		python3 -I - "$T/$dir" "$MO/extra.symvers" "$opts" "$O/include/config/auto.conf" $SYMS <<'PY'
 import os, re, sys
 d, out, opts, autoconf, files = sys.argv[1], sys.argv[2], set(sys.argv[3].split()), sys.argv[4], sys.argv[5:]
@@ -239,9 +220,8 @@ PY
 			KCFLAGS="-Wno-error -include $CONF $defs" > "$LOG/$tag.log" 2>&1
 		rc=$?
 		set -e
-		# one file that does not build stops the whole directory (msm8750's clocks: tcsrcc-tuna took
-		# eleven others with it): each module not made is tried again on its own, with only the
-		# option that switches it on
+		# 单个文件编译失败会导致整个目录中断（例如 msm8750 时钟目录中 tcsrcc-tuna 曾连带阻断其他 11 个模块）：
+		# 对未能产出的模块逐个仅开其自身配置开关单独重试
 		if [ $rc -ne 0 ] && [ "$(echo $names | wc -w)" -gt 1 ]; then
 			for n in $names; do
 				[ -n "$(find "$MO" -name "$n.ko" -o -name "$(echo "$n" | tr '_' '-').ko" | head -1)" ] && continue
@@ -272,8 +252,8 @@ PY2
 		for n in $names; do
 			ko=$(find "$MO" -name "$n.ko" -o -name "$(echo "$n" | tr '_' '-').ko" | head -1)
 			if [ -n "$ko" ]; then
-				# with the pass that built it, as the Bazel modules have it: check_op15_fallback.sh tells a
-				# OnePlus 15 fallback from a OnePlus 13 retry by it (walunt236/op13_kernel_6.18, 856d81f)
+				# 输出中带上所属 pass 名称（与 Bazel 模块格式一致），供 check_op15_fallback.sh 区分
+				# OnePlus 15 回退与 OnePlus 13 重试成功（walunt236/op13_kernel_6.18, 856d81f）
 				echo "build_vendor: $n: built ($(basename "$P"): $dir)" | tee -a "$LOG/summary.txt"
 				ok=$((ok + 1)); cp "$ko" "$OUTM/"
 			else
@@ -284,18 +264,16 @@ PY2
 			| tee -a "$LOG/summary.txt" || true
 		[ -f "$MO/Module.symvers" ] && case " $SYMS " in *" $MO/Module.symvers "*) ;; *) SYMS="$SYMS $MO/Module.symvers" ;; esac
 	done < "$1"
-	# (not the status of the loop's last test: under set -e a 1 here ended the script -- run
-	# 45706583266 stopped after the Makefile retry, before the OnePlus 15 pass)
+	# 显式返回 0，避免循环末条测试返回 1 在 set -e 下中止脚本（run 45706583266 曾在 Makefile 重试后提前退出）
 	return 0
 }
 
-# build <pass dir> <wanted lists> <search dirs for Makefile-only modules...>
+# build <pass 目录> <目标模块列表> <纯 Makefile 模块搜索目录...>
 build() {
 	local P=$1 WANT=$2 T=$1/tree name pkg base needs n MO rc dir opts names tag vars defs o ko _l
 	shift 2
 	python3 -I "$ROOT/scripts/vendor_kbuild.py" "$P/modules.json" "$T" "$WANT" "$HAVE:$OUTM" "$P/plan.txt"
-	# in dependency levels (a module after everything it links against), each level's modules side
-	# by side, one per CPU: most of them need nothing of one another
+	# 按依赖分层（被依赖模块位于更浅层级），同层模块互不依赖可并行构建
 	python3 -I - "$P/plan.txt" > "$P/levels.txt" <<'PY'
 import sys
 plan = [l.rstrip("\n").split("|") for l in open(sys.argv[1]) if l.strip()]
@@ -322,9 +300,8 @@ PY
 			(
 				MO=$P/obj/$name
 				mkdir -p "$MO"
-				# (the subshell has set -e: a failing make would end it before .result is written,
-				# and the module would count as neither built nor failed -- its failure never reached
-				# $P/failed or the summary, and nothing could try it again)
+				# 子 shell 继承了 set -e：若 make 失败直接退出将漏写 .result，导致该模块既不计入成功也不计入
+				# $P/failed 与 summary，后续也无法重试
 				rc=0
 				MAKEFLAGS="$JOBSERVER" "${KMAKE[@]}" -k M="$T/$pkg" MO="$MO" OPMOD="$base" modules KBUILD_EXTRA_SYMBOLS="$SYMS" \
 					NOSTDINC_FLAGS="-nostdinc -I$P/inc -I$S/include -I$S/include/uapi -idirafter $W/inc8750 -idirafter $C -idirafter $S" \
@@ -333,7 +310,7 @@ PY
 			) < /dev/null &
 		done < "$P/levels.txt"
 		wait
-		# the level's results, in plan order
+		# 按计划顺序收集本层构建结果
 		while IFS='|' read -r _l name pkg base needs; do
 			[ "$_l" = "$level" ] || continue
 			MO=$P/obj/$name
@@ -353,30 +330,25 @@ PY
 			cp "$ko" "$OUTM/"
 		done < "$P/levels.txt"
 	done
-	# modules that failed only at the link, for a symbol of a module of this pass their Bazel target
-	# does not name (the OnePlus 13's tri_key and sensor_feedback call kernel_fb's oplus_kevent_fb,
-	# magnetic_cover calls magcvr_notify): tried again in this pass, before its Makefile modules (the
-	# hall sensors link against tri_key) and before the next pass takes them -- for the OnePlus 13,
-	# while everything exported is the kernel's, the SoC's, the techpacks' or its own
+	# 对仅因缺少本 pass 另一模块导出符号（Bazel 目标未显式声明依赖，如 OnePlus 13 的 tri_key、
+	# sensor_feedback 调用 kernel_fb 的 oplus_kevent_fb，magnetic_cover 调用 magcvr_notify）而链接失败的模块，
+	# 在本 pass 内（先于 Makefile 模块与下一 pass）重试重链接，以确保霍尔传感器等依赖模块和本树符号完整匹配
 	local r
 	for r in 1 2 3; do
 		again=0
 		retry_round "$(basename "$P") relink round $r" "$P"
 		[ "$again" -eq 1 ] || break
 	done
-	# the wanted modules made from plain Makefiles: each directory built once, with the options that
-	# switch its wanted modules on set to m (and defined for the C code)
+	# 构建纯 Makefile 定义的目标模块：每个目录启用对应配置开关（=m 及 C 宏）编译一次
 	python3 -I "$ROOT/scripts/vendor_mkplan.py" "$T" "$WANT" "$HAVE:$OUTM" "$P/mkplan.txt" "$@"
 	mk_loop "$P/mkplan.txt"
 	mk_again
 	return 0
 }
 
-# mk_again (build()'s P, T): a Makefile directory whose modules failed only at the link, for a symbol
-# a directory built after it exports (the OnePlus 13's oplus_f2fslog_storage and oplus_uprobe:
-# pr_storage of oplus_storage_log, a directory later; its scheduler group: sched_assist, then
-# frame_boost, then task_overload), built again for the modules still missing -- while that builds
-# any. Also once WALT is built (schedinfo links against it).
+# mk_again（使用 build() 的 P、T）：对仅因缺少后置目录导出符号而链接失败的 Makefile 目录重试构建
+# （如 oplus_f2fslog_storage、oplus_uprobe 依赖后构建目录 oplus_storage_log 的 pr_storage，
+# 以及调度器组 sched_assist -> frame_boost -> task_overload），持续至无新进展。WALT 构建后也会调用一次（schedinfo 依赖 WALT）。
 mk_again() {
 	local round before
 	for round in 1 2 3; do
@@ -406,7 +378,7 @@ PY
 	return 0
 }
 
-# the wanted modules no pass has built yet (stock lists, less what exists): one name a line
+# 输出尚无任何 pass 构建出的目标模块列表（原厂加载列表减去已有产物），每行一个模块名
 still_wanted() {
 	O=$O python3 -I - "$1" "$HAVE" "$OUTM" "$ST/first_stage.load" "$ST/vendor_dlkm.load" "$ST/system_dlkm.load" \
 		"$ST/../no-source.txt" <<'PY'
@@ -433,14 +405,13 @@ print(len(want))
 PY
 }
 
-# retry_round <label> <pass dirs...>: modules of those passes that failed only because something
-# they link against was not built yet when they were tried -- every undefined symbol exported by now
-# (SYMS) -- or were left out for a dependency built by now, tried again. Sets again=1 on progress.
+# retry_round <标签> <pass 目录...>：重试此前仅因所依赖符号尚未就绪（现已全部出现在 SYMS 中）
+# 或前置依赖模块刚构建完成而被跳过的模块。若有新模块成功则置 again=1。
 retry_round() {
 	local label=$1 tag P name pkg base needs missing L MO _l _n
 	shift
 	tag=$(echo "$label" | tr -c 'A-Za-z0-9\n' '_')
-	# every symbol exported by now
+	# 汇总截至目前所有已导出符号
 	cat $SYMS "$O/Module.symvers" "$S/Module.symvers" 2>/dev/null | awk '{ print $2 }' | sort -u > "$W/exported.txt"
 	ls "$OUTM" "$HAVE" "$ROOT/out/waltmods" 2>/dev/null | sed -n 's/\.ko$//p' | sort -u \
 		| grep -vxF -f "$W/sg-held.txt" > "$W/built.txt" || true
@@ -454,7 +425,7 @@ retry_round() {
 			IFS='|' read -r _l _n pkg base needs < <(awk -F'|' -v n="$name" '$2 == n' "$P/levels.txt") || true
 			[ -n "$pkg" ] || { echo "second chance: $name: not in $(basename "$P")'s plan" >> "$LOG/retry.txt"; continue; }
 			grep -qx "$base" "$W/built.txt" && continue
-			# the scheduler group from sched_assist's tree only (above)
+			# 调度器模块组必须与 sched_assist 来自同一源码树（见下文说明）
 			case " $SCHED_GROUP " in *" $base "*)
 				if [ -n "$SG_ONLY_OP13" ]; then [ "$(basename "$P")" = op13 ] || continue
 				else [ "$(basename "$P")" != op13 ] || continue; fi ;;
@@ -469,7 +440,7 @@ retry_round() {
 					continue
 				fi
 			else
-				# left out: all it needs built by now
+				# 因依赖失败而被跳过的模块：检查所需依赖现是否均已就绪
 				missing=0
 				for d in $needs; do grep -qx "$d" "$W/built.txt" || missing=1; done
 				[ "$missing" -eq 0 ] || continue
@@ -489,7 +460,7 @@ retry_round() {
 			else
 				echo "build_vendor: $name: FAILED again ($(basename "$P"), $L.$tag)" | tee -a "$LOG/summary.txt"
 				grep -E ': (fatal )?error: |^ERROR: modpost' "$L.$tag" | head -4 | tee -a "$LOG/summary.txt" || true
-				# the next round judges it by this attempt
+				# 更新日志供下一轮依据本次重试结果判断
 				cp "$L.$tag" "$L"
 			fi
 		done < "$P/failed"
@@ -497,16 +468,14 @@ retry_round() {
 	return 0
 }
 
-# pass 1: the OnePlus 13's own 6.6 tree, with Qualcomm's touch-drivers, the NFC drivers of the
-# SM8850 release and the OnePlus 13 vendor kernel's driver directories
+# pass 1：OnePlus 13 自有 6.6 代码树，合并 Qualcomm touch-drivers、SM8850 包中的 NFC 驱动
+# 及 OnePlus 13 原厂 vendor 内核的驱动目录
 P1=$W/op13
 prepare "$P1" "$ROOT/src/mods8750"
-# fixes that are not API changes: 6.18 warnings and log floods (scripts/vendor_fix.py; the display
-# driver build_display.sh copies from this tree gets them too)
+# 应用非 API 变更类修复：6.18 告警与日志刷屏抑制（scripts/vendor_fix.py；build_display.sh 复用的显示驱动也会受益）
 python3 -I "$ROOT/scripts/vendor_fix.py" "$P1/tree"
-# oplus_fix.py skips an edit whose old text it does not find, silently: a OnePlus 13 driver would
-# build without its fix, or fail and come from the OnePlus 15 tree. These must have landed:
-# <path in the tree>|<text it must contain>, or |!<text it must not> (walunt236/op13_kernel_6.18, c054cc4)
+# oplus_fix.py 在找不到目标文本时会静默跳过，可能导致 OnePlus 13 驱动漏修或失败后回退到 OnePlus 15。
+# 此处强制校验关键修复均已落地：<树内相对路径>|<必须包含的文本> 或 |!<不得包含的文本>（walunt236/op13_kernel_6.18, c054cc4）
 fixbad=
 while IFS='|' read -r rel want; do
 	f=$P1/tree/$rel
@@ -543,22 +512,16 @@ fi
 hybridmain=$P1/tree/vendor/oplus/kernel/mm/hybridswap_zram/hybridswap/hybridmain.c
 if [ ! -f "$hybridmain" ]; then
 	echo "build_vendor: fix check: no hybridmain.c in the OnePlus 13 tree"; fixbad=1
-elif [ "${OP13_MEMCG_V2:-${OP13_GKI_ABI:-0}}" = 1 ]; then
-	grep -qF -- 'cgroup_add_dfl_cftypes' "$hybridmain" \
-		|| { echo "build_vendor: fix check: OP13_MEMCG_V2=1 but hybridmain.c lacks 'cgroup_add_dfl_cftypes'"; fixbad=1; }
-	! grep -qF -- 'cgroup_add_legacy_cftypes' "$hybridmain" \
-		|| { echo "build_vendor: fix check: OP13_MEMCG_V2=1 but hybridmain.c still has 'cgroup_add_legacy_cftypes'"; fixbad=1; }
 else
-	grep -qF -- 'cgroup_add_legacy_cftypes' "$hybridmain" \
-		|| { echo "build_vendor: fix check: OP13_MEMCG_V2=0 but hybridmain.c lacks 'cgroup_add_legacy_cftypes'"; fixbad=1; }
-	! grep -qF -- 'cgroup_add_dfl_cftypes' "$hybridmain" \
-		|| { echo "build_vendor: fix check: OP13_MEMCG_V2=0 but hybridmain.c still has 'cgroup_add_dfl_cftypes'"; fixbad=1; }
+	grep -qF -- 'cgroup_add_dfl_cftypes' "$hybridmain" \
+		|| { echo "build_vendor: fix check: hybridmain.c lacks 'cgroup_add_dfl_cftypes'"; fixbad=1; }
+	! grep -qF -- 'cgroup_add_legacy_cftypes' "$hybridmain" \
+		|| { echo "build_vendor: fix check: hybridmain.c still has 'cgroup_add_legacy_cftypes'"; fixbad=1; }
 fi
 [ -z "$fixbad" ] || { echo "build_vendor: a OnePlus 13 driver fix did not land (above)"; exit 1; }
 echo "build_vendor: fix check: the OnePlus 13 tree has its driver fixes"
 if [ -d "$ROOT/src/touch-drivers" ]; then
-	# The source may be a symlink to a shared checkout. Always populate a
-	# private directory before applying fixes and generating Kbuild files.
+	# 源目录可能是共享检出的软链接，始终复制到私有目录后再打补丁和生成 Kbuild。
 	touch_tree="$P1/tree/vendor/qcom/opensource/touch-drivers"
 	mkdir "$touch_tree"
 	(set -o pipefail
@@ -582,35 +545,33 @@ if [ -d "$ROOT/src/msm8750/drivers" ]; then
 	python3 -I "$REF/k618_fix618.py" "$P1/tree/msm8750" | grep -v 'k618_fix618: 0 files changed' || true
 	python3 -I "$ROOT/scripts/vendor_fix618.py" "$P1/tree/msm8750"
 fi
-# Use the SM8750 qcacld port in vendor_fix618.py.
+# 使用 vendor_fix618.py 适配后的 SM8750 qcacld 驱动。
 build "$P1" "$ST/first_stage.load:$ST/vendor_dlkm.load:$ST/system_dlkm.load" \
 	vendor/oplus vendor/st vendor/nxp vendor/oplus8850 vendor/qcom/opensource msm8750
 
 
-# OnePlus' scheduler group shares one per-task struct, allocated by sched_assist (its
-# sa_common_struct.h), whose layout differs between the OnePlus 13's tree and the OnePlus 15's (fields
-# in between, QOS_SCHED's among them): a member built from the other tree than sched_assist reads and
-# writes it at other offsets. So the group comes from one tree: with the OnePlus 13's sched_assist
-# built, none of it from the OnePlus 15's (a member that did not build is left out); without it, the
-# OnePlus 13's members built so far go and pass 2 builds them with the OnePlus 15's sched_assist.
+# OnePlus 调度器模块组共享一个由 sched_assist 分配的每任务结构体（sa_common_struct.h），
+# 其布局在 OnePlus 13 与 OnePlus 15 代码树之间存在字段偏移差异（如中间插入了 QOS_SCHED 字段）：
+# 若混用两棵树构建的成员，读写偏移将错乱。因此整个组必须统一来源：若 OnePlus 13 的 sched_assist
+# 构建成功，则禁止从 OnePlus 15 构建同组成员（未建出者暂留给二次重试或放弃）；否则弃用 pass 1 的
+# 已构建成员，交由 pass 2 随 OnePlus 15 的 sched_assist 一同构建。
 SCHED_GROUP="oplus_bsp_sched_assist oplus_bsp_frame_boost oplus_bsp_task_overload oplus_bsp_task_sched
 	oplus_bsp_schedinfo oplus_bsp_schedtune oplus_bsp_qos_sched oplus_bsp_task_cpustats osml_monitor
 	ua_cpu_ioctl oplus_btuart_ux oplus_wq_dynamic_priority oplus_binder_strategy oplus_locking_strategy
 	oplus_bsp_uxmem_opt oplus_bsp_dynamic_readahead oplus_bsp_dfr_kp_freeze_detect
 	oplus_bsp_dfr_fdleak_check oplus_bsp_hybridswap_zram oplus_lock_torture
 	oplus_bsp_geas_system"
-# (GEAS' system module with them: it links against frame_boost (cfbt_update_cx_voting_state) and
-# talks to game_opt through geas_ctrl.h, whose commands differ between the trees (the OnePlus 15's
-# adds UPDATE_CPU_LPM). Its OnePlus 13 build fails in pass 1 only because frame_boost, a Makefile
-# directory, is built after it; the second chances build it once frame_boost is there.)
+# （oplus_bsp_geas_system 也归入同组：它链接 frame_boost 的 cfbt_update_cx_voting_state，且通过
+# geas_ctrl.h 与 game_opt 通信，两棵树的命令枚举不同（OnePlus 15 新增 UPDATE_CPU_LPM）。其在 pass 1
+# 失败仅因 Makefile 目录 frame_boost 在其后构建，二次重试时即可成功。）
 SCHED_GROUP=$(echo $SCHED_GROUP)
 SG_ONLY_OP13=
 : > "$W/sg-held.txt"
 if [ -f "$OUTM/oplus_bsp_sched_assist.ko" ]; then
 	echo "build_vendor: the OnePlus 13's sched_assist: its scheduler group only from the OnePlus 13's tree" | tee -a "$LOG/summary.txt"
 	SG_ONLY_OP13=1
-	# the members not built yet count as had for pass 2 (not built there, nor as another one's
-	# dependency); the second chances below still try the OnePlus 13's (schedinfo needs WALT first)
+	# 尚未构建的同组成员在 pass 2 中视作已拥有（防止在 pass 2 被直接或作为依赖构建）；
+	# 下方二次重试仍会继续尝试 OnePlus 13 版本（如 schedinfo 需等 WALT 构建完成）
 	for m in $SCHED_GROUP; do
 		[ -f "$OUTM/$m.ko" ] && continue
 		: > "$HAVE/$m.ko"; echo "$m" >> "$W/sg-held.txt"
@@ -624,9 +585,9 @@ else
 	done
 fi
 
-# pass 2: what is still missing, from OnePlus' 6.12 tree for the OnePlus 15
-# Skip modules that already compiled cleanly in pass 1 and only failed at modpost (e.g. camera waiting
-# for late SoC leds_qti_flash): second chance round 1 links pass 1's objects in seconds.
+# pass 2：从 OnePlus 15 的 6.12 代码树补全仍缺失的模块
+# 跳过在 pass 1 已无编译错误、仅在 modpost 阶段缺符号的模块（如等待后置 SoC leds_qti_flash 的 camera）：
+# 二次重试第 1 轮可在数秒内直接链接 pass 1 的目标文件。
 n=$(still_wanted "$W/wanted2.txt")
 if [ "$n" -gt 0 ] && [ -f "$P1/failed" ]; then
 	python3 -I - "$W/wanted2.txt" "$P1/failed" "$LOG" <<'PY'
@@ -660,10 +621,9 @@ if [ "$n" -gt 0 ]; then
 		build "$P2" "$W/wanted2.txt" vendor/oplus vendor/qcom/opensource
 fi
 
-# WALT (scripts/build_walt.sh: sched-walt, sched-penalty, oplus_bsp_close_loop), here: it links against
-# OnePlus' scheduler modules, built by now, and what is still to be tried below links against it --
-# OnePlus' schedinfo (walt_rq; a second chance) and the SoC's hung_task_enh and cpu_mpam (WALT's task
-# data; late SoC modules). Its modules are in out/waltmods; one that does not build is left out.
+# 构建 WALT（scripts/build_walt.sh：sched-walt、sched-penalty、oplus_bsp_close_loop）：
+# 它依赖刚刚构建好的 OnePlus 调度器模块，同时后续重试的 OnePlus schedinfo（walt_rq）与后置 SoC
+# 模块 hung_task_enh、cpu_mpam（WALT 任务数据）又依赖它。产物位于 out/waltmods，失败模块跳过。
 set +e
 bash "$ROOT/scripts/build_walt.sh" > "$LOG/walt.txt" 2>&1
 set -e
@@ -671,28 +631,25 @@ grep -E '^build_walt: |: (fatal )?error: |^ERROR: modpost' "$LOG/walt.txt" | tee
 WSYMS=
 [ -f "$ROOT/out/waltmods/sched-walt.ko" ] && WSYMS=$(find "$ROOT/out/walt" -name Module.symvers | tr '\n' ' ')
 SYMS="$SYMS $WSYMS"
-# the OnePlus 13's Makefile modules that link against WALT (its schedinfo)
+# 重试依赖 WALT 的 OnePlus 13 Makefile 模块（如 schedinfo）
 if [ -n "$WSYMS" ]; then
 	P=$P1; T=$P1/tree
 	mk_again
 fi
 
-# late SoC modules: the SoC build drops what does not link, and some SoC modules link against
-# OnePlus' (on the OnePlus 13 the charger, oplus_chg_v2, exports qti_battery_charger_get_prop and
-# register_hboost_event_notifier, which the flash LEDs and qcom-hv-haptics use) -- built before
-# OnePlus' existed. Each dropped one that is still wanted is tried once more, alone, against
-# everything built by now (its objects in out/soc-late, the SoC tree's own Kbuild put back after).
+# 后置 SoC 模块：部分 SoC 模块在早期构建时因依赖 OnePlus 模块（例如 OnePlus 13 的充电驱动
+# oplus_chg_v2 导出的 qti_battery_charger_get_prop、register_hboost_event_notifier 供闪光灯 LED
+# 与 qcom-hv-haptics 使用）而被剔除。此处将仍需要的被剔除模块逐一单独重试（输出到 out/soc-late，
+# 完成后还原 SoC 树原 Kbuild）。
 still_wanted "$W/wanted-late.txt" > /dev/null
-# SoC modules that need WALT itself, not its stubs (struct walt_task_struct)
+# 需要完整 WALT（struct walt_task_struct）而非其桩定义的 SoC 模块
 WALT_USERS="hung_task_enh cpu_mpam"
 if [ -s "$ROOT/out/soc-dropped.txt" ] && [ -f "$S/Kbuild" ]; then
 	cp "$S/Kbuild" "$W/soc-Kbuild.saved"
-	# the SoC tree is built in place: 6.18 refuses a separate-output build (MO=) of a tree with a
-	# modules.order ("The external module source tree is not clean": run 45427714881 built none of
-	# these), so it is set aside meanwhile
+	# SoC 树先前是就地构建的，6.18 拒绝在存在 modules.order 的树上执行分离输出构建（MO=），
+	# 报 "The external module source tree is not clean"（run 45427714881 曾因此全军覆没），故暂移该文件
 	[ -f "$S/modules.order" ] && mv "$S/modules.order" "$W/soc-modules.order.saved"
-	# (not the kernel's own Module.symvers: modpost reads it itself, and twice is "exported twice"
-	# for every kernel symbol -- the late pass failed so in test-48, once it ran at all)
+	# 不要加入内核自身的 Module.symvers：modpost 会自动读取，重复传入会导致所有内核符号报重复导出（test-48）
 	LSYMS="$S/Module.symvers $(find "$W" -name Module.symvers 2>/dev/null | tr '\n' ' ') \
 $(find "$ROOT/out/oplus" "$ROOT/out/extra" -name Module.symvers 2>/dev/null | tr '\n' ' ') \
 $(ls "$ROOT"/out/tp-log/*.symvers 2>/dev/null | tr '\n' ' ') $WSYMS"
@@ -703,8 +660,7 @@ $(ls "$ROOT"/out/tp-log/*.symvers 2>/dev/null | tr '\n' ' ') $WSYMS"
 		rm -rf "$MO" && mkdir -p "$MO"
 		python3 -I "$REF/k618_soc_kbuild.py" kbuild "$S" "$ROOT/out/soc-kconfig/.config" "$O/.config" "$m" \
 			> "$LOG/soc-late-$k.log" 2>&1 || continue
-		# the SoC is configured without WALT (its modules use walt.h's stubs); those that read WALT's
-		# task data have nothing to read without it, so they are built with it once WALT is
+		# SoC 树默认未启用 WALT（走 walt.h 桩定义）；待 WALT 构建后为读取 WALT 任务数据的模块开启对应宏
 		kc=
 		case " $WALT_USERS " in *" $k "*) [ -n "$WSYMS" ] && kc="-DCONFIG_SCHED_WALT_MODULE=1" ;; esac
 		set +e
@@ -723,12 +679,10 @@ $(ls "$ROOT"/out/tp-log/*.symvers 2>/dev/null | tr '\n' ' ') $WSYMS"
 	[ -f "$W/soc-modules.order.saved" ] && mv "$W/soc-modules.order.saved" "$S/modules.order"
 fi
 
-# a second chance for what failed only because something it links against was not built yet when
-# it was tried: modules whose only errors are undefined symbols that are all exported by now (by a
-# module built later in the run, the late SoC modules -- swr_haptics: qcom-hv-haptics'
-# register_hboost_event_notifier -- or one built in the other pass: file_read_record and
-# mm_osvelte's oplus_read_mm_config), and modules left out for a dependency that is built now.
-# Twice: one built here can complete another.
+# 二次重试：针对此前仅因依赖尚未就绪而失败的模块（包括现已由后置模块、后置 SoC 模块如 swr_haptics
+# 依赖 qcom-hv-haptics 的 register_hboost_event_notifier，或另一 pass 模块如 file_read_record 依赖
+# mm_osvelte 的 oplus_read_mm_config 导出的符号），以及因依赖失败被跳过但现依赖已就绪的模块。
+# 最多两轮，以便第一轮构建出的模块解锁后续模块。
 LATE=$(find "$ROOT/out/soc-late" -name Module.symvers 2>/dev/null | tr '\n' ' ')
 SYMS="$SYMS $LATE"
 for round in 1 2; do
@@ -736,8 +690,8 @@ for round in 1 2; do
 	[ "$again" -eq 1 ] || break
 done
 
-# HMBird II's oplus_bsp_sched_ext (scripts/build_walt.sh hmbird), with WALT: it links against
-# oplus_locking_strategy (g_opt_enable), which the OnePlus 13's tree builds only in the second chances
+# 构建 HMBird II 的 oplus_bsp_sched_ext（scripts/build_walt.sh hmbird）：依赖 WALT 及
+# oplus_locking_strategy（g_opt_enable），而后者在 OnePlus 13 树中直到二次重试才构建完成
 if [ "${OP13_HMBIRD:-1}" = 1 ]; then
 	if [ -f "$ROOT/out/waltmods/sched-walt.ko" ]; then
 		set +e
@@ -752,9 +706,9 @@ else
 fi
 
 n=$(still_wanted "$LOG/failed.txt")
-# (a member left out, oplus_bsp_hybridswap_zram with memcomp, is not one)
+# 被排除列表跳过（如启用 memcomp 时的 oplus_bsp_hybridswap_zram）的成员不计入失败
 for d in $MODS_DROP; do sed -i "/^$d\$/d" "$W/sg-held.txt"; done
-# the scheduler group's members held out of pass 2 and still not built
+# 将 pass 2 暂留且最终仍未构建成功的调度器模块组成员追加到 failed.txt
 for m in $(cat "$W/sg-held.txt"); do
 	[ -f "$OUTM/$m.ko" ] || { echo "$m.ko" >> "$LOG/failed.txt"; n=$((n + 1)); }
 done

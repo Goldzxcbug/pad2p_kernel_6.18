@@ -1,21 +1,17 @@
 #!/bin/bash
-# build_display.sh: the display driver, msm_drm, as the OnePlus 13 has it -- its own release of
-# Qualcomm's display techpack (SM8750) with OnePlus' display extension (display-drivers/oplus/SM8750:
-# /dev/oplus_display, /sys/kernel/oplus_display, the panel's brightness, PWM and AOD modes, the
-# ultra-low-power AOD ColorOS' always-on full-screen AOD needs, ...). Its 6.6-era interface (uapi:
-# sde_drm.h, colour blobs) is the one the OnePlus 13's composer speaks.
+# build_display.sh: 构建 OnePlus 13 原厂风格的显示驱动 msm_drm——基于其自有的 Qualcomm
+# display techpack（SM8750）及 OnePlus 显示扩展（display-drivers/oplus/SM8750：/dev/oplus_display、
+# /sys/kernel/oplus_display、面板亮度/PWM/AOD 模式以及 ColorOS 全屏息屏显示所需的超低功耗 AOD 等）。
+# 其 6.6 时代 UAPI（sde_drm.h、色彩 blob 等）与 OnePlus 13 的合成器完全匹配。
 #
-# build_tp.sh builds msm_drm from the OnePlus 15's release, without the extension (its OnePlus 15
-# sources are not the OnePlus 13's panels), with tp_op13_fix.py's stand-ins for what the composer
-# and the panels need from it. That one stays the fallback: this one replaces it in out/tpmods
-# when it builds.
+# build_tp.sh 从 OnePlus 15 开源包构建不含该扩展的 msm_drm（OnePlus 15 源码不适配 OnePlus 13 面板），
+# 仅靠 tp_op13_fix.py 的兼容层维持基础显示，作为回退版本；本脚本构建成功时会替换 out/tpmods 中的版本。
 #
-# Run after build_vendor.sh: the extension links against OnePlus' modules (projectinfo, FPGA notify,
-# touch notify, trackpoint; built there and by build_extra.sh), and nothing links against msm_drm.
-# Sources: build_vendor.sh's copy of the OnePlus 13's tree (out/vendor/op13/tree), with the 6.6 ->
-# 6.18 sweeps it applied to every OnePlus 13 source, then this driver's own fixes and the
-# extension's Kbuild lines (scripts/disp_op13_fix.py). Headers of the techpacks it calls into
-# (hardware fences, synx, ...) are build_tp.sh's, which built them. Log in out/display-log.
+# 需在 build_vendor.sh 之后运行：显示扩展链接至多个 OnePlus 模块（projectinfo、FPGA notify、
+# touch notify、trackpoint），且无其他模块依赖 msm_drm。源码取自 build_vendor.sh 预处理后的
+# OnePlus 13 副本（out/vendor/op13/tree，已完成 6.6 -> 6.18 批量适配），再应用显示驱动专属修复和
+# 扩展 Kbuild 配置（scripts/disp_op13_fix.py）。依赖的 techpack 头文件（hw_fence、synx 等）复用
+# build_tp.sh 的构建目录。日志位于 out/display-log。
 set -e
 . "$(dirname "$0")/env.sh"
 P1=$ROOT/out/vendor/op13
@@ -29,7 +25,7 @@ rm -rf "$B" "$LOG" && mkdir -p "$B" "$LOG"
 [ -f "$SRC/msm/Kbuild" ] || { echo "build_display: no OnePlus 13 tree from build_vendor.sh ($SRC)"; exit 1; }
 [ -f "$OUTM/msm_drm.ko" ] && [ -f "$ROOT/out/tp-log/display.symvers" ] \
 	|| { echo "build_display: build_tp.sh's msm_drm is missing"; exit 1; }
-# next to the techpacks it includes from by relative paths (../mm-drivers/...), as in build_tp.sh
+# 与依赖的 techpack 并列摆放，以满足 ../mm-drivers/... 等相对路径包含（与 build_tp.sh 布局一致）
 D=$B/display-drivers
 cp -r --reflink=auto "$SRC" "$D"
 for r in "$TP"/*; do
@@ -45,13 +41,13 @@ MMINC="$TP/synx-kernel/msm/synx $TP/synx-kernel/include $TP/synx-kernel/include/
 EI=; for i in $MMINC; do EI="$EI -I$i"; done
 TPCONF=$ROOT/out/tp-autoconf.h
 [ -f "$TPCONF" ] || soc_autoconf "$TPCONF" techpacks
-# the modules' symbols as build_walt.sh takes them, but the OnePlus 15 msm_drm's (exported twice
-# otherwise); not the kernel's own Module.symvers (modpost reads it itself)
+# 收集模块符号表（方式同 build_walt.sh），但排除 OnePlus 15 msm_drm 的符号表以避免重复导出，
+# 同时不传入内核自身的 Module.symvers（modpost 会自行读取）
 SYMS="$S/Module.symvers $(ls "$ROOT"/out/tp-log/*.symvers 2>/dev/null | grep -v '/display\.symvers$' | tr '\n' ' ') \
 $(find "$ROOT/out/vendor" "$ROOT/out/oplus" "$ROOT/out/extra" -name Module.symvers 2>/dev/null | tr '\n' ' ')"
 start=$(date +%s)
 set +e
-# OnePlus' headers by OnePlus' paths (<soc/oplus/...>) as build_vendor.sh made them for this tree
+# 使用 build_vendor.sh 为本树准备的 OnePlus 头文件目录（<soc/oplus/...>）
 # shellcheck disable=SC2086
 "${KMAKE[@]}" M="$D" modules -j"$J" KERNEL_SRC="$C" KERNEL_ROOT="$C" \
 	CONFIG_ARCH_SUN=y KBUILD_EXTRA_SYMBOLS="$SYMS" \

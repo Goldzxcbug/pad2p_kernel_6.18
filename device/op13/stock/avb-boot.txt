@@ -1,9 +1,7 @@
-# Stock boot image AVB properties (scripts/build_bootimg.sh writes them into the boot image's
-# hash footer). Extracted from the stock OnePlus Pad 2 Pro (OPD2413) boot image (Pad2PRO_11.12,
-# 96 MiB partition, avbtool 1.3.0, SHA256_RSA4096). The bootloader reports a flashed boot's
-# os_version and security_patch to the TEE (KeyMint); without them a flashed kernel stops at the
-# ColorOS logo and restarts into recovery while `fastboot boot` runs fine. A ROM update that raises
-# boot's patch level requires updating these values from the new stock boot image.
+# 原厂 boot 镜像 AVB 属性（由 scripts/build_bootimg.sh 写入哈希 footer），
+# 提取自一加平板 2 Pro（OPD2413）原厂 boot 镜像（Pad2PRO_11.12，96 MiB，avbtool 1.3.0，SHA256_RSA4096）。
+# Bootloader 会将 os_version 与 security_patch 上报给 TEE（KeyMint）；若 ROM 升级提升了
+# 安全补丁日期，需从新原厂 boot 镜像同步更新以下属性。
 os_version=15
 security_patch=2026-05-01
 fingerprint=qti/sun/sun:15/AP3A.240617.008/1777387466197:user/release-keys

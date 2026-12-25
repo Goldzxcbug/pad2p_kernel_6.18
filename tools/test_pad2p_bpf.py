@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Host regression test for Android's loader -> netd sequence on a prepared ACK tree.
+"""针对已准备好的 ACK 源码树，验证 Android loader -> netd 序列的宿主机回归测试。
 
-Compile the actual OPD2413 sysctl and permission branches with simulated
-credentials. This does not load programs, run a guest kernel or test Android.
+使用模拟凭证编译真实的 OPD2413 sysctl 与权限判断分支。
+本测试不加载 BPF 程序、不运行客户机内核，也不测试完整 Android 环境。
 """
 from pathlib import Path
 import subprocess
@@ -17,7 +17,7 @@ def section(start, end):
     return source[first:source.index(end, first)]
 
 
-# Both the syscall LSM hook and the map-object hook must remain in the path.
+# 系统调用 LSM 钩子与 map 对象钩子必须同时保留在执行路径中。
 dispatch = section('static int __sys_bpf(', 'case BPF_MAP_LOOKUP_ELEM:')
 assert dispatch.index('security_bpf(') < dispatch.index('map_create(&attr')
 create = section('static int map_create(', 'return bpf_token_create(attr);')

@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
-"""tp_fix.py <ref kernel-6.18 dir> <techpack root>: the reference's techpack edits
-(k618_tp_fix.py) that are not Xiaomi- or kalama-specific, applied the same way.
+"""tp_fix.py <ref kernel-6.18 dir> <techpack root>：复用参考仓的 techpack 修复项
+（k618_tp_fix.py），过滤掉小米或 kalama 专属改动后以相同方式应用。
 
-The reference's list mixes 6.12 -> 6.18 build fixes with the Xiaomi 13 family's device work (its
-display extension, the 13 Ultra's camera, kalama's IPA layout, the 5.15 video/EVA copies) and with
-adaptations to its ROM's 5.15-era user space (smcinvoke's 32-bit ABI, synx v1, display structs).
-For the OnePlus 13 (sun) only the build fixes apply: its 6.6-era user space speaks the 6.12
-release's smcinvoke ABI word for word (include/uapi/linux/smcinvoke.h is identical in OnePlus'
-SM8750 and SM8850 sources). So edits whose text names a Xiaomi model, mi_disp, kalama, the 5.15
-copies or 5.15 itself are skipped, as are the smcinvoke ABI headers' and the generated Xiaomi
-display files. Idempotent."""
+参考仓清单混合了 6.12 -> 6.18 构建修复与小米 13 系列设备适配（显示扩展、13 Ultra 相机、
+kalama IPA 布局、5.15 video/EVA 副本）及其 ROM 5.15 时代用户空间兼容（smcinvoke 32 位 ABI、
+synx v1、显示结构体）。OnePlus 13（sun）只需构建修复：其 6.6 时代用户空间与 6.12 版本的
+smcinvoke ABI 完全一致（一加 SM8750 与 SM8850 源码中的 include/uapi/linux/smcinvoke.h 逐字相同）。
+因此跳过文本中涉及小米机型、mi_disp、kalama、5.15 副本或 5.15 字样的修改项，并跳过 smcinvoke ABI
+头文件及生成的小米显示文件。具备幂等性。"""
 
 import os
 import re
@@ -17,21 +15,19 @@ import sys
 
 DEVICE = re.compile(r"xiaomi|\bmi_|k618_mi|mi_disp|ultra|nuwa|ishtar|fuxi|kalama|madrid|panel_id"
                     r"|-515|_515|k618_ois|k618_park|5\.15|5_15"
-                    # the reference's NFC probe tracing (its header is not generated here) and its
-                    # removal of OnePlus' boot_mode.h from nxp's i2c_drv.c, whose OnePlus 13 copy
-                    # uses get_boot_mode() (factory mode)
+                    # 参考仓的 NFC probe 跟踪（本仓不生成其头文件）以及从 nxp i2c_drv.c 移除一加 boot_mode.h
+                    # 的操作（OnePlus 13 副本需要其中的 get_boot_mode() 供工厂模式使用）
                     r"|K618_NFC_STEP|own boot driver", re.I)
-# the smcinvoke ABI the reference narrowed to 5.15's (both copies of the header)
+# 参考仓将 smcinvoke ABI 缩窄回 5.15 版本（两份头文件副本）
 SKIP_FILES = ("securemsm-kernel/include/uapi/linux/smcinvoke.h", "securemsm-kernel/include/linux/smcinvoke.h",
-              # the camera interconnect lookup redirected for Xiaomi's 5.15 DT: its wrapper is skipped
-              # as 5.15-specific, its rename was not -- camera lost cam_soc_bus_client_register
-              # (test-48). The OnePlus 13's DT (a 6.6 one) has the path names 6.5+ needs.
+              # 为适配小米 5.15 DT 重定向的相机 interconnect 查询：其包装函数按 5.15 专属跳过，
+              # 但重命名未跳过导致相机丢失 cam_soc_bus_client_register（test-48）。
+              # OnePlus 13 的 DT（6.6 时代）本身已具备 6.5+ 所需的路径名。
               "camera-kernel/drivers/cam_utils/cam_soc_icc.c")
 SKIP_GENERATED = ("display-drivers/msm/mi_disp_k618.c", "display-drivers/msm/mi_disp_k618.h")
-# edits that set a field only some trees' structs have: applied only where the given header declares
-# it. The reference's 6.12 camera bus description has ubwc_clients_mask, the OnePlus 13's 6.6
-# camera tree does not: there it broke the build, and the OnePlus 15's camera driver was used, whose
-# interface the OnePlus 13's CamX does not speak (test-57: camera black, the provider stuck)
+# 仅在部分源码树结构体中存在字段的修改项：仅当指定头文件声明该字段时才应用。
+# 参考仓 6.12 相机总线描述有 ubwc_clients_mask，而 OnePlus 13 的 6.6 相机树没有：盲目应用会导致
+# 编译失败并回退到 OnePlus 15 相机驱动，其接口与 OnePlus 13 CamX 不兼容（test-57：相机黑屏、provider 卡死）
 NEEDS_FIELD = {"ubwc_clients_mask":
                "camera-kernel/drivers/cam_isp/isp_hw_mgr/isp_hw/vfe_hw/vfe_bus/cam_vfe_bus_ver3.h"}
 SKIP_REPOS = ("video-driver-515", "eva-kernel-515")
@@ -69,9 +65,9 @@ def main(argv):
                 if old in text:
                     open(p, "w", encoding="utf-8", errors="surrogateescape", newline="").write(text.replace(old, new))
                     swept += 1
-    # the device edits, and with them every edit using a k618_ name only a device edit defines (the
-    # Xiaomi Wi-Fi file names: the regdb edit names k618_regdb_name, which the skipped Xiaomi block
-    # defines -- applied alone, cnss2 did not build)
+    # 剔除设备专属修改项，同时连带剔除所有引用了仅由设备修改项定义的 k618_ 符号的修改项
+    # （例如小米 Wi-Fi 文件名：regdb 修改项引用了被跳过的小米块中定义的 k618_regdb_name，
+    # 单独应用会导致 cnss2 无法编译）
     def device(rel, old, new):
         return rel.split("/")[0] in SKIP_REPOS or rel in SKIP_FILES or DEVICE.search(rel + old + new)
     DEF = re.compile(r"^[ \t]*(?:(?:static|const|unsigned|signed|struct\s+\w+|enum\s+\w+|\w+_t|char|int|long|"
@@ -105,7 +101,7 @@ def main(argv):
             skipped += 1
             continue
         text = open(path, encoding="utf-8", errors="surrogateescape").read()
-        # the reference's idempotency rules (k618_tp_fix.py main())
+        # 沿用参考仓的幂等判定规则（k618_tp_fix.py main()）
         if old in new:
             if new in text:
                 continue
@@ -117,8 +113,8 @@ def main(argv):
             continue
         open(path, "w", encoding="utf-8", errors="surrogateescape", newline="").write(text.replace(old, new))
         applied += 1
-    # smcinvoke: an error line for every reply without piggybacked data, 500 and more a boot; nothing is
-    # wrong then (JlANBA/op13_kernel_6.18 9dcbdbb)
+    # smcinvoke：每条不带附带数据的回复都会打一行错误日志，单次开机 500+ 行，实际并非异常
+    # （JlANBA/op13_kernel_6.18 9dcbdbb）
     smc = os.path.join(root, "securemsm-kernel/smcinvoke/compat/smcinvoke.c")
     if os.path.exists(smc):
         text = open(smc, encoding="utf-8", errors="surrogateescape", newline="").read()

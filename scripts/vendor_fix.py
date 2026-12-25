@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""vendor_fix.py [--if-present] [--only <text>] <tree>: fixes to OnePlus' driver sources that are not 6.6 -> 6.18 API
-changes -- warnings on 6.18 and log floods. Idempotent. From walunt236/op13_kernel_6.18 (opt/vendor_fix.py:
-a5eca7a, 295bf77, fc17264, b4c1b2e, b9e8508, e408d28).
+"""vendor_fix.py [--if-present] [--only <text>] <tree>：一加驱动源码中非 6.6 -> 6.18 API 变更类的修复
+——包括 6.18 上的运行时告警与日志刷屏治理。具备幂等性。源自 walunt236/op13_kernel_6.18
+（opt/vendor_fix.py：a5eca7a、295bf77、fc17264、b4c1b2e、b9e8508、e408d28）。
 
-scripts/build_vendor.sh runs it on the OnePlus 13 tree after prepare (so after oplus_fix.py and the
-6.18 sweeps); scripts/build_display.sh copies the display driver from that tree, so the display's fixes
-reach it too. scripts/build_extra.sh (touch) runs it with --if-present on each directory it copies:
-only the files that are there are fixed. On the OnePlus 15 tree, of which only a few drivers are
-built (Wi-Fi among them), build_vendor.sh runs just its Wi-Fi fixes (--only qcacld). Every fix must find its anchor exactly once in each file it
-matches, or the build stops; without --if-present, a fix that matches no file at all stops it too.
+scripts/build_vendor.sh 在 prepare 之后（即 oplus_fix.py 和 6.18 通用替换之后）对 OnePlus 13 源码树
+运行本脚本；scripts/build_display.sh 直接从该树复制显示驱动，因此显示修复也一并生效。
+scripts/build_extra.sh（触控）对每个复制出来的目录附带 --if-present 运行，仅修复存在的文件。
+对于 OnePlus 15 源码树（仅构建其中少数驱动，含 Wi-Fi），build_vendor.sh 使用 --only qcacld 仅应用
+Wi-Fi 修复。每项修复必须在所匹配的每个文件中恰好找到一次锚点，否则中止构建；未传 --if-present 时，
+匹配不到任何文件的修复项同样中止构建。
 """
 import os
 import pathlib
@@ -16,7 +16,7 @@ import sys
 
 args = sys.argv[1:]
 IF_PRESENT = False
-ONLY = None	# --only <text>: just the fixes whose file pattern contains it
+ONLY = None	# --only <text>：仅执行文件路径模式包含该子串的修复项
 while args and args[0].startswith("--"):
     if args[0] == "--if-present":
         IF_PRESENT = True
@@ -28,15 +28,13 @@ while args and args[0].startswith("--"):
         sys.exit(f"vendor_fix: unknown option {args[0]}")
 T = os.path.abspath(args[0])
 
-# (file glob in the tree, old text, new text, marker of a file already fixed). A glob matches every
-# copy: prepare turned the tree's directory links into copies (charger/bazel/v2 -> ../v2 is a real
-# directory), and the Bazel definitions build the copy, so each one is fixed, each with its anchor
-# exactly once
+# (源码树内文件 glob, 旧文本, 新文本, 已修复标记)。glob 会命中所有副本：prepare 已将源码树中的
+# 目录软链展开为真实目录副本（如 charger/bazel/v2 -> ../v2），Bazel 定义实际编译的是副本，
+# 因此每个副本都需修复，且各自锚点恰好出现一次
 FIXES = [
-    # Multi-bus smart PA layouts (e.g. OPD2413 has AW882XX on both i2c-4 and i2c-9 at
-    # 0x34/0x35/0x36) collide when proc entries only use the 7-bit I2C address, causing
-    # proc_register() WARNINGs. Include the I2C adapter number (still matching SELinux's
-    # genfscon "/audio_pa_i2c_aging/pa_.*") and guard proc_mkdir() against concurrent probes.
+    # 多总线智能功放布局（如 OPD2413 在 i2c-4 和 i2c-9 上同时挂有 0x34/0x35/0x36 的 AW882XX）若仅以
+    # 7 位 I2C 地址命名 proc 节点会发生冲突，触发 proc_register() WARNING。现加入 I2C 适配器编号
+    # （仍匹配 SELinux 的 genfscon "/audio_pa_i2c_aging/pa_.*"），并加锁保护并发 probe 下的 proc_mkdir()。
     (
         "vendor/oplus/kernel/audio/codecs/aw882xx/aw882xx.c",
         'static struct proc_dir_entry *fpga_audio_pa_proc_dir = NULL;\n'
@@ -84,9 +82,9 @@ FIXES = [
         '}\n',
         'fpga_audio_pa_proc_lock',
     ),
-    # Linux 6.18 kernel_read() requires proc_read_iter (seq_read_iter); plain .proc_read fails
-    # with "kernel read not supported for file /game_opt/game_pid". Convert game_pid to single_open
-    # + seq_read_iter so both userland cat and in-kernel HMBird II auto-attach can read it cleanly.
+    # Linux 6.18 的 kernel_read() 要求实现 proc_read_iter（seq_read_iter）；仅实现 .proc_read 会报
+    # "kernel read not supported for file /game_opt/game_pid"。将 game_pid 改为 single_open + seq_read_iter，
+    # 兼顾用户态 cat 与内核态 HMBird II 自动附着读取。
     (
         "vendor/oplus/kernel/cpu/game_opt/task_util.c",
         'static ssize_t game_pid_proc_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)\n'
@@ -184,8 +182,8 @@ FIXES = [
         '}\n',
         'fpga_audio_pa_proc_lock',
     ),
-    # An unplugged UFCS policy engine can sleep indefinitely between handshakes.
-    # TASK_IDLE still works with wake_up(), and kthread_stop must end this wait.
+    # 未插电时 UFCS 策略引擎会在两次握手间无限期休眠。
+    # TASK_IDLE 仍可被 wake_up() 唤醒，且需允许 kthread_stop 退出等待。
     (
         "vendor/oplus/kernel/charger/**/v2/ufcs/ufcs_policy_engine.c",
         "\t\twait_event(class->sm_wq, class->sm_task_wakeup);\n"
@@ -206,8 +204,7 @@ FIXES = [
         )
         for value in ("true", "false")
     ],
-    # A successful zero-cycle reading is valid. Keep the vendor's handling of
-    # missing cells in a dual-gauge pack, and report genuine errors separately.
+    # 成功读到 0 循环次数是合法值。保留厂商在双电量计电池包中对缺失电芯的处理，同时单独报告真正错误。
     (
         "vendor/oplus/kernel/charger/**/v2/mms/oplus_mms_gauge.c",
         '\tif ((rc < 0) || (main_cc <= 0)) {\n'
@@ -225,10 +222,10 @@ FIXES = [
         '\t\tif (rc < 0 || sub_cc <= 0) {\n',
         'if (rc < 0 || sub_cc < 0)',
     ),
-    # the charger's plc made /proc/charger/plc at probe with proc_mkdir("charger/plc", NULL), while
-    # /proc/charger is oplus_chg_comm.c's. On 6.18 plc probes first: __xlate_proc_name warned "name
-    # 'charger/plc'" and the entry was not made anyway. Without /proc/charger it now logs a line and
-    # makes no proc entries (its protocols' proc setup skips a NULL plc_entry); nothing uses them
+    # 充电 plc 驱动在 probe 时通过 proc_mkdir("charger/plc", NULL) 创建 /proc/charger/plc，而
+    # /proc/charger 归属 oplus_chg_comm.c。6.18 上 plc 先于后者 probe，__xlate_proc_name 触发
+    # "name 'charger/plc'" 告警且目录本来就建不成。现检查 /proc/charger 尚不存在时只打印一行日志并跳过创建
+    # （各协议的 proc 初始化会跳过 NULL plc_entry）；实际也无使用者依赖它们
     (
         "vendor/oplus/kernel/charger/**/oplus_chg_plc.c",
         '\tchip->plc_entry = proc_mkdir("charger/plc", NULL);\n',
@@ -252,17 +249,14 @@ FIXES = [
         "op13: kern_path",
     ),
 
-    # Wi-Fi: cnss2 (built from this tree) calls back into qca_cld3_peach_v2 (built from the OnePlus
-    # 15's, check_op15_fallback.sh) through struct cnss_wlan_driver.update_status. The two trees'
-    # cnss2.h declare it with different second parameters: uint32_t here, enum cnss_driver_status in
-    # the OnePlus 15's, which qcacld's pld_pcie_uevent() is written against. The same ABI, but kCFI
-    # hashes the prototype (0x88c0ad96 here, 0xba009050 for the target), so the call trapped and
-    # panicked: "CFI failure at cnss_pci_update_status ... (target: pld_pcie_uevent ...)" on every
-    # reboot (cnss_reboot_notifier sends CNSS_FW_DOWN, after init's shutdown), and on a Wi-Fi firmware
-    # recovery (CNSS_RECOVERY) too. C takes either prototype for the other (the enum's compatible type
-    # is unsigned int), so nothing warned at build time. This tree's header gets the OnePlus 15's
-    # prototype, and so does this tree's own qcacld (pass 1 tries it first): whichever qcacld is
-    # built, both sides hash the same
+    # Wi-Fi：本树构建的 cnss2 通过 struct cnss_wlan_driver.update_status 回调 OnePlus 15 树构建的
+    # qca_cld3_peach_v2（见 check_op15_fallback.sh）。两棵树的 cnss2.h 第二参数类型不同：本树为 uint32_t，
+    # OnePlus 15 树为 enum cnss_driver_status（qcacld 的 pld_pcie_uevent() 按此编写）。虽 ABI 等价，
+    # 但 kCFI 会对函数原型哈希（本侧 0x88c0ad96，目标侧 0xba009050），导致调用触发陷阱并 panic：
+    # "CFI failure at cnss_pci_update_status ... (target: pld_pcie_uevent ...)" —— 每次重启
+    # （cnss_reboot_notifier 在 init 关机后发送 CNSS_FW_DOWN）或 Wi-Fi 固件恢复（CNSS_RECOVERY）均会崩溃。
+    # 因 enum 的兼容类型为 unsigned int，C 编译器不会告警。此处将本树头文件及本树 qcacld（pass 1 会先尝试
+    # 构建本树版本）统一为 OnePlus 15 的原型，确保无论构建哪一版 qcacld，两侧 kCFI 哈希一致
     (
         "vendor/qcom/opensource/wlan/platform/inc/cnss2.h",
         "\tvoid (*update_status)(struct pci_dev *pdev, uint32_t status);\n",
@@ -270,8 +264,7 @@ FIXES = [
         "\t\t\t      enum cnss_driver_status status);\n",
         "op13: qcacld's prototype, for kCFI",
     ),
-    # (the marker is the enum parameter itself: the OnePlus 15 tree's copy, which the --only qcacld
-    # run also matches, has it already and is left alone)
+    # （标记即 enum 参数本身：--only qcacld 也会匹配到的 OnePlus 15 树副本已具备该原型，会被自动跳过）
     (
         "vendor/qcom/opensource/wlan/qcacld-3.0/core/pld/src/pld_pcie.c",
         "static void pld_pcie_uevent(struct pci_dev *pdev, uint32_t status)\n",
@@ -280,10 +273,9 @@ FIXES = [
         "enum cnss_driver_status status)",
     ),
 
-    # display: sde_crtc's enable called drm_crtc_set_max_vblank_count(crtc, INT_MAX) every time the
-    # CRTC came on. DRM wants that while vblank is off (inmodeset); some screen-on paths do not turn it
-    # off first, and it warned (drm_vblank.c, a full stack and module list) on screen on. The value is
-    # always INT_MAX and nothing else changes it: set once, the same state without the warning
+    # 显示：sde_crtc 每次启用 CRTC 都会调用 drm_crtc_set_max_vblank_count(crtc, INT_MAX)。
+    # DRM 要求在 vblank 关闭（inmodeset）时调用；部分亮屏路径未先关闭 vblank，导致亮屏触发 drm_vblank.c
+    # 警告（带完整调用栈与模块列表）。该值恒为 INT_MAX 且无他处修改：仅首次设置即可达到相同状态且无警告
     (
         "vendor/qcom/opensource/display-drivers/msm/sde/sde_crtc.c",
         "\t\t\t\tdrm_crtc_set_max_vblank_count(crtc, INT_MAX);\n",
@@ -293,13 +285,11 @@ FIXES = [
         "op13: set once (scripts/vendor_fix.py)",
     ),
 
-    # ---- log floods: info-level lines logged per event or every second, at most 3 a minute per call
-    # site, the rest dropped (no "callbacks suppressed" line). Occasional lines (state changes, probe
-    # results) are not affected; error and warning levels are not touched. The top of an 18-minute
-    # dmesg on 6.18: oplus_btuart_ux 7187 lines, the charger's chg_info ~5000 and its
-    # oplus_charge_info ~1000, eSIM's GPIO ioctl trace ~1600.
-    # the charger v2's chg_info, per call site at the default level; oplus_log_level raised to
-    # ALL_ERR still logs everything
+    # ---- 日志刷屏治理：将按事件或每秒输出的 info 级日志限流为每调用点每分钟最多 3 条，其余静默丢弃
+    # （不输出 "callbacks suppressed"）。偶发日志（状态变化、probe 结果）不受影响；不改动 error/warning 级别。
+    # 6.18 开机 18 分钟 dmesg 排行：oplus_btuart_ux 7187 行、充电 chg_info 约 5000 行及 oplus_charge_info
+    # 约 1000 行、eSIM GPIO ioctl 跟踪约 1600 行。
+    # 充电 v2 的 chg_info 在默认日志级别下按调用点限流；若将 oplus_log_level 调高至 ALL_ERR 仍全量输出
     (
         "vendor/oplus/kernel/charger/**/v2/include/oplus_chg.h",
         "extern int oplus_log_level;\n",
@@ -320,8 +310,8 @@ FIXES = [
         "\t\t\tprintk(KERN_INFO \"[INFO]: OPLUS_CHG\" pr_fmt(fmt),      \\\n",
         "oplus_log_level >= LOG_LEVEL_INFO && OP13_RL()",
     ),
-    # oplus_fix.py's chg_err limit (3 lines per 10 s per call site) also printed "<func>: N callbacks
-    # suppressed" every period (237 lines in 42 minutes): the same limit, without that line
+    # oplus_fix.py 对 chg_err 的限流（每调用点每 10 秒 3 条）每周期还会打印 "<func>: N callbacks suppressed"
+    # （42 分钟 237 行）：保持同等限流但关闭该提示行
     (
         "vendor/oplus/kernel/charger/**/v2/include/oplus_chg.h",
         "static DEFINE_RATELIMIT_STATE(k618_chg_rs, 10 * HZ, 3);",
@@ -329,7 +319,7 @@ FIXES = [
         "RATELIMIT_STATE_INIT_FLAGS(k618_chg_rs, 10 * HZ, 3, RATELIMIT_MSG_ON_RELEASE);",
         "RATELIMIT_STATE_INIT_FLAGS(k618_chg_rs",
     ),
-    # the charger v2's status line (oplus_charge_info, about once a second)
+    # 充电 v2 状态行（oplus_charge_info，约每秒一条）
     (
         "vendor/oplus/kernel/charger/**/v2/monitor/oplus_monitor_core.c",
         '\tprintk(KERN_INFO "OPLUS_CHG[oplus_charge_info]: "\n',
@@ -337,7 +327,7 @@ FIXES = [
         '\tprintk(KERN_INFO "OPLUS_CHG[oplus_charge_info]: "\n',
         "op13: rate-limited (scripts/vendor_fix.py)",
     ),
-    # Bluetooth UART scheduling: a line from its kprobe handler on every redirect
+    # 蓝牙 UART 调度：kprobe 处理函数每次重定向都打印一行
     (
         "vendor/oplus/kernel/bluetooth/**/oplus_btuart_ux.c",
         '\t\tpr_info("oplus_btuart_ux: handler: redirecting to oplus_bt_tty workqueue\\n");\n',
@@ -353,7 +343,7 @@ FIXES = [
         "#include <linux/kprobes.h>\n#include <linux/ratelimit.h>\t/* op13 (scripts/vendor_fix.py) */\n",
         "#include <linux/ratelimit.h>\t/* op13",
     ),
-    # eSIM's GPIO ioctl trace (two info lines per ioctl)
+    # eSIM 的 GPIO ioctl 跟踪（每次 ioctl 输出两行 info）
     (
         "vendor/oplus/kernel/network/**/oplus_network_esim.c",
         "#define OPLUS_GPIO_MSG(a, arg...) \\\n"
@@ -372,47 +362,45 @@ FIXES = [
     ),
 ]
 
-# ---- per call site: a log call statement becomes "{ if (<3 a minute>) <call>; }", built only from what
-# printk.h already includes (ratelimit_types.h: RATELIMIT_STATE_INIT_FLAGS, __ratelimit), and braced so
-# an unbraced if/else branch keeps its meaning. (file glob, the call's opening text). A glob starting
-# with **/ matches by the end of the path: the OnePlus 13 tree and build_extra.sh's one-directory
-# copies alike. Counts are from the first 18 minutes of a 6.18 boot
+# ---- 按调用点包裹：将单条日志调用语句改写为 "{ if (<每分钟最多 3 次>) <call>; }"，仅依赖 printk.h 已包含
+# 的符号（ratelimit_types.h：RATELIMIT_STATE_INIT_FLAGS、__ratelimit），外层花括号保证无括号的 if/else
+# 分支语义不变。元素为 (文件 glob, 调用开头文本)。以 **/ 开头的 glob 按路径后缀匹配，同时兼容 OnePlus 13
+# 完整树与 build_extra.sh 的单目录副本。括号内计数来自 6.18 开机前 18 分钟日志
 RL_MARK = "/* op13: rate-limited (scripts/vendor_fix.py) */"
 RL_COND = ("({ static struct ratelimit_state op13_rs = RATELIMIT_STATE_INIT_FLAGS(op13_rs, 60 * HZ, 3, "
            "RATELIMIT_MSG_ON_RELEASE); __ratelimit(&op13_rs); })")
 RL_WRAP = [
-    # display: ADFR, a line per refresh-rate decision (378)
+    # 显示：ADFR，每次刷新率决策一行（378）
     ("**/display-drivers/oplus/SM8750/oplus_adfr.c",
      'ADFR_INFO("auto_mode:%u[%d],sa_min_fps:%u[%d],sw_fps:%u,handled:0x%02x\\n",'),
-    # display: the fingerprint HBM backlight level, per change (322)
+    # 显示：指纹 HBM 背光等级，每次变化一行（322）
     ("**/display-drivers/oplus/SM8750/oplus_onscreenfingerprint.c", 'OFP_INFO("backlight lvl:%u\\n", bl_level);'),
-    # display: every partial-update region (294)
+    # 显示：每次局部刷新区域一行（294）
     ("**/display-drivers/msm/dsi/dsi_panel.c", 'DSI_INFO("[%s] send roi x %d y %d w %d h %d\\n", panel->name,'),
-    # the alert slider: every panel event, at pr_err level (436)
+    # 三段式开关：每次面板事件以 pr_err 级别打印（436）
     ("**/tri_state_key/oplus_tri_key.c", 'TRI_KEY_LOG("Notification type:%d, early_trigger:%d",'),
-    # Synaptics touch: every panel event and refresh-rate change (436 + 340; build_extra.sh)
+    # Synaptics 触控：每次面板事件与刷新率切换（436 + 340；build_extra.sh）
     ("**/synaptics_hbp/syna_tcm2.c", 'LOGI("Notification type:%d, early_trigger:%d",'),
     ("**/synaptics_hbp/syna_tcm2.c", 'LOGI("shashank:Received fps change old fps:%d new fps:%d\\n",'),
-    # counts below from 42 minutes of a 6.18 boot (80531 lines)
-    # display: the reference port's bring-up traces (its k618_tp_fix.py), pr_err, one each per screen on (496)
+    # 以下计数来自 6.18 运行 42 分钟日志（共 80531 行）
+    # 显示：参考移植的 bring-up 跟踪日志（k618_tp_fix.py），pr_err 级别，每次亮屏各一行（496）
     ("**/display-drivers/msm/dsi/dsi_display.c", 'pr_err("k618_disp: prepare\\n");'),
     ("**/display-drivers/msm/dsi/dsi_display.c", 'pr_err("k618_disp: display enable\\n");'),
     ("**/display-drivers/msm/dsi/dsi_panel.c", 'pr_err("k618_disp: panel enable\\n");'),
-    # display: each mode set's transfer parameters (496)
+    # 显示：每次模式切换的传输参数（496）
     ("**/display-drivers/msm/dsi/dsi_display.c",
      'DSI_INFO("mdp_transfer_time=%d, hactive=%d, vactive=%d, fps=%d, h_skew=%d, clk_rate=%llu, h_sync_width=%d,\\'),
     ("**/display-drivers/msm/dsi/dsi_display.c",
      'DSI_INFO("mdp_transfer_time=%d, hactive=%d, vactive=%d, fps=%d, clk_rate=%llu\\n",'),
-    # display: ADFR's status reset (495), the panel command trace (484 + 305), the backlight register
-    # read-back (323), the backlight delay count (222)
+    # 显示：ADFR 状态重置（495）、面板命令跟踪（484 + 305）、背光寄存器回读（323）、背光延时计数（222）
     ("**/display-drivers/oplus/SM8750/oplus_adfr.c",
      'ADFR_INFO("sa status reset: auto_mode:%u,sa_min_fps:%u,sa_high_precision_fps:%u\\n",'),
     ("**/display-drivers/oplus/SM8750/oplus_adfr.c", 'ADFR_INFO("sa status reset: auto_mode:%u,sa_min_fps:%u\\n",'),
     ("**/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c", 'OPLUS_DSI_DEBUG_DCS("dsi_cmd: %s\\n", buf);'),
     ("**/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c",
      'ADFR_DEBUG("[%s] dsi_cmd: %s, count=%d\\n", panel->oplus_panel.vendor_name,'),
-    # (that one prints only with oplus_adfr_idle_min_fps_log set; the same function's next two print
-    # on every panel command: 22 + 23 lines in a boot's first two minutes; walunt236, f1d4ff8)
+    # （上一条仅在开启 oplus_adfr_idle_min_fps_log 时打印；同函数紧随其后的两条对每条面板命令都打印：
+    # 开机前两分钟 22 + 23 行；walunt236，f1d4ff8）
     ("**/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c",
      'ADFR_INFO("[%s] dsi_cmd: %s, count=%d\\n", panel->oplus_panel.vendor_name,'),
     ("**/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c",
@@ -420,18 +408,17 @@ RL_WRAP = [
     ("**/display-drivers/oplus/SM8750/oplus_display_bl.c",
      'OPLUS_DSI_INFO("bl_lvl=%u, read panel reg of 52=%u\\n", bl_lvl, bl_52_lvl);'),
     ("**/display-drivers/oplus/SM8750/oplus_display_bl.c", 'DSI_INFO("invalid disable_delay_bl_count\\n");'),
-    # fingerprint (uff): its wakelock ioctls, a line each way (327 + 327)
+    # 指纹（uff）：wakelock ioctl，启用/禁用各一行（327 + 327）
     ("**/fingerprints/bsp/uff/driver/fp_driver.c", 'pr_info("%s FP_IOC_WAKELOCK_TIMEOUT_ENABLE\\n", __func__);'),
     ("**/fingerprints/bsp/uff/driver/fp_driver.c", 'pr_info("%s FP_IOC_WAKELOCK_TIMEOUT_DISABLE\\n", __func__);'),
-    # Wi-Fi (qca_cld3_peach_v2, from the OnePlus 15 tree: --only qcacld): a line on every suspend and
-    # resume (393 + 384)
+    # Wi-Fi（qca_cld3_peach_v2，源自 OnePlus 15 树：--only qcacld）：每次休眠与唤醒各一行（393 + 384）
     ("**/qcacld-3.0/components/pmo/core/src/wlan_pmo_suspend_resume.c", 'pmo_info("drv wow is enabled");'),
     ("**/qcacld-3.0/components/pmo/core/src/wlan_pmo_suspend_resume.c", 'pmo_info("Host wakeup indication sent to fw");'),
 ]
 
 
 def stmt_end(t, i):
-    """index just past the ';' that ends the call statement starting at t[i] (parentheses and literals aware)"""
+    """返回从 t[i] 开始的函数调用语句结尾分号 ';' 之后的下标（支持嵌套括号与字符/字符串字面量）。"""
     j = t.index("(", i)
     depth, k = 0, j
     while k < len(t):
@@ -457,8 +444,8 @@ def stmt_end(t, i):
 
 def files(pattern):
     if pattern.startswith("**/"):
-        # by the end of the full path, the tree's own directory included: build_extra's copy of
-        # touchpanel/synaptics_hbp is <W>/synaptics_hbp, whose files sit right in the tree passed
+        # 按完整路径后缀匹配（包含传入目录名本身）：build_extra 复制的 touchpanel/synaptics_hbp
+        # 位于 <W>/synaptics_hbp，其文件直接在传入目录下
         tail = "/" + pattern[3:]
         paths = sorted(pathlib.Path(dp, fn) for dp, _dn, fns in os.walk(T) for fn in fns
                        if os.path.join(dp, fn).endswith(tail))
@@ -483,7 +470,7 @@ for pattern, call in RL_WRAP:
             sys.exit(f"vendor_fix: {rel}: call found {t.count(call)} times: {call[:70]!r}")
         i = t.index(call)
         e = stmt_end(t, i)
-        # the marker sits right before the call: "<RL_MARK> <call>" is how a patched file is recognised
+        # 标记紧置于调用前：通过 "<RL_MARK> <call>" 判断文件是否已打补丁
         t = t[:i] + f"{{ if ({RL_COND}) {RL_MARK} " + t[i:e] + " }" + t[e:]
         with open(p, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
             f.write(t)

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Both CI workflows need pahole for CONFIG_DEBUG_INFO_BTF even on a cache miss.
+# 两个 CI 工作流在缓存未命中时都需要 pahole 以支持 CONFIG_DEBUG_INFO_BTF。
 set -e
 T=${1:?expected host tools directory}
 if [ ! -x "$T/bin/pahole" ]; then

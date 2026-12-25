@@ -1,21 +1,20 @@
 #!/usr/bin/env python3
-"""soc_select.py: which SoC-repo modules to build for the OnePlus 13.
+"""soc_select.py: 筛选 OnePlus 13 需从 SoC 仓库构建的模块。
 
   select <soc> <evaluated .config> <kernel .config> <stock dir> <gki modules dir> <drop file>
-      the registry modules whose .ko the phone's own lists load (first stage, vendor_dlkm,
-      system_dlkm) and whose option the evaluated configuration enables -- less the ones the kernel
-      build already makes (its option set in the kernel's own .config, or a .ko of the same name:
-      zram, zsmalloc, the DRM display helpers ...), less the dropped ones and whatever needs them
+      选出注册表中满足以下条件的模块：对应 .ko 被原厂清单加载（第一阶段、vendor_dlkm、system_dlkm）
+      且在求值后的配置中启用——剔除内核本体已构建的模块（其配置项已在内核 .config 中启用，或存在同名
+      .ko，如 zram、zsmalloc、DRM 显示辅助模块等），以及已放弃（dropped）模块及其依赖者
   wantopts <soc> <stock dir> <gki modules dir>
-      the options of the registry modules the phone's lists load that the kernel build does not
-      make -- to be set to m on top of sun_perf, whose own choice leaves ~25 of them off
+      输出原厂清单加载但内核未构建的注册表模块对应的配置项——用于在 sun_perf 基础上置为 m
+      （sun_perf 默认关闭了其中约 25 项）
   forced <soc> <options file>
-      the modules those options (lines "CONFIG_X=m") make: registry name, tab, .ko name
+      列出给定配置项文件（"CONFIG_X=m" 行）对应的模块：注册表名、制表符、.ko 名
   owners <soc> <build log>
-      the registry modules that own the files with compile errors, or that modpost refused
+      找出编译日志中触发编译错误或被 modpost 拒绝的注册表模块名
 
-Building everything sun_perf enables pulls in modules this phone never loads (virtio, SD card,
-copies of the kernel's own helpers), and one compile error anywhere stops modpost for all.
+若全量构建 sun_perf 启用的所有模块，会引入本机从不加载的模块（virtio、SD 卡、内核自有辅助模块副本），
+且任意一处编译错误都会阻断全部模块的 modpost。
 """
 
 import os
@@ -25,7 +24,7 @@ import sys
 
 def registry(soc):
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ref_8550", "kernel-6.18"))
-    import k618_soc_kbuild as kb  # the reference's reader of Qualcomm's modules.bzl files
+    import k618_soc_kbuild as kb  # 复用参考仓的高通 modules.bzl 解析器
     return kb, kb.load_registry(soc)
 
 
@@ -111,14 +110,14 @@ def owners(soc, log):
         e = re.match(r"(\S+?\.[ch]):\d+:\d+: (?:fatal )?error: ", line)
         if e:
             f = e.group(1).removeprefix(soc)
-            # an error in a header: every module that lists it, else the one compiling it
+            # 头文件报错：归属所有列出它的模块，否则归属正在编译它的模块
             found |= by_src.get(f, set())
             continue
         e = re.search(r"^ERROR: modpost: .* \[(\S+\.ko)\] ", line) or re.search(r"\[(\S+\.ko)\] undefined", line)
         if e and canon(e.group(1)) in by_out:
             found.add(by_out[canon(e.group(1))])
-    # a compile error reported for a file no module lists (a .c included by another): the module
-    # whose object failed, from make's own "*** [...] Error" lines
+    # 若编译错误报在未列入任何模块的文件上（例如被其它 .c #include 的 .c）：
+    # 根据 make 输出的 "*** [...] Error" 定位目标 .o 所属模块
     for line in open(log, errors="replace"):
         e = re.search(r"\*\*\* \[\S+: (\S+)\.o\] Error", line)
         if e:

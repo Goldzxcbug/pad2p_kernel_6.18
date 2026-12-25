@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""par_fix618.py <reference dir> <jobs> <dir>...: the reference's k618_fix618.py over each dir, its
-files spread over <jobs> processes. Each file is fixed by k618_fix618.fix_file(path, rel) with rel
-relative to the dir given, exactly as k618_fix618.py <dir> does it (the same walk, the same skips),
-so the result is the same; only faster (one dir took ~3 min a pass in build_vendor.sh)."""
+"""par_fix618.py <reference dir> <jobs> <dir>...：将参考仓的 k618_fix618.py 并行分发到 <jobs> 个
+进程处理各目录。每个文件均按 k618_fix618.fix_file(path, rel) 处理（rel 相对于传入目录，遍历和跳过
+规则与 k618_fix618.py <dir> 完全一致），产物完全等价，仅用于加速（build_vendor.sh 中单目录单轮
+原本耗时约 3 分钟）。"""
 import multiprocessing
 import os
 import sys

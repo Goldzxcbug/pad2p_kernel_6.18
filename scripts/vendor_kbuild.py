@@ -1,20 +1,17 @@
 #!/usr/bin/env python3
-"""vendor_kbuild.py: Kbuild files and a build order for OnePlus' modules, from bzl_eval.py's record.
+"""vendor_kbuild.py: 根据 bzl_eval.py 的输出生成一加模块的 Kbuild 文件与构建顺序计划。
 
-usage: vendor_kbuild.py <modules.json> <tree> <wanted lists> <have dirs> <plan out>
-  tree: the build copy of the source root (holds vendor/oplus/...); each module gets
-        <package>/Kbuild.<name> there, and the package's Kbuild includes the one make asks for
-        (OPMOD=<name>), so modules of one package share the sources but each builds with its own
-        flags into its own output directory (make MO=)
-  wanted lists: stock module lists (colon-separated); a module is built when the stock phone loads
-        it, or when one that is built needs it
-  have dirs: directories of modules built already (colon-separated): those are not built again,
-        their Module.symvers serve the ones that need them
-  plan out: one line per module, in dependency order: name|package|out base|needed names
+用法：vendor_kbuild.py <modules.json> <tree> <wanted lists> <have dirs> <plan out>
+  tree：源码根的构建副本（含 vendor/oplus/...）；每个模块在对应目录下生成 <package>/Kbuild.<name>，
+        package 根目录的 Kbuild 按 make 传入的 OPMOD=<name> 包含对应文件，从而同一 package 下的
+        多模块共享源码，但各自以独立编译标志编入独立输出目录（make MO=）
+  wanted lists：原厂模块清单（冒号分隔）；凡原厂加载的模块，或被待构建模块依赖的模块，均纳入构建
+  have dirs：已构建模块所在目录（冒号分隔）；其中已有模块不再重复构建，其 Module.symvers 供下游引用
+  plan out：按依赖顺序输出，每行一个模块：name|package|out base|needed names
 
-As Kleaf's ddk_module: a module's include directories (includes, linux_includes) and those of the
-header targets it uses apply to it and to every module that depends on it; local_defines and copts
-to it alone; its defconfig's options are defined for it (CONFIG_X=1, CONFIG_X_MODULE=1, or the value).
+参照 Kleaf 的 ddk_module 语义：模块的 include 目录（includes、linux_includes）及其所用头文件 target
+的目录同时作用于自身和所有依赖它的模块；local_defines 与 copts 仅作用于自身；其 defconfig 选项通过
+宏定义注入（CONFIG_X=1、CONFIG_X_MODULE=1 或具体值）。
 """
 import json
 import os
@@ -46,17 +43,16 @@ for dd in HAVE.split(":"):
 	if os.path.isdir(dd):
 		have |= {norm(x) for x in os.listdir(dd) if x.endswith(".ko")}
 
-# Bazel twins of modules the stock phone has under another name (OnePlus built those from the
-# Makefiles next to the same sources): built, or taken as built, under the stock name, so no two
-# modules export the same symbols
+# 原厂以同目录 Makefile 另行命名的 Bazel 孪生模块：统一按原厂名称构建或判定为已构建，
+# 避免两个模块导出重复符号
 ALIAS = {"oplus_bsp_dft_olc": "olc", "oplus_bsp_dft_kernel_fb": "kernel_fb"}
 for m in mods:
 	if norm(m["out"]) in ALIAS:
 		m["out"] = ALIAS[norm(m["out"])] + ".ko"
 
-# OnePlus modules not built because the kernel has what they are for: out of the plan, and out of
-# the dependencies of the modules that name them. oplus_bsp_zsmalloc is 6.6's mm/zsmalloc.c with its
-# functions renamed; hybridswap's zram uses the kernel's own zsmalloc (scripts/oplus_fix.py)
+# 已被内核自身功能替代的一加模块：移出构建计划，并从引用它们的模块依赖中剔除。
+# oplus_bsp_zsmalloc 实为 6.6 的 mm/zsmalloc.c 重命名副本；HybridSwap 的 zram 改为直接使用内核自带
+# zsmalloc（见 scripts/oplus_fix.py）
 REPLACED = {"oplus_bsp_zsmalloc"} | {norm(x) for x in os.environ.get("SKIP_MODS", "").split() if x.strip()}
 gone = {"%s:%s" % (m["package"], m["name"]) for m in mods if norm(m["out"]) in REPLACED}
 mods = [m for m in mods if norm(m["out"]) not in REPLACED]
@@ -71,7 +67,7 @@ for m in mods:
 
 
 def exported_includes(m, seen=None):
-	"""the include directories a module gives itself and its dependents (absolute, in TREE)."""
+	"""返回模块暴露给自身及其依赖方的头文件目录列表（TREE 中的绝对路径）。"""
 	seen = seen if seen is not None else set()
 	key = "%s:%s" % (m["package"], m["name"])
 	if key in seen:
@@ -88,7 +84,7 @@ def exported_includes(m, seen=None):
 
 
 def header_includes(label, seen):
-	"""a header target's directories, and those of the header targets it gathers."""
+	"""返回头文件 target 自身及其汇总的下游头文件 target 的目录列表。"""
 	if label in seen or label not in headers:
 		return []
 	seen.add(label)
@@ -99,11 +95,11 @@ def header_includes(label, seen):
 	return out
 
 
-# what to build: the wanted ones (not built already), then what they need
+# 待构建集合：目标清单中尚未构建的模块及其传递依赖
 todo, order, state = {}, [], {}
 
 
-planned = set()		# output names in the plan: one module of a name, however many packages define it
+planned = set()		# 已入计划的输出模块名：无论多少 package 定义同名模块，仅构建一份
 
 
 def need(m):
@@ -111,9 +107,8 @@ def need(m):
 	if state.get(key) == 2:
 		return
 	if norm(m["out"]) in planned:
-		# another package's module of the same name (oplus_audio_netlink: OnePlus' audio package
-		# and Qualcomm's audio-kernel both define it) is in the plan already: building both had
-		# modpost see every export twice
+		# 另一 package 的同名模块已在计划中（例如 oplus_audio_netlink 同时在一加音频包与高通
+		# audio-kernel 中定义）：若两者都编，modpost 会报所有导出符号重复
 		state[key] = 2
 		return
 	if state.get(key) == 1:
@@ -142,14 +137,14 @@ for m in order:
 			objs.append(s[:-2] + ".o")
 	flags = ["-I$(src)"] + ["-I" + i for i in exported_includes(m)]
 	for dfn in m["local_defines"]:
-		# trace headers' directories handed in as defines, relative to the kernel's include/trace in
-		# Qualcomm's layout (GSI_TRACE_INCLUDE_PATH=../../../../vendor/qcom/...): absolute, in TREE
+		# 高通布局下以宏定义传入的 trace 头文件目录原本相对于内核 include/trace
+		# （如 GSI_TRACE_INCLUDE_PATH=../../../../vendor/qcom/...）：改写为 TREE 下的绝对路径
 		tm = re.match(r"(\w*TRACE_INCLUDE_PATH)=(.*)$", dfn)
 		if tm and "vendor/" in tm.group(2):
 			dfn = "%s=%s" % (tm.group(1), os.path.join(TREE, tm.group(2)[tm.group(2).index("vendor/"):]))
 		flags.append("-D" + dfn)
-	# a ddk_module sees the configuration of the modules it depends on, as Kleaf passes it down
-	# (Wi-Fi gets dataipa's CONFIG_IPA3 through its dep on ipam; without it qcacld took IPA's stubs)
+	# ddk_module 会继承所依赖模块的配置项，与 Kleaf 向下传递行为一致
+	# （例如 Wi-Fi 通过依赖 ipam 获取 dataipa 的 CONFIG_IPA3；缺少它时 qcacld 会误用 IPA 桩实现）
 	opts, seen, todo = {}, set(), [x for x in m["deps"] if x in by_label]
 	while todo:
 		d = todo.pop()
@@ -168,8 +163,8 @@ for m in order:
 		elif val not in ("n", ""):
 			flags.append("-D%s=%s" % (opt, val if val.lstrip("-").isdigit() or val.startswith("0x")
 				else '\\"%s\\"' % val))
-	# Bazel's $(location ...) means nothing to make: such a copt goes, with the -include/-I before it
-	# (camera's generated banner header: its source has defaults when it is not there)
+	# Bazel 的 $(location ...) 对 make 无意义：移除该 copt 及其紧邻的前置 -include/-I 等参数
+	# （如相机生成的 banner 头文件，缺失时源码会回退到默认值）
 	copts = [c for c in m["copts"] if isinstance(c, str)]
 	for i, c in enumerate(copts):
 		if "$(location" in c:

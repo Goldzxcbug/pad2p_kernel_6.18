@@ -1,18 +1,28 @@
-# env.sh: paths and toolchain for the build scripts (sourced).
+# env.sh: 构建脚本共用的路径与工具链配置（通过 source 引入）。
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-C=$ROOT/src/common		# ACK 6.18
-O=$ROOT/out/gki			# its build
-S=$ROOT/src/soc			# Qualcomm/OnePlus SoC modules (sm8850 tree, built for sun)
-REF=$ROOT/ref_8550/kernel-6.18	# the reference port's helpers
+C=$ROOT/src/common		# ACK 6.18 内核源码
+O=$ROOT/out/gki			# GKI 内核构建输出目录
+S=$ROOT/src/soc			# Qualcomm/OnePlus SoC 模块源码（sm8850 代码树，按 sun 平台构建）
+REF=$ROOT/ref_8550/kernel-6.18	# 参考移植仓库的辅助脚本
 J=${JOBS:-$(nproc)}
 
-# one collation everywhere (CI's C.UTF-8): the module and symbol lists are compared with sort and
-# comm, and a host locale that collates differently could drop names from them -- modules then left
-# out without an error (walunt236/op13_kernel_6.18, 2ee7f34)
+# 集中管理的构建开关（主线始终采用 Google GKI 6.18 ABI + memcg v2）。
+OP13_LOGGER=${OP13_LOGGER:-0}
+OP13_PERF=${OP13_PERF:-1}
+OP13_MEMCOMP=${OP13_MEMCOMP:-0}
+OP13_HMBIRD=${OP13_HMBIRD:-1}
+export OP13_LOGGER OP13_PERF OP13_MEMCOMP OP13_HMBIRD
+if [ "$OP13_MEMCOMP" = 1 ] && [ "$OP13_PERF" != 1 ]; then
+	echo "env.sh: OP13_MEMCOMP=1 requires OP13_PERF=1" >&2
+	return 1 2>/dev/null || exit 1
+fi
+
+# 统一排序规则（与 CI 的 C.UTF-8 一致）：模块与符号列表会通过 sort 和 comm 比较，
+# 若宿主机 locale 的排序规则不同，可能导致名称被静默漏掉而无报错（walunt236/op13_kernel_6.18, 2ee7f34）
 export LC_ALL=C.UTF-8
 
-# the compiler: Google's clang-r584948c (22.0.1) or a local LLVM 22 in toolchain/, else LLVM 22
-# from apt.llvm.org (what CI installs), else whatever clang is on PATH
+# 编译器选择顺序：Google clang-r584948c (22.0.1) 或 toolchain/ 下的本地 LLVM 22，
+# 其次是 apt.llvm.org 的 LLVM 22（CI 安装路径），最后回退到 PATH 中的 clang
 for CLANG_DIR in "$ROOT/toolchain/clang-r584948c/bin" "$ROOT/toolchain/llvm-22.1.8/bin" /usr/lib/llvm-22/bin; do
 	if [ -x "$CLANG_DIR/clang" ]; then
 		PATH=$CLANG_DIR:$PATH
@@ -22,11 +32,11 @@ for CLANG_DIR in "$ROOT/toolchain/clang-r584948c/bin" "$ROOT/toolchain/llvm-22.1
 		break
 	fi
 done
-# optional local CI-aligned host tools (pahole 1.30, bindgen 0.72.1) and pinned Rust 1.91.1
+# 可选的本地 CI 对齐宿主机工具（pahole 1.30、bindgen 0.72.1）与固定版本的 Rust 1.91.1
 for TOOL_DIR in "$ROOT/toolchain/host-tools/bin" "$ROOT/toolchain/rust-1.91.1/bin"; do
 	[ -d "$TOOL_DIR" ] && PATH=$TOOL_DIR:$PATH
 done
-# ccache in front of clang only (as `clang` on PATH: ccache finds the real one behind it)
+# 仅在 clang 前启用 ccache（以 `clang` 放入 PATH 前端，ccache 会自动查找其后的真实编译器）
 if [ "${USE_CCACHE:-1}" = 1 ] && command -v ccache > /dev/null; then
 	mkdir -p "$ROOT/toolchain/ccache-bin"
 	ln -sfn "$(command -v ccache)" "$ROOT/toolchain/ccache-bin/clang"
@@ -39,15 +49,14 @@ fi
 export PATH
 export KBUILD_BUILD_HOST=build-host KBUILD_BUILD_USER=build-user KBUILD_BUILD_VERSION=1
 export KBUILD_BUILD_TIMESTAMP="Sat Nov 21 00:00:00 UTC 2026"
-# LOCALVERSION= (set, empty): the release is 6.18.<n> + CONFIG_LOCALVERSION, nothing appended
-# KCPPFLAGS: what Android's own builds give every compile, the kernel and each vendor module
-# (Kleaf's COMMON_KCFLAGS; the SoC repo's build.config.common): vendor code chooses its Android
-# paths by it -- qcacld's IOMMU setup, cnss, ... (KCPPFLAGS, not KCFLAGS: scripts set KCFLAGS)
+# LOCALVERSION=（显式置空）：内核版本号严格为 6.18.<n> + CONFIG_LOCALVERSION，不附加其他后缀
+# KCPPFLAGS：Android 官方构建传给内核及所有 vendor 模块的统一宏定义（Kleaf 的 COMMON_KCFLAGS、
+# SoC 仓库的 build.config.common）：vendor 代码据此选择 Android 分支路径（如 qcacld 的 IOMMU 配置、
+# cnss 等；必须用 KCPPFLAGS 而非 KCFLAGS，因为后续脚本会覆写 KCFLAGS）
 KMAKE=(make -C "$C" O="$O" ARCH=arm64 LLVM=1 LLVM_IAS=1 LOCALVERSION= KCPPFLAGS=-D__ANDROID_COMMON_KERNEL__)
-# the performance tuning's AutoFDO profile (perf/kernel.afdo, OP13_PERF=1; tools/perf_tune.py): for
-# the kernel's own build and its relink (build_gki.sh, build_bootimg.sh) only -- functions it has no
-# samples for count as cold, so modules built outside the tree do without it. The relink must pass it
-# too, or every object is rebuilt without it
+# 性能调优使用的 AutoFDO 采样配置（perf/kernel.afdo，OP13_PERF=1；参见 tools/perf_tune.py）：
+# 仅用于内核主构建及其重链接阶段（build_gki.sh、build_bootimg.sh）——未采样到的函数会被视为冷路径，
+# 因此树外模块不启用 AutoFDO。重链接时也必须传入，否则所有目标文件会被无 AutoFDO 地重新编译
 AFDO=()
 if [ "${OP13_PERF:-1}" = 1 ]; then
 	if [ "${OP13_AFDO:-}" = "none" ]; then
@@ -59,20 +68,20 @@ if [ "${OP13_PERF:-1}" = 1 ]; then
 	fi
 fi
 
-# mods_drop: the modules left out (device/op13/mods-drop.txt; with memcomp, OP13_MEMCOMP=1, also
-# perf/memcomp/mods-drop.txt), by name
+# mods_drop：按模块名输出需要排除的模块列表（device/op13/mods-drop.txt；
+# 启用 memcomp 即 OP13_MEMCOMP=1 时额外包含 perf/memcomp/mods-drop.txt）
 mods_drop() {
 	local f=("$ROOT/device/op13/mods-drop.txt")
 	[ "${OP13_MEMCOMP:-0}" = 1 ] && f+=("$ROOT/perf/memcomp/mods-drop.txt")
-	# OPD2413 uses peach_v2. An explicit empty override builds all variants.
+	# OPD2413 使用 peach_v2；显式设为空字符串可构建所有变体。
 	printf '%s ' "${OP13_SKIP_WLAN_VARIANTS-qca_cld3_kiwi_v2 qca_cld3_peach}"
-	# Without HMBird II (OP13_HMBIRD=0), drop oplus_bsp_sched_ext so neither HMBird II nor
-	# OnePlus 13's /proc/hmbird_sched stub is built or packaged into the image.
+	# 关闭 HMBird II（OP13_HMBIRD=0）时排除 oplus_bsp_sched_ext，确保既不构建也不打包
+	# HMBird II 或 OnePlus 13 的 /proc/hmbird_sched 占位模块。
 	[ "${OP13_HMBIRD:-1}" = 1 ] || printf '%s ' oplus_bsp_sched_ext
 	cat "${f[@]}" | grep -vE '^[[:space:]]*(#|$)' | tr '\n' ' '
 }
 
-# oplus_features_config OUT: filtered device/op13/oplus-features.config for this build's switches.
+# oplus_features_config OUT：根据当前构建开关过滤 device/op13/oplus-features.config。
 oplus_features_config() {
 	if [ "${OP13_HMBIRD:-1}" = 1 ]; then
 		cp "$ROOT/device/op13/oplus-features.config" "$1"
@@ -81,15 +90,13 @@ oplus_features_config() {
 	fi
 }
 
-# soc_autoconf OUT: the vendor configuration as code built outside the SoC tree must see it -- the SoC
-# build's evaluated options (src/soc/gen/autoconf_vendor.h; the kernel's own autoconf.h has none of
-# them), less the other chipsets' selectors and less KGSL's own governors (KGSL builds those itself).
-# Every build against the SoC headers needs it forced in: those headers turn functions into inline
-# stubs when an option looks off (smem.h's qcom_smem_get() then "returns" 0x13, and OnePlus'
-# project info crashed reading it, test-31).
-# The options build_soc.sh sets on beyond sun_perf (out/soc-forced-opts.txt) are left out too: they are
-# there to build the SoC modules the phone loads, and the code built against the SoC from outside
-# sees sun_perf's configuration as before (one of them, tmecom, cost securemsm's link: test-26).
+# soc_autoconf OUT：生成供 SoC 代码树之外的模块使用的 vendor 配置头文件——基于 SoC 构建评估出的
+# 选项（src/soc/gen/autoconf_vendor.h，内核自身的 autoconf.h 不含这些选项），剔除其他芯片平台选项
+# 及 KGSL 自带的 governor（由 KGSL 自行构建）。所有依赖 SoC 头文件的树外构建都必须强制 -include 此文件，
+# 否则头文件在选项未定义时会把函数退化为内联桩（如 smem.h 的 qcom_smem_get() 会直接返回 0x13，
+# 导致 OnePlus 的 projectinfo 读取时崩溃，见 test-31）。
+# 同时剔除 build_soc.sh 在 sun_perf 之外额外强制启用的选项（out/soc-forced-opts.txt）：这些选项仅用于
+# 编译设备所需的 SoC 模块，树外模块仍应看到原始 sun_perf 配置（例如 tmecom 曾破坏 securemsm 链接，见 test-26）。
 soc_autoconf() {
 	local forced=" "
 	[ -f "$ROOT/out/soc-forced-opts.txt" ] && forced=" $(cut -d= -f1 "$ROOT/out/soc-forced-opts.txt" | tr '\n' ' ')"
@@ -99,12 +106,11 @@ soc_autoconf() {
 	     /^#ifndef CONFIG_DEVFREQ_GOV_QCOM_(ADRENO_TZ|GPUBW_MON)(_MODULE)?$/ { skip = 3 }
 	     skip { skip--; next } { print }' "$S/gen/autoconf_vendor.h" > "$1"
 	grep -q 'CONFIG_ARCH_SUN' "$1" || { echo "soc_autoconf: CONFIG_ARCH_SUN is not in the SoC configuration"; return 1; }
-	# OnePlus' feature switches for its own modules (device/op13/oplus-features.config): the SoC repo's
-	# sun configuration is Qualcomm's and has none; OnePlus' code is built as OnePlus builds it
-	# soc_autoconf OUT techpacks: less the switches that make code call into OnePlus' modules, built
-	# after the techpacks: MM_OSVELTE has KGSL register with mm_osvelte's memory tracker
-	# (register_mtrack_debugger), and modpost failed msm_kgsl -- and with it every image (run
-	# 45427714881). The GPU does not wait on a memory statistics module that may not build.
+	# 附加 OnePlus 自身模块的功能开关（device/op13/oplus-features.config）：SoC 仓库的 sun 配置来自
+	# Qualcomm 且不含这些宏，需补齐以保持 OnePlus 代码按原厂方式编译。
+	# 当以 `soc_autoconf OUT techpacks` 调用时，剔除会反调 OnePlus 模块（构建在 techpacks 之后）的开关：
+	# 例如 MM_OSVELTE 会让 KGSL 注册到 mm_osvelte 内存跟踪器（register_mtrack_debugger），导致 msm_kgsl
+	# 在 modpost 阶段失败并拖垮整包构建（run 45427714881）。GPU 不应依赖可能未构建的内存统计模块。
 	local drop=" "
 	[ "$2" = techpacks ] && drop="$drop CONFIG_OPLUS_FEATURE_MM_OSVELTE "
 	[ "${OP13_HMBIRD:-1}" = 1 ] || drop="$drop CONFIG_OPLUS_FEATURE_SCHED_EXT "
@@ -112,13 +118,12 @@ soc_autoconf() {
 		"$ROOT/device/op13/oplus-features.config" >> "$1"
 }
 
-# oplus_overlay DIR TREE: the SoC repo's include links into OnePlus' tree (include/soc/oplus/boot,
-# include/linux/sched_assist.h, ... -> ../vendor/oplus/...) made again in DIR, pointing into TREE
-# (a vendor/oplus directory) wherever TREE has the file and DIR has nothing at that path yet. The
-# SoC repo is the OnePlus 15's: since its links resolve (fetch.sh's vendor/oplus), code from the
-# OnePlus 13's tree got the OnePlus 15's oplus_project.h, sched_assist.h, ... ahead of its own
-# (projectinfo: "use of undeclared identifier 'PRE_EVB1'", and every module needing get_project).
-# DIR goes ahead of the SoC's include directory.
+# oplus_overlay DIR TREE：在 DIR 中重建 SoC 仓库指向 OnePlus 代码树的头文件软链接
+# （如 include/soc/oplus/boot、include/linux/sched_assist.h -> ../vendor/oplus/...），只要 TREE
+# （某 vendor/oplus 目录）存在对应文件且 DIR 尚未占用该路径就指向 TREE。SoC 仓库源自 OnePlus 15，
+# 若不覆盖，OnePlus 13 模块会优先读到 OnePlus 15 的 oplus_project.h、sched_assist.h 等头文件
+# （导致 projectinfo 报 undeclared identifier 'PRE_EVB1' 及 get_project 相关模块异常）。
+# 编译时 DIR 会置于 SoC include 目录之前。
 oplus_overlay() {
 	local d=$1 t=$2 l rel
 	(cd "$S" && find include -type l -lname '*vendor/oplus/*') | while read -r l; do
@@ -128,11 +133,10 @@ oplus_overlay() {
 		mkdir -p "$d/$(dirname "${l#include/}")"
 		ln -sfn "$t/$rel" "$d/${l#include/}"
 	done
-	# headers the SoC repo carries as old copies instead of links (with oplus_midplat.h, which
-	# _data_ocdt.h includes from its own directory): its oplus_project.h/_data_ocdt.h have
-	# no FACTORY_MODE (OnePlus' wireless pen) and number PCB_VERSION otherwise than the project
-	# info module, built from TREE's kernel/boot/include, does
-	# and links OnePlus' own kernel tree has that the SoC repo has not (geas: <linux/geas_ctrl.h>)
+	# SoC 仓库中直接存放了旧副本而非软链接的头文件（含 _data_ocdt.h 同目录引用的 oplus_midplat.h）：
+	# 其旧版 oplus_project.h/_data_ocdt.h 缺少 FACTORY_MODE（OnePlus 无线手写笔依赖），且 PCB_VERSION
+	# 枚举值与 TREE 中 kernel/boot/include 编译出的 projectinfo 模块不一致；
+	# 另外补齐 OnePlus 自有内核树存在而 SoC 仓库缺失的链接（如 geas 所需的 <linux/geas_ctrl.h>）。
 	for l in soc/oplus/system/oplus_project.h:kernel/boot/include/oplus_project.h \
 		soc/oplus/system/oplus_project_data_ocdt.h:kernel/boot/include/oplus_project_data_ocdt.h \
 		soc/oplus/system/oplus_midplat.h:kernel/boot/include/oplus_midplat.h \

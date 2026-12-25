@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Host-side verification test suite for OP13_GKI_ABI and check_gki_abi.py.
+"""OP13_GKI_ABI 与 check_gki_abi.py 的宿主机验证测试套件。
 
-By default runs all patch/script/parser/comparator/KMI tests plus the live
-~15s `--compare-configs` header-probe ABI parity check.
-Pass `--fast` (or set SKIP_COMPARE_CONFIGS=1) to run only the <1s host unit
-and static contract tests. Pass `--full` to explicitly require the live check.
+默认运行全部补丁/脚本/解析器/比对器/KMI 测试，以及耗时约 15 秒的实时
+`--compare-configs` 头文件探针 ABI 一致性校验。
+传入 `--fast`（或设置 SKIP_COMPARE_CONFIGS=1）仅运行 <1 秒的宿主机单元与静态契约测试；
+传入 `--full` 显式要求执行实时校验。
 """
 
 from __future__ import annotations
@@ -76,7 +76,7 @@ class TestSysvipcKabiPatch(unittest.TestCase):
         sched_h = self._apply_patch_to_head()
         text = sched_h.read_text(encoding="utf-8")
 
-        # Mid-struct sysvsem/sysvshm between nameidata and fs must be removed/commented
+        # 位于 nameidata 与 fs 之间的结构体中部 sysvsem/sysvshm 必须被移除或注释
         mid_m = re.search(
             r"struct\s+nameidata\s+\*nameidata;(.*?)struct\s+fs_struct\s+\*fs;",
             text,
@@ -87,7 +87,7 @@ class TestSysvipcKabiPatch(unittest.TestCase):
         self.assertNotIn("sysvsem", mid_active, "Mid-struct sysvsem must be removed/commented")
         self.assertNotIn("sysvshm", mid_active, "Mid-struct sysvshm must be removed/commented")
 
-        # KABI slot 1..3 block inside task_struct (right after l1d_flush_kill / before CONFIG_RV)
+        # task_struct 内的 KABI 槽位 1..3 区域（紧接 l1d_flush_kill 之后、CONFIG_RV 之前）
         kabi_m = re.search(
             r"struct\s+callback_head\s+l1d_flush_kill;(.*?)#ifdef\s+CONFIG_RV",
             text,
@@ -107,14 +107,14 @@ class TestSysvipcKabiPatch(unittest.TestCase):
             r"ANDROID_KABI_RESERVE\(\s*3\s*\)\s*,\s*struct\s+sysv_shm\s+sysvshm\s*\)\s*;",
             "Slots 2..3 must use _ANDROID_KABI_REPLACE for struct sysv_shm sysvshm",
         )
-        # Slot 4 must stay untouched as plain ANDROID_KABI_RESERVE(4)
+        # 槽位 4 必须保持原样，作为纯 ANDROID_KABI_RESERVE(4)
         self.assertRegex(
             kabi_block,
             r"(?m)^\s*ANDROID_KABI_RESERVE\(\s*4\s*\)\s*;\s*$",
             "ANDROID_KABI_RESERVE(4) must remain reserved",
         )
         self.assertNotIn("ANDROID_KABI_USE(4", kabi_block)
-        # Non-SYSVIPC #else path must preserve slots 1..3
+        # 非 SYSVIPC 的 #else 分支必须保留槽位 1..3
         else_m = re.search(r"#else(.*?)#endif", kabi_block, flags=re.S)
         self.assertIsNotNone(else_m, "Expected #else branch preserving ANDROID_KABI_RESERVE(1..3)")
         for slot in (1, 2, 3):
@@ -122,45 +122,39 @@ class TestSysvipcKabiPatch(unittest.TestCase):
 
 
 class TestScriptsAndKmiContracts(unittest.TestCase):
-    def test_prep_common_sysvipc_kabi_and_gki_abi_validation(self) -> None:
+    def test_prep_common_sysvipc_kabi_and_stamp_validation(self) -> None:
         subprocess.run(["bash", "-n", str(PREP_COMMON)], check=True)
         text = PREP_COMMON.read_text(encoding="utf-8")
 
         self.assertIn("sysvipc-kabi", text, "prep_common.sh must apply sysvipc-kabi patch")
-        self.assertIn("OP13_GKI_ABI", text, "prep_common.sh must support OP13_GKI_ABI")
-        self.assertIn("OP13_MEMCG_V2", text)
+        self.assertIn("op13-memcg-v2", text, "prep_common.sh must always apply op13-memcg-v2 patch")
+        self.assertIn(".op13_prep_stamp", text, "prep_common.sh must use prep stamp for idempotency")
         self.assertIn("OP13_HMBIRD", text)
+        self.assertIn("prep_logger.sh", text, "prep_common.sh must delegate OP13_LOGGER to prep_logger.sh")
+        subprocess.run(["bash", "-n", str(TOOLS_DIR / "prep_logger.sh")], check=True)
 
-        # Verify OP13_GKI_ABI=1 rejects incompatible MEMCG_V2=0 or HMBIRD=0
-        for bad_env in (
-            {"OP13_GKI_ABI": "1", "OP13_MEMCG_V2": "0", "OP13_HMBIRD": "1"},
-            {"OP13_GKI_ABI": "1", "OP13_MEMCG_V2": "1", "OP13_HMBIRD": "0"},
-        ):
-            env = dict(os.environ)
-            env.update(bad_env)
-            proc = subprocess.run(
-                ["bash", str(PREP_COMMON)],
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            self.assertNotEqual(
-                proc.returncode,
-                0,
-                f"prep_common.sh unexpectedly succeeded with incompatible env {bad_env}",
-            )
+        # 验证 OP13_MEMCOMP=1 且 OP13_PERF=0 时会被拒绝
+        env = dict(os.environ)
+        env.update({"OP13_MEMCOMP": "1", "OP13_PERF": "0"})
+        proc = subprocess.run(
+            ["bash", str(PREP_COMMON)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.assertNotEqual(proc.returncode, 0, "prep_common.sh unexpectedly succeeded with MEMCOMP=1 PERF=0")
 
     def test_config_gki_and_build_gki_syntax_and_gki_abi_switches(self) -> None:
-        subprocess.run(["bash", "-n", str(CONFIG_GKI)], check=True)
-        subprocess.run(["bash", "-n", str(BUILD_GKI)], check=True)
+        for script in (CONFIG_GKI, BUILD_GKI, ROOT / "scripts/build.sh", ROOT / "scripts/env.sh"):
+            subprocess.run(["bash", "-n", str(script)], check=True)
 
         cfg_text = CONFIG_GKI.read_text(encoding="utf-8")
         bld_text = BUILD_GKI.read_text(encoding="utf-8")
 
-        self.assertIn("OP13_GKI_ABI", cfg_text)
         self.assertIn("KMI_GENERATION", cfg_text)
         self.assertIn("android17-", cfg_text)
+        self.assertNotIn("-d SCHED_CLASS_EXT", cfg_text, "OP13_HMBIRD=0 must not disable CONFIG_SCHED_CLASS_EXT")
         for key in (
             "SHADOW_CALL_STACK",
             "HARDENED_USERCOPY",
@@ -169,32 +163,26 @@ class TestScriptsAndKmiContracts(unittest.TestCase):
             "UBSAN",
             "PREEMPT",
             "SCHED_PROXY_EXEC",
+            "SCHED_CLASS_EXT",
+            "OP13_MEMCG_V2",
         ):
             self.assertIn(key, cfg_text, f"config_gki.sh missing GKI ABI check for {key}")
 
-        self.assertIn("OP13_GKI_ABI", bld_text)
         self.assertIn("android17-", bld_text)
+        self.assertIn("CONFIG_SCHED_CLASS_EXT", bld_text)
 
-        # config_gki.sh must also reject OP13_GKI_ABI=1 with MEMCG_V2=0 or HMBIRD=0
+        # config_gki.sh 必须拒绝 OP13_MEMCOMP=1 且 OP13_PERF=0 的组合
         with tempfile.TemporaryDirectory(prefix="op13_cfg_guard_") as td:
-            for bad_env in (
-                {"OP13_GKI_ABI": "1", "OP13_MEMCG_V2": "0", "OP13_HMBIRD": "1"},
-                {"OP13_GKI_ABI": "1", "OP13_MEMCG_V2": "1", "OP13_HMBIRD": "0"},
-            ):
-                env = dict(os.environ)
-                env.update(bad_env)
-                proc = subprocess.run(
-                    ["bash", str(CONFIG_GKI), str(COMMON), str(Path(td) / "out")],
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
-                self.assertNotEqual(
-                    proc.returncode,
-                    0,
-                    f"config_gki.sh unexpectedly succeeded with {bad_env}",
-                )
+            env = dict(os.environ)
+            env.update({"OP13_MEMCOMP": "1", "OP13_PERF": "0"})
+            proc = subprocess.run(
+                ["bash", str(CONFIG_GKI), str(COMMON), str(Path(td) / "out")],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0, "config_gki.sh unexpectedly succeeded with MEMCOMP=1 PERF=0")
 
     def test_ksud_kmi_regex_and_build_constants(self) -> None:
         branch, kmi_gen = abi.read_build_constants(COMMON)
@@ -214,12 +202,12 @@ class TestScriptsAndKmiContracts(unittest.TestCase):
         ok_git, _ = abi.check_kernel_release("6.18.70-android17-6-Gold_bug-g0123abcd", branch, kmi_gen)
         self.assertTrue(ok_git)
 
-        # Custom non-GKI release must fail ksud KMI regex
+        # 非 GKI 自定义 release 必须无法通过 ksud KMI 正则
         self.assertIsNone(abi.parse_ksud_kmi("6.18.70-Gold_bug"))
         ok_bad, _ = abi.check_kernel_release("6.18.70-Gold_bug", branch, kmi_gen)
         self.assertFalse(ok_bad)
 
-        # Wrong KMI generation must fail
+        # 错误的 KMI 代际必须校验失败
         ok_wrong_gen, _ = abi.check_kernel_release("6.18.70-android17-5-4k", branch, kmi_gen)
         self.assertFalse(ok_wrong_gen)
 
@@ -284,7 +272,7 @@ struct sample_struct {
             ],
         )
 
-        # Case 1: _ANDROID_KABI_REPLACE union (both sysvsem/sysvshm AND __kabi_reserved1..3 present)
+        # 场景 1：_ANDROID_KABI_REPLACE 联合体（同时包含 sysvsem/sysvshm 与 __kabi_reserved1..3）
         tgt_union = abi.StructLayout(
             name="task_struct",
             size=4736,
@@ -303,7 +291,7 @@ struct sample_struct {
         self.assertTrue(diff_ok.ok, diff_ok.errors)
         self.assertEqual(len(diff_ok.notes), 2)
 
-        # Case 2: direct slot replacement (no __kabi_reserved1..3 left in target)
+        # 场景 2：直接槽位替换（target 中不再保留 __kabi_reserved1..3）
         tgt_direct = abi.StructLayout(
             name="task_struct",
             size=4736,
@@ -318,7 +306,7 @@ struct sample_struct {
         diff_direct = abi.compare_struct_layout(ref, tgt_direct, "task_struct")
         self.assertTrue(diff_direct.ok, diff_direct.errors)
 
-        # Case 3: unpatched mid-struct sysvsem/sysvshm shifting fs by +24B MUST FAIL
+        # 场景 3：未打补丁的结构体中部 sysvsem/sysvshm 导致 fs 偏移 +24B，必须失败
         tgt_mid = abi.StructLayout(
             name="task_struct",
             size=4760,
@@ -338,7 +326,7 @@ struct sample_struct {
         self.assertTrue(any("sizeof(struct task_struct)" in e for e in diff_bad.errors))
         self.assertTrue(any("sysvsem NOT in KABI slot 1" in e for e in diff_bad.errors))
 
-        # Case 4: clobbering __kabi_reserved4 MUST FAIL
+        # 场景 4：覆盖破坏 __kabi_reserved4 必须失败
         tgt_no_k4 = abi.StructLayout(
             name="task_struct",
             size=4736,
@@ -368,7 +356,7 @@ struct sample_struct {
             ],
         )
 
-        # Appending android_netlink_route/getneigh at the end (112 -> 120) must PASS with note
+        # 在末尾追加 android_netlink_route/getneigh（112 -> 120）必须通过并附带说明
         tgt_ext = abi.StructLayout(
             name="selinux_state",
             size=120,
@@ -382,7 +370,7 @@ struct sample_struct {
         self.assertTrue(d_ok.ok, d_ok.errors)
         self.assertTrue(d_ok.notes)
 
-        # Shifting status_page MUST FAIL
+        # 导致 status_page 发生偏移必须失败
         tgt_shifted = abi.StructLayout(
             name="selinux_state",
             size=120,
@@ -434,14 +422,18 @@ struct sample_struct {
         if not shutil.which("pahole", path=abi.build_toolchain_env(ROOT).get("PATH")):
             self.skipTest("pahole not installed")
 
-        result = abi.run_compare_configs(
-            common_dir=COMMON,
-            config_script=CONFIG_GKI,
-            structs=abi.CRITICAL_STRUCTS,
-            jobs=os.cpu_count() or 4,
-        )
-        report = abi.format_report(result, verbose=True)
-        self.assertTrue(result["ok"], f"GKI ABI parity check failed:\n{report}")
+        # 验证 HMBird II（OP13_HMBIRD=1）与纯 WALT（OP13_HMBIRD=0）均保持 100% GKI ABI 一致。
+        for hmbird in ("1", "0"):
+            with self.subTest(OP13_HMBIRD=hmbird):
+                result = abi.run_compare_configs(
+                    common_dir=COMMON,
+                    config_script=CONFIG_GKI,
+                    structs=abi.CRITICAL_STRUCTS,
+                    jobs=os.cpu_count() or 4,
+                    extra_env={"OP13_HMBIRD": hmbird},
+                )
+                report = abi.format_report(result, verbose=True)
+                self.assertTrue(result["ok"], f"GKI ABI parity check failed (OP13_HMBIRD={hmbird}):\n{report}")
 
 
 if __name__ == "__main__":

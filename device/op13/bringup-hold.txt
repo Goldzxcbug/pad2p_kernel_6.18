@@ -1,9 +1,6 @@
-# Drivers in the image but not loaded, also by boot-full.img, until the phone completes a boot on
-# this kernel: OnePlus' failure-recovery (DFR) drivers, which reboot or panic the phone when a boot
-# does not finish in time or something hangs -- on a bring-up boot that would restart it on its own
-# (Phoenix: into recovery after phx_rus_conf.kernel_time/android_time, 240/250 s, the bootloader's
-# command line), arm a hardware watchdog our reboot hold cannot catch, or take over the key
-# combinations (Power+VolUp is how the RAM log is kept) -- and hide the hang behind a restart.
+# 保留在镜像中但暂不自动加载的驱动（一加 DFR 故障恢复类驱动）：
+# 避免启动阶段触发硬件看门狗、自动重启进 recovery 或接管电源+音量上组合键，
+# 防止掩盖启动卡死现场。
 oplus_bsp_dfr_phoenix
 oplus_bsp_dfr_theia
 oplus_bsp_dfr_pmic_watchdog

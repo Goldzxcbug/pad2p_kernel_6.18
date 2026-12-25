@@ -1,92 +1,94 @@
 #!/bin/bash
-# prep_common.sh: the minimum of the reference's (ref_8550/kernel-6.18/k618_gki.sh) edits to ACK 6.18
-# that the vendor modules and the boot method need. Its KernelSU/SUSFS, scheduler and memory
-# tuning are left out for the first boot. Idempotent.
+# prep_common.sh: 对 ACK 6.18（src/common）应用本移植补丁、SELinux 兼容规则、NoMount/fgetpriority、
+# 可选的 HMBird II hook 及兼容 ABI 的性能调优。
+# 通过 src/common/.op13_prep_stamp 跳过重复打补丁，保留 Kbuild 增量缓存。
 set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 C=$ROOT/src/common
 REF=$ROOT/ref_8550/kernel-6.18
-# The bring-up logger -- the RAM log in the stock kernel's ramoops place (op13_ramoops=, its pinned
-# start), the failed-BPF-load report, the boot deadline's task dump and the held restarts
-# (op13_hold_reboot) -- only with OP13_LOGGER=1 (the workflow's "logger" input): it kept a failed
-# boot's log for the next one, and with test-75 booting it is not built in by default. Without it
-# restarts and panics restart the phone as on the stock kernel (scripts/build_bootimg.sh).
+
 LOGGER=${OP13_LOGGER:-0}
-echo "logger: $([ "$LOGGER" = 1 ] && echo "built in (OP13_LOGGER=1)" || echo "off")"
-# The performance tuning (tools/perf_tune.py, perf/; from walunt236/op13_kernel_6.18): ADIOS, BBRv3,
-# the Oryon code generation, -O3 on the hot paths, AutoFDO, LZ4 with NEON, f2fs and
-# scheduler tunables -- with OP13_PERF=1, the default (the workflow's "perf" input)
 PERF=${OP13_PERF:-1}
-if [ "${OP13_MEMCOMP:-0}" = 1 ] && [ "$PERF" != 1 ]; then
-	echo "prep_common: memcomp requires OP13_PERF=1" >&2
+MEMCOMP=${OP13_MEMCOMP:-0}
+HMBIRD=${OP13_HMBIRD:-1}
+if [ "$MEMCOMP" = 1 ] && [ "$PERF" != 1 ]; then
+	echo "prep_common: OP13_MEMCOMP=1 requires OP13_PERF=1" >&2
 	exit 1
 fi
-echo "performance tuning: $([ "$PERF" = 1 ] && echo "on (OP13_PERF=1)" || echo "off")"
-# Fengchi Gaming Kernel / HMBird II (OP13_HMBIRD=1, the default; workflow "hmbird" input):
-# sched_ext BPF verifier/fair/watchdog patches, 6.12 kfunc aliases, SELinux policydb rules,
-# CONFIG_SCHED_CLASS_EXT, and the oplus_bsp_sched_ext module. With OP13_HMBIRD=0 none of these
-# are built into the kernel or modules.
-HMBIRD=${OP13_HMBIRD:-1}
-echo "hmbird: $([ "$HMBIRD" = 1 ] && echo "on (OP13_HMBIRD=1)" || echo "off (OP13_HMBIRD=0)")"
-# Strict Google Android 17 GKI 6.18 ABI alignment (OP13_GKI_ABI=1; default 0):
-# aligns KMI/hardening/preemption/memcg with android17-6.18-kg6 so official prebuilt KSU LKMs
-# load directly. Defaults OP13_MEMCG_V2 to 1 and requires OP13_MEMCG_V2=1 and OP13_HMBIRD=1.
-GKI_ABI=${OP13_GKI_ABI:-0}
-# Experimental GKI 6.18 cgroup v2 memory controller mode (OP13_MEMCG_V2=1; default 0 = v1):
-# boot-image-only /vendor/etc/cgroups.json redirect, /sys/fs/cgroup memory.* setup, HybridSwap v2
-# fallback, and SELinux cgroup -> cgroup_v2 policydb rule mirroring.
-if [ "$GKI_ABI" = 1 ]; then
-	MEMCG_V2=${OP13_MEMCG_V2:-1}
-	if [ "$MEMCG_V2" != 1 ]; then
-		echo "prep_common: OP13_GKI_ABI=1 requires OP13_MEMCG_V2=1 (Google GKI 6.18 has CONFIG_MEMCG_V1=n)" >&2
-		exit 1
-	fi
-	if [ "$HMBIRD" != 1 ]; then
-		echo "prep_common: OP13_GKI_ABI=1 requires OP13_HMBIRD=1 (Google GKI 6.18 has CONFIG_SCHED_CLASS_EXT=y)" >&2
-		exit 1
-	fi
-else
-	MEMCG_V2=${OP13_MEMCG_V2:-0}
-fi
-echo "gki abi: $([ "$GKI_ABI" = 1 ] && echo "on (OP13_GKI_ABI=1)" || echo "off (OP13_GKI_ABI=0)")"
-echo "memcg v2: $([ "$MEMCG_V2" = 1 ] && echo "on (OP13_MEMCG_V2=1)" || echo "off (OP13_MEMCG_V2=0)")"
+echo "prep_common: logger=$LOGGER, perf=$PERF, memcomp=$MEMCOMP, hmbird=$HMBIRD, memcg=v2, gki-abi=on"
 
-# Backport the IPC exports needed by the modular Rust binderfs.
+# 计算确定性准备印记：选项与补丁未变时跳过重复应用（避免非幂等补丁报错并保留头文件 mtime 以利 Kbuild 缓存）。
+STAMP=$(python3 -I - "$ROOT" "$C" "$LOGGER" "$PERF" "$MEMCOMP" "$HMBIRD" <<'PY'
+import glob, hashlib, os, subprocess, sys
+
+root, cdir, logger, perf, memcomp, hmbird = sys.argv[1:7]
+h = hashlib.sha256()
+h.update(f"logger={logger}\nperf={perf}\nmemcomp={memcomp}\nhmbird={hmbird}\n".encode())
+
+def git_head(path):
+    if not os.path.isdir(path):
+        return "missing"
+    r = subprocess.run(["git", "-C", path, "rev-parse", "HEAD"], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else "nogit"
+
+for repo in (cdir, f"{root}/src/nomount", f"{root}/src/fgetpriority"):
+    h.update(f"{os.path.basename(repo)}={git_head(repo)}\n".encode())
+if hmbird == "1":
+    h.update(f"hmbird_repo={git_head(f'{root}/src/hmbird')}\n".encode())
+
+files = [f"{root}/tools/prep_common.sh", f"{root}/tools/prep_logger.sh", f"{root}/tools/perf_tune.py"]
+for pat in ("tools/patches/*.patch", "perf/patches/*.patch", "perf/backports/*.patch", "perf/memcomp/*.patch"):
+    files.extend(sorted(glob.glob(f"{root}/{pat}")))
+for p in files:
+    if os.path.isfile(p):
+        h.update(os.path.relpath(p, root).encode() + b"\0")
+        h.update(open(p, "rb").read() + b"\0")
+print(h.hexdigest())
+PY
+)
+STAMP_FILE=$C/.op13_prep_stamp
+if [ -f "$STAMP_FILE" ]; then
+	if [ -z "$(git -C "$C" status --porcelain)" ]; then
+		rm -f "$STAMP_FILE"
+	elif [ "$(cat "$STAMP_FILE")" = "$STAMP" ]; then
+		echo "prep_common: src/common already prepared (${STAMP:0:12}), skipping"
+		exit 0
+	elif [ "${OP13_AUTO_RESET:-0}" = 1 ]; then
+		echo "prep_common: options/patches changed, resetting src/common (OP13_AUTO_RESET=1)"
+		git -C "$C" checkout -- .
+		git -C "$C" clean -fd
+		rm -f "$STAMP_FILE"
+	else
+		echo "prep_common: src/common was prepared with different options or patches; run 'bash scripts/build.sh --reset-common' or reset src/common first" >&2
+		exit 1
+	fi
+fi
+
+# 反向移植模块化 Rust binderfs 所需的 IPC 符号导出。
 IPC_EXPORTS=$ROOT/tools/patches/ipc-export-binderfs.patch
 if ! git -C "$C" apply --reverse --check "$IPC_EXPORTS" 2>/dev/null; then
 	git -C "$C" apply "$IPC_EXPORTS"
 fi
 git -C "$C" apply --reverse --check "$IPC_EXPORTS"
 
-# NetBpfLoad writes the sysctl first. Android 16 netd then tests map creation
-# without CAP_BPF. Apply its compatibility patch first, including on incremental
-# builds that already have the loader patch. The Erhai board fix disables
-# only the unused debug UART before the interconnect links are created.
-# The final patch provides the scheduler hooks used by WALT and cpufreq_bouncing.
-for patch in netd-bpf-array keep-bpf-default erhai-uart ds-sched-core sysvipc-kabi; do
+# 核心兼容性补丁（始终应用）：
+# - netd-bpf-array / keep-bpf-default：兼容 Android 16 NetBpfLoad/netd
+# - erhai-uart：在互联链路建立前禁用 OPD2413 未使用的调试 UART
+# - ds-sched-core：Droidspaces 调度器与 CGv2/CGv1 内存保护 hook
+# - sysvipc-kabi：将 CONFIG_SYSVIPC 字段放入 task_struct 的 ANDROID_KABI_RESERVE(1..3)
+# - op13-memcg-v2：仅在 boot 镜像侧生效的 ColorOS 16 cgroup v2 内存控制器桥接
+for patch in netd-bpf-array keep-bpf-default erhai-uart ds-sched-core sysvipc-kabi op13-memcg-v2; do
 	patch_file="$ROOT/tools/patches/$patch.patch"
 	if ! git -C "$C" apply --reverse --check "$patch_file" 2>/dev/null; then
+		git -C "$C" apply --check "$patch_file" || { echo "prep_common: $patch.patch does not apply"; exit 1; }
 		git -C "$C" apply "$patch_file"
+		echo "patch: $patch.patch applied"
 	fi
 	git -C "$C" apply --reverse --check "$patch_file"
 done
 
-# Boot-image-only ColorOS 16 cgroup v2 memory controller compatibility bridge (OP13_MEMCG_V2=1).
-MEMCG_V2_PATCH=$ROOT/tools/patches/op13-memcg-v2.patch
-if [ "$MEMCG_V2" = 1 ]; then
-	if [ ! -f "$C/kernel/cgroup/op13_memcg_v2.c" ]; then
-		git -C "$C" apply --check "$MEMCG_V2_PATCH" || { echo "memcg v2: op13-memcg-v2.patch does not apply"; exit 1; }
-		git -C "$C" apply "$MEMCG_V2_PATCH"
-		echo "memcg v2: op13-memcg-v2.patch applied"
-	fi
-	git -C "$C" apply --reverse --check "$MEMCG_V2_PATCH"
-elif [ -f "$C/kernel/cgroup/op13_memcg_v2.c" ]; then
-	echo "prep_common: OP13_MEMCG_V2=0 but $C/kernel/cgroup/op13_memcg_v2.c exists; start from a clean src/common checkout" >&2
-	exit 1
-fi
-
-# Hide CONFIG_IP6_NF_NAT=y as 'n' in /proc/config.gz (config_data) so Android VINTF check does not
-# trigger the "There's an internal problem with your device" warning while keeping IPv6 NAT built in.
+# 在 /proc/config.gz（config_data）中将 CONFIG_IP6_NF_NAT=y 伪装为 n，既保留内核内置 IPv6 NAT，
+# 又避免 Android VINTF 检查弹出 "There's an internal problem with your device" 警告。
 KM=$C/kernel/Makefile
 if ! grep -q 'op13: hide CONFIG_IP6_NF_NAT in config_data' "$KM"; then
 	python3 -I - "$KM" <<'PY'
@@ -107,7 +109,7 @@ PY
 	echo "kernel/Makefile: hide CONFIG_IP6_NF_NAT in /proc/config.gz for VINTF"
 fi
 
-# display driver needs the DP/HDCP/HDMI helpers and the bridge connector built in
+# 显示驱动需要内置 DP/HDCP/HDMI 辅助模块及 bridge connector
 KG=$C/init/Kconfig.gki
 if ! grep -q 'select DRM_DISPLAY_HELPER' $KG; then
 	sed -i 's/^\tselect DRM_CLIENT if (DRM)$/\tselect DRM_CLIENT if (DRM)\n\tselect DRM_DISPLAY_HELPER if (DRM)\n\tselect DRM_DISPLAY_DP_HELPER if (DRM)\n\tselect DRM_DISPLAY_HDCP_HELPER if (DRM)\n\tselect DRM_DISPLAY_HDMI_HELPER if (DRM)\n\tselect DRM_BRIDGE_CONNECTOR if (DRM)/' $KG
@@ -115,9 +117,9 @@ if ! grep -q 'select DRM_DISPLAY_HELPER' $KG; then
 	echo "display helpers added to GKI_HIDDEN_DRM_CONFIGS"
 fi
 
-# 6.18.70 passes rustc two options only Android's own compiler has (1.91.1.p5, bazel/constants.scl); no
-# rustup release knows them, and the build stopped at rust/core.o ("unknown unstable option"). They
-# leave hashes out of Rust symbol names, nothing else: without them the names are as in 6.18.68
+# 6.18.70 传给 rustc 的两个不稳定选项仅 Android 定制编译器支持（1.91.1.p5，bazel/constants.scl），
+# 标准 rustup 发行版无法识别并会在编译 rust/core.o 时报 "unknown unstable option"。它们仅用于省略 Rust
+# 符号名中的哈希，移除后与 6.18.68 行为一致
 MK=$C/Makefile
 if grep -qE '^[[:space:]]*-Zomit-(crate|impl)-disambiguators=y \\$' $MK; then
 	sed -i -E '/^[[:space:]]*-Zomit-(crate|impl)-disambiguators=y \\$/d' $MK
@@ -125,7 +127,7 @@ if grep -qE '^[[:space:]]*-Zomit-(crate|impl)-disambiguators=y \\$' $MK; then
 fi
 if grep -q 'Zomit-.*disambiguators' $MK; then echo "rustc options: edit failed"; exit 1; fi
 
-# a thermal zone without a sensor in the vendor DT is skipped instead of failing the whole parse
+# 跳过 vendor 设备树中缺少传感器的温区，避免中断整个温区解析流程
 TO=$C/drivers/thermal/thermal_of.c
 if ! grep -q 'k618: a zone without a sensor' $TO; then
 	perl -0pi -e 's|\t\tif \(count <= 0\) \{\n\t\t\tpr_err\("%pOFn: missing thermal sensor\\n", child\);\n\t\t\treturn ERR_PTR\(-EINVAL\);\n\t\t\}|\t\tif (count <= 0) {\n\t\t\t/* k618: a zone without a sensor is skipped, as older kernels did */\n\t\t\tpr_debug("%pOFn: missing thermal sensor\\n", child);\n\t\t\tcontinue;\n\t\t}|' $TO
@@ -133,7 +135,7 @@ if ! grep -q 'k618: a zone without a sensor' $TO; then
 	echo "thermal zones without a sensor skipped"
 fi
 
-# netlink extended permissions off: the ROM's sepolicy was written for 6.6, which had none
+# 关闭 netlink 扩展权限检查：原厂 ROM 的 sepolicy 基于不支持该特性的 6.6 编写
 SE=$C/security/selinux/include/security.h
 if ! grep -q 'k618: the old netlink checks' $SE; then
 	perl -0pi -e 's|static inline bool selinux_policycap_netlink_xperm\(void\)\n\{\n\treturn READ_ONCE\(\n\t\tselinux_state.policycap\[POLICYDB_CAP_NETLINK_XPERM\]\);\n\}|static inline bool selinux_policycap_netlink_xperm(void)\n{\n\t/* k618: the old netlink checks, as 6.6 */\n\treturn false;\n}|' $SE
@@ -141,12 +143,11 @@ if ! grep -q 'k618: the old netlink checks' $SE; then
 	echo "netlink extended permissions off"
 fi
 
-# Android's netlink route permissions, back: android15-6.6 had "ANDROID: selinux: modify RTM_GETLINK
-# permission" and "... RTM_GETNEIGH permission": a policy built with Android's netlink flags (config
-# bits 31 and 30, set by Android's libsepol) has RTM_GETLINK checked as nlmsg_readpriv and
-# RTM_GETNEIGH/RTM_GETNEIGHTBL as nlmsg_getneigh, which apps don't have. 6.18 dropped both for
-# netlink_xperm, which is off above, so with nlmsg_read for all three any app read the Wi-Fi MAC and
-# the LAN neighbours (Duck Detector: "permission boundary check"; stock 6.6 answers EACCES)
+# 恢复 Android 6.6 的 netlink 路由权限细分：android15-6.6 曾包含 RTM_GETLINK 与 RTM_GETNEIGH 补丁，
+# 当 sepolicy 置位 Android netlink 标志（libsepol 设置的 config 第 31、30 位）时，RTM_GETLINK 检查
+# nlmsg_readpriv、RTM_GETNEIGH/RTM_GETNEIGHTBL 检查 nlmsg_getneigh（普通应用无此权限）。6.18 改为
+# 依赖 netlink_xperm（已在上方关闭），导致三者均退回 nlmsg_read，任意应用都能读取 Wi-Fi MAC 与局域网
+# 邻居表（Duck Detector "permission boundary check"，原厂 6.6 返回 EACCES）
 SD=$C/security/selinux
 if ! grep -q 'k618: Android netlink route permissions' $SD/nlmsgtab.c; then
 	python3 -I - "$SD" <<'PY2'
@@ -209,16 +210,13 @@ PY2
 	echo "selinux: Android's netlink route permissions (RTM_GETLINK nlmsg_readpriv, RTM_GETNEIGH nlmsg_getneigh)"
 fi
 
-# FUSE: no Android/data through invisible characters. /data/media is casefolded, and the kernel's
-# casefolding drops Unicode's default-ignorable code points (zero-width space and joiners, soft
-# hyphen, variation selectors...), but MediaProvider's FUSE daemon compares names only ignoring
-# letter case: "Android<U+200B>/data/<package>" is not Android/data to the daemon (no bind mount, no
-# FUSE-BPF backing, no per-app filter) while the lower file system resolves it to the real one, so
-# any app could test which packages exist (Duck Detector: "Android/data ZWC Bypass", "Ignorable
-# CodePoint Bypass"; stock 6.6 does it too). A name made only of ASCII and such code points, with at
-# least one of them, that reads Android, data, obb or media once they are dropped is refused here
-# (ENOENT, before FUSE-BPF and the daemon see it); every other name, emoji ones included, is
-# untouched. The kernel side of what 5ec1cff/FuseFixer does in the daemon, for every user
+# FUSE：禁止通过不可见字符绕过 Android/data 隔离。/data/media 启用了大小写折叠（casefolding），内核折叠
+# 会丢弃 Unicode 默认可忽略码点（零宽空格/连接符、软连字符、变体选择符等），但 MediaProvider 的 FUSE
+# 守护进程仅忽略字母大小写："Android<U+200B>/data/<package>" 会绕过守护进程的绑定挂载、FUSE-BPF 与
+# 按应用过滤，却被下层文件系统解析到真实目录，导致任意应用可探测已安装包名（Duck Detector 的
+# "Android/data ZWC Bypass" 与 "Ignorable CodePoint Bypass"，原厂 6.6 亦存在）。此处在 FUSE-BPF 与
+# 守护进程之前拦截：凡仅由 ASCII 与可忽略码点组成（至少含一个可忽略码点）且去除后为 Android/data/obb/media
+# 的路径名直接返回 ENOENT，其余名称（含 emoji）不受影响。相当于 5ec1cff/FuseFixer 守护进程方案的内核侧实现。
 FD=$C/fs/fuse/dir.c
 if ! grep -q 'k618: no Android/data through invisible characters' $FD; then
 	python3 -I - "$FD" <<'PY2'
@@ -308,10 +306,10 @@ PY2
 	echo "fuse: no Android/data through invisible characters"
 fi
 
-# kernel load_file/load_data checks: 6.6-era sepolicy (e.g. ColorOS 16.0.7 on OPD2413) only defines
-# module_load in class system, not firmware_load / kexec_* / policy_load / x509_certificate_load;
-# with handle_unknown=deny every request_firmware() fails with avc: denied { firmware_load }.
-# Match 6.6's selinux_kernel_read_file()/selinux_kernel_load_data(), which only check module_load.
+# 内核 load_file/load_data 权限检查：6.6 时代 sepolicy（如 OPD2413 的 ColorOS 16.0.7）在 system 类中
+# 仅定义了 module_load，未定义 firmware_load / kexec_* / policy_load / x509_certificate_load；在
+# handle_unknown=deny 下每次 request_firmware() 都会触发 avc: denied { firmware_load }。
+# 此处对齐 6.6 的 selinux_kernel_read_file()/selinux_kernel_load_data() 行为，仅校验 module_load。
 SH=$C/security/selinux/hooks.c
 if ! grep -q 'k618: 6.6-era sepolicy' $SH; then
 	python3 -I - "$SH" <<'PY'
@@ -344,10 +342,10 @@ PY
 	echo "selinux: non-module kernel_load checks bypassed for 6.6-era sepolicy"
 fi
 
-# HMBird II SELinux compatibility rules for 6.6-era vendor sepolicy (e.g. ColorOS 16 on OPD2413):
-# vendor_sepolicy lacks hal_gameopt_oplus_aidl -> bpfloader / oplus_hmbird_proc rules needed by
-# BpfControl::getBpfStatus(), and kernel -> property_socket / opluscvt_socket / cpufreq rules
-# needed for built-in 6.18 oplusHmbirdBpfManager auto-start and game_pid auto-attach.
+# 面向 6.6 时代 vendor sepolicy（如 OPD2413 的 ColorOS 16）的 HMBird II SELinux 兼容规则：
+# 原厂 vendor_sepolicy 缺少 BpfControl::getBpfStatus() 所需的 hal_gameopt_oplus_aidl -> bpfloader /
+# oplus_hmbird_proc 规则，也缺少内置 6.18 oplusHmbirdBpfManager 自动拉起与 game_pid 自动挂载所需的
+# kernel -> property_socket / opluscvt_socket / cpufreq 权限。
 SS=$C/security/selinux/ss/services.c
 if [ "$HMBIRD" = 1 ] && ! grep -q 'selinux_k618_patch_hmbird' $SS; then
 	python3 -I - "$SS" <<'PY'
@@ -463,12 +461,11 @@ elif [ "$HMBIRD" != 1 ] && grep -q 'selinux_k618_patch_hmbird' $SS; then
 	exit 1
 fi
 
-# Memcg v2 SELinux compatibility rules for 6.6-era ColorOS 16 sepolicy (OP13_MEMCG_V2=1):
-# Mirrors all AVTAB_ALLOWED cgroup -> cgroup_v2 dir/file rules so closed-source ColorOS services
-# (nandswap, osense, athena, lmkd, system_server, init, etc.) retain identical permissions on
-# /sys/fs/cgroup memory.* nodes, and grants kernel/early-boot access for /dev/.op13_memcg_v2
-# staging and cgroup_v2 setup. Independent of OP13_HMBIRD.
-if [ "$MEMCG_V2" = 1 ] && ! grep -q 'selinux_k618_patch_memcg_v2' $SS; then
+# 面向 6.6 时代 ColorOS 16 sepolicy 的 memcg v2 SELinux 兼容规则（始终启用，独立于 OP13_HMBIRD）：
+# 将所有 AVTAB_ALLOWED 的 cgroup -> cgroup_v2 目录/文件规则镜像过去，确保闭源 ColorOS 服务
+# （nandswap、osense、athena、lmkd、system_server、init 等）对 /sys/fs/cgroup memory.* 节点保持
+# 相同权限，并授予 kernel 及早期启动流程配置 /dev/.op13_memcg_v2 与 cgroup_v2 所需权限。
+if ! grep -q 'selinux_k618_patch_memcg_v2' $SS; then
 	python3 -I - "$SS" <<'PY'
 import sys
 p = sys.argv[1]
@@ -686,14 +683,11 @@ open(p, "w").write(t)
 PY
 	grep -q 'selinux_k618_patch_memcg_v2' $SS || { echo "selinux memcg v2 rules: edit failed"; exit 1; }
 	echo "selinux: memcg v2 policydb compatibility rules added"
-elif [ "$MEMCG_V2" != 1 ] && grep -q 'selinux_k618_patch_memcg_v2' $SS; then
-	echo "prep_common: OP13_MEMCG_V2=0 but $SS still contains memcg v2 SELinux rules; start from a clean src/common checkout" >&2
-	exit 1
 fi
 
-# vendor SMMU fault handlers on domains that already carry the DMA API's cookie. Only where the
-# handler shares the cookie's union (IOMMU_COOKIE_FAULT_HANDLER): android17-6.18-lts keeps it in
-# fields of its own and report_iommu_fault() calls it whenever one is set -- nothing to do there
+# 支持在已带有 DMA API cookie 的域上注册 vendor SMMU fault handler。仅在 handler 与 cookie 共用
+# union（IOMMU_COOKIE_FAULT_HANDLER）的内核上需要处理；android17-6.18-lts 已将其拆分为独立字段，
+# report_iommu_fault() 会直接调用，无需改动
 IO=$C/drivers/iommu/iommu.c
 if ! grep -q 'IOMMU_COOKIE_FAULT_HANDLER' $IO; then
 	echo "iommu: the fault handler has its own fields here: nothing to change"
@@ -706,10 +700,9 @@ elif ! grep -q 'k618: the handler of a domain' $IO; then
 	echo "vendor SMMU fault handler kept in the domain's vendor data"
 fi
 
-# op13_modload_tolerate=1 on the command line: a module that fails to load is logged and answered as
-# loaded. Android's first-stage init ends the boot at the first module it cannot insmod, and with
-# androidboot.load_modules_parallel (this phone's bootconfig) a tolerating module of its own could
-# not be guaranteed to load first; in the kernel it is there from the start.
+# 内核命令行开关 op13_modload_tolerate=1：模块加载失败时记录日志并返回成功。Android 一阶段 init
+# 遇到首个 insmod 失败即会中止启动，且设备 bootconfig 启用了 androidboot.load_modules_parallel，
+# 无法保证独立容错模块最先加载；内置到内核则从启动伊始即生效。
 MM=$C/kernel/module/main.c
 if ! grep -q 'op13_modload_tolerate' $MM; then
 	perl -0pi -e 's#(SYSCALL_DEFINE3\(init_module, void __user \*, umod,\n)#/*\n * op13: op13_modload_tolerate=1 -- a failed load is reported and answered as loaded, so that a\n * bring-up boot gets past modules that do not load yet (tools/prep_common.sh)\n */\nstatic bool op13_modload_tolerate;\ncore_param(op13_modload_tolerate, op13_modload_tolerate, bool, 0644);\n\nstatic int op13_tolerate(int err, struct file *file)\n{\n\tif (err >= 0 \|\| err == -EEXIST \|\| !op13_modload_tolerate)\n\t\treturn err;\n\tif (err == -ENOEXEC)\t/* built for another kernel: the loader names it already */\n\t\treturn 0;\n\tif (file)\n\t\tpr_emerg("op13: %pD did not load (%d), answered as loaded\\n", file, err);\n\telse\n\t\tpr_emerg("op13: init_module did not load (%d), answered as loaded\\n", err);\n\treturn 0;\n}\n\n$1#' $MM
@@ -718,10 +711,9 @@ if ! grep -q 'op13_modload_tolerate' $MM; then
 	[ "$(grep -c 'op13_tolerate(' $MM)" = 3 ] || { echo "module load tolerance: edit failed"; exit 1; }
 	echo "module load tolerance (op13_modload_tolerate) added"
 fi
-# A module built for another kernel (the phone's 6.6 vendor_dlkm ones, which Android's second stage
-# tries again for every device) is named the first 20 times, then counted: 1,700 such lines pushed
-# the first 2.7 s of test-26's boot out of the 256 KB ramoops log. Ours are built against this
-# kernel (the CRC check in build_bootimg.sh), so this message is never about one of them.
+# 对为其他内核构建的模块（例如 Android 二阶段反复尝试加载的 6.6 vendor_dlkm 模块）仅详细打印前 20 次，
+# 之后改为计数：test-26 中 1700 行此类日志曾将启动前 2.7 秒挤出 256 KB ramoops 缓冲。本构建自己的模块均
+# 经过 build_bootimg.sh 的 CRC 校验，不会触发此日志。
 if ! grep -q 'op13_foreign_modules' $MM; then
 	python3 -I - "$MM" <<'PY'
 import sys
@@ -749,90 +741,8 @@ PY
 	echo "foreign module message capped"
 fi
 
-# (logger, OP13_LOGGER=1 only)
-# op13_ramoops=<size>@<address>: that RAM kept out of the kernel's hands from the start, for the
-# built-in ramoops (ramoops.mem_address= etc. on the command line). The stock 6.6 kernel's ramoops
-# region is allocated at boot (ramoops-region in the DT has no fixed address) and lands at
-# 0x880000000 there; a test kernel writing its log to the same place, with the same layout, leaves it
-# for the stock kernel to show in /sys/fs/pstore after the next boot -- from the first printk on,
-# not only once the first-stage modules load.
-RO=$C/fs/pstore/ram.c
-if [ "$LOGGER" = 1 ] && ! grep -q 'op13_ramoops' $RO; then
-	perl -0pi -e 's|(#include <linux/module.h>\n)|$1#include <linux/memblock.h>\n|' $RO
-	cat >> $RO <<'EOF'
-
-/* op13: see tools/prep_common.sh */
-static int __init op13_ramoops_reserve(char *s)
-{
-	phys_addr_t size, base;
-
-	if (!s)
-		return -EINVAL;
-	size = memparse(s, &s);
-	if (*s != '@' || !size)
-		return -EINVAL;
-	base = memparse(s + 1, &s);
-	if (memblock_is_region_reserved(base, size))
-		pr_warn("op13_ramoops: %pa+%pa is reserved already\n", &base, &size);
-	return memblock_reserve(base, size);
-}
-early_param("op13_ramoops", op13_ramoops_reserve);
-EOF
-	grep -q '#include <linux/memblock.h>' $RO && grep -q 'early_param("op13_ramoops"' $RO \
-		|| { echo "ramoops reservation: edit failed"; exit 1; }
-	echo "op13_ramoops= reservation added"
-fi
-
-# (logger, OP13_LOGGER=1 only)
-# ramoops.console_pin=<bytes>: the console zone's first <bytes> are kept, the rest is the ring. With
-# nothing filtered, the 256 KB the stock layout gives the console held only the last ~80 s and lost
-# the boot's start (test-40's log began at 2.35 s). Once the zone is full, a write wraps to <bytes>
-# instead of 0: the boot's start stays, the end keeps coming. The zone's header is the stock one, so
-# the stock kernel shows it as before -- ring (older part), the pinned start, ring (newest part).
-RC=$C/fs/pstore/ram_core.c
-RI=$C/fs/pstore/ram_internal.h
-if [ "$LOGGER" = 1 ] && ! grep -q 'op13: pinned start' $RC; then
-	python3 -I - "$RC" "$RI" "$RO" <<'PY'
-import sys
-rc, ri, ro = sys.argv[1:4]
-def edit(path, old, new, n=1):
-	t = open(path).read()
-	assert t.count(old) == n, (path, old, t.count(old))
-	open(path, "w").write(t.replace(old, new))
-edit(ri, "\tchar *old_log;\n\tsize_t old_log_size;\n};",
-     "\tchar *old_log;\n\tsize_t old_log_size;\n\tsize_t pin;\t/* op13: pinned start (tools/prep_common.sh) */\n};")
-# the ring wraps to the pinned start, not to 0
-edit(rc, "\twhile (unlikely(new >= prz->buffer_size))\n\t\tnew -= prz->buffer_size;\n\tatomic_set(&prz->buffer->start, new);",
-     "\twhile (unlikely(new >= prz->buffer_size))\n\t\tnew -= prz->buffer_size - prz->pin;\t/* op13: pinned start */\n"
-     "\tatomic_set(&prz->buffer->start, new);")
-edit(rc, "\tif (unlikely(c > prz->buffer_size)) {\n\t\ts += c - prz->buffer_size;\n\t\tc = prz->buffer_size;\n\t}\n\n\tbuffer_size_add(prz, c);",
-     "\tif (unlikely(c > prz->buffer_size - prz->pin)) {\n\t\ts += c - (prz->buffer_size - prz->pin);\n"
-     "\t\tc = prz->buffer_size - prz->pin;\n\t}\n\n\tbuffer_size_add(prz, c);", 2)	# write and write_user
-edit(rc, "\t\ts += rem;\n\t\tc -= rem;\n\t\tstart = 0;\n\t}\n\tpersistent_ram_update(prz, s, start, c);\n\n\tpersistent_ram_update_header_ecc(prz);",
-     "\t\ts += rem;\n\t\tc -= rem;\n\t\tstart = prz->pin;\n\t}\n\tpersistent_ram_update(prz, s, start, c);\n\n\tpersistent_ram_update_header_ecc(prz);")
-edit(rc, "\t\ts += rem;\n\t\tc -= rem;\n\t\tstart = 0;\n\t}\n\tif (likely(!ret))",
-     "\t\ts += rem;\n\t\tc -= rem;\n\t\tstart = prz->pin;\n\t}\n\tif (likely(!ret))")
-# the parameter, for the console zone only
-edit(ro, "MODULE_PARM_DESC(console_size, \"size of kernel console log\");\n",
-     "MODULE_PARM_DESC(console_size, \"size of kernel console log\");\n\n"
-     "/* op13: see tools/prep_common.sh */\nstatic ulong op13_console_pin;\n"
-     "module_param_named(console_pin, op13_console_pin, ulong, 0400);\n"
-     "MODULE_PARM_DESC(console_pin, \"bytes at the console zone's start a full ring does not overwrite\");\n")
-edit(ro, "\terr = ramoops_init_prz(\"console\", dev, cxt, &cxt->cprz, &paddr,\n\t\t\t       cxt->console_size, 0);\n\tif (err)\n\t\tgoto fail_init;\n",
-     "\terr = ramoops_init_prz(\"console\", dev, cxt, &cxt->cprz, &paddr,\n\t\t\t       cxt->console_size, 0);\n\tif (err)\n\t\tgoto fail_init;\n"
-     "\tif (cxt->cprz && op13_console_pin &&\n"
-     "\t    op13_console_pin + 4096 <= cxt->cprz->buffer_size) {\t/* op13: pinned start */\n"
-     "\t\tcxt->cprz->pin = op13_console_pin;\n"
-     "\t\tpr_info(\"op13: console zone: first %lu bytes kept\\n\", op13_console_pin);\n\t}\n")
-PY
-	grep -q 'op13: pinned start' $RC && grep -q 'size_t pin;' $RI && grep -q 'console_pin' $RO \
-		|| { echo "pstore pinned start: edit failed"; exit 1; }
-	echo "ramoops.console_pin= added"
-fi
-
-# fw_devlink's "Fixed dependency cycle(s) with ..." -- 779 lines, 73 KB of the first 0.74 s on this
-# phone's DT (test-31), a note on the DT's structure, the same every boot, which the stock log level
-# (6) hides anyway: a debug message, so the console zone holds the boot (ramoops.console_pin above)
+# 将 fw_devlink 的 "Fixed dependency cycle(s) with ..."（在该设备树上会产生 779 行刷屏日志）
+# 降级为 pr_debug，为 dmesg/pstore 保留有价值的启动日志。
 DC=$C/drivers/base/core.c
 if grep -q 'pr_info("%pfwf: Fixed dependency cycle(s) with %pfwf' $DC; then
 	sed -i 's|pr_info("%pfwf: Fixed dependency cycle(s) with %pfwf|pr_debug("%pfwf: Fixed dependency cycle(s) with %pfwf|' $DC
@@ -840,95 +750,9 @@ if grep -q 'pr_info("%pfwf: Fixed dependency cycle(s) with %pfwf' $DC; then
 	echo "fw_devlink cycle note: debug"
 fi
 
-# (logger, OP13_LOGGER=1 only)
-# A BPF program that fails to load: its name, type and error, and the end of the verifier's answer,
-# in the kernel log (pstore). Android's loaders log the answer only to logd, which a boot that never
-# finishes does not keep: test-43 stopped at the boot animation because OnePlus' oplus-netd.o did not
-# load (NetBpfLoad: "non-optional program failed to load") and netd waited for it for ever -- and
-# said nothing more. The first 16 failures get the verifier's text, the rest one line each.
-BS=$C/kernel/bpf/syscall.c
-if [ "$LOGGER" = 1 ] && ! grep -q 'op13: failed program loads' $BS; then
-	python3 -I - "$BS" <<'PY'
-import sys
-p = sys.argv[1]
-t = open(p).read()
-old_case = "\tcase BPF_PROG_LOAD:\n\t\terr = bpf_prog_load(&attr, uattr, size);\n\t\tbreak;\n"
-old_fn = "static int __sys_bpf(enum bpf_cmd cmd, bpfptr_t uattr, unsigned int size)\n"
-assert t.count(old_case) == 1 and t.count(old_fn) == 1, "bpf report: anchors"
-fn = r'''/* op13: failed program loads, in the kernel log (tools/prep_common.sh) */
-static void op13_bpf_report(const union bpf_attr *attr, bpfptr_t uattr, int err)
-{
-	static atomic_t n_reported = ATOMIC_INIT(0);
-	const u32 chunk = 2048;
-	u32 size = attr->log_size, off = 0, keep = 0, len;
-	char *buf, *p, *line;
-
-	pr_err("bpf: program '%.16s' (type %u, attach %u, %u insns) did not load: %d\n",
-		attr->prog_name, attr->prog_type, attr->expected_attach_type, attr->insn_cnt, err);
-	if (atomic_inc_return(&n_reported) > 16 || uattr.is_kernel || !attr->log_buf ||
-	    !attr->log_level || size < 2)
-		return;
-	buf = kmalloc(2 * chunk + 1, GFP_KERNEL);
-	if (!buf)
-		return;
-	/* walk the log to its end 2 KB at a time, keeping the last two chunks */
-	while (off < size) {
-		u32 n = min(chunk, size - off);
-
-		if (keep == 2 * chunk) {
-			memmove(buf, buf + chunk, chunk);
-			keep = chunk;
-		}
-		if (copy_from_user(buf + keep, u64_to_user_ptr(attr->log_buf + off), n))
-			break;
-		len = strnlen(buf + keep, n);
-		keep += len;
-		if (len < n)
-			break;
-		off += n;
-	}
-	buf[keep] = 0;
-	p = keep > 1536 ? strchrnul(buf + keep - 1536, '\n') : buf;
-	if (!keep)
-		pr_err("bpf:   (the verifier said nothing)\n");
-	while ((line = strsep(&p, "\n")) != NULL)
-		if (*line)
-			pr_err("bpf:   %s\n", line);
-	kfree(buf);
-}
-
-'''
-t = t.replace(old_fn, fn + old_fn)
-old_sc = "SYSCALL_DEFINE3(bpf, int, cmd, union bpf_attr __user *, uattr, unsigned int, size)\n{\n\treturn __sys_bpf(cmd, USER_BPFPTR(uattr), size);\n}\n"
-assert t.count(old_sc) == 1, "bpf report: syscall anchor"
-t = t.replace(old_sc, """SYSCALL_DEFINE3(bpf, int, cmd, union bpf_attr __user *, uattr, unsigned int, size)
-{
-	int ret = __sys_bpf(cmd, USER_BPFPTR(uattr), size);
-
-	/* op13: the BPF loaders' failing calls, whatever the command (tools/prep_common.sh) */
-	if (ret < 0 && (strstr(current->comm, "BpfLoad") || strstr(current->comm, "bpfload"))) {
-		static atomic_t n_calls = ATOMIC_INIT(0);
-
-		if (atomic_inc_return(&n_calls) <= 64)
-			pr_err("bpf: %s[%d]: bpf(cmd %d, size %u) = %d\\n", current->comm,
-			       task_pid_nr(current), cmd, size, ret);
-	}
-	return ret;
-}
-""")
-t = t.replace(old_case, "\tcase BPF_PROG_LOAD:\n\t\terr = bpf_prog_load(&attr, uattr, size);\n"
-              "\t\tif (err < 0)\n\t\t\top13_bpf_report(&attr, uattr, err);\t/* op13: failed program loads */\n"
-              "\t\tbreak;\n")
-open(p, "w").write(t)
-PY
-	grep -q 'op13: failed program loads' $BS || { echo "bpf load report: edit failed"; exit 1; }
-	echo "bpf load report added"
-fi
-
-# android_vh_thermal_pm_notify_suspend, as android16-6.12 has it: a vendor module may keep a thermal
-# zone running through suspend (its interrupt wakes the phone). Qualcomm's qti_thermal_vendor_hooks
-# (stock first stage) marks every zone so; without the hook it does not build (the SoC build
-# dropped it) and every zone stops at suspend.
+# 按 android16-6.12 样式补回 android_vh_thermal_pm_notify_suspend：允许 vendor 模块在休眠期间保持
+# 温区运行（温区中断可唤醒设备）。Qualcomm 的 qti_thermal_vendor_hooks（原厂一阶段模块）依赖此 hook，
+# 缺失时该模块会被 SoC 构建剔除，导致休眠时所有温区停摆。
 TH=$C/include/trace/hooks/thermal.h
 TC=$C/drivers/thermal/thermal_core.c
 VH=$C/drivers/android/vendor_hooks.c
@@ -969,12 +793,10 @@ PY
 	echo "android_vh_thermal_pm_notify_suspend added"
 fi
 
-# remoteproc auto-boot that finds no firmware tries again: here the SoC's remoteprocs (ADSP, CDSP) are
-# loaded in the first stage, before /vendor/firmware_mnt is mounted and ueventd serves firmware --
-# "Direct firmware load for adsp.mdt failed with error -2", and the 6.18 core never tries again: the
-# DSPs stayed off and adsprpcd/cdsprpcd crashed in a loop (test-43, test-45). The stock kernel loads
-# them in the second stage. Retried with rproc_boot() (the stock path), 2 s doubling to 16 s, about
-# four minutes, while the processor is still offline.
+# remoteproc 自动启动找不到固件时自动重试：本移植在一阶段即加载 SoC remoteproc（ADSP、CDSP），
+# 此时 /vendor/firmware_mnt 尚未挂载且 ueventd 未就绪，报 "Direct firmware load for adsp.mdt failed
+# with error -2"，6.18 核心不会重试，导致 DSP 持续离线且 adsprpcd/cdsprpcd 循环崩溃（test-43、test-45）。
+# 原厂内核在二阶段才加载它们。此处在处理器仍离线时以 rproc_boot() 退避重试（2 秒起倍增至 16 秒，约 4 分钟）。
 RP=$C/drivers/remoteproc/remoteproc_core.c
 if ! grep -q 'op13_rproc_retry' $RP; then
 	python3 -I - "$RP" <<'PY'
@@ -1047,184 +869,8 @@ PY
 	echo "remoteproc auto-boot retry added"
 fi
 
-# (logger, OP13_LOGGER=1 only)
-# op13_deadline=<seconds>: a boot that has not started zygote by then logs where every blocked task
-# waits and every CPU's stack, for the ramoops log a Power+VolUp reset keeps. Once zygote has run,
-# it does nothing. It repeats every 60 s (5 more times), so the newest dump is at the ring's end.
-PA=$C/kernel/panic.c
-if [ "$LOGGER" = 1 ] && ! grep -q 'op13_deadline' $PA; then
-	cat >> $PA <<'EOF'
-
-/* op13: see tools/prep_common.sh */
-#include <linux/sched/signal.h>
-#include <linux/sizes.h>
-#include <linux/workqueue.h>
-
-static unsigned int op13_deadline;
-core_param(op13_deadline, op13_deadline, uint, 0444);
-
-/* zygote, or the system_server it forks: ART names zygote's main thread "main" once it starts, so
- * by the deadline zygote's comm is no longer "zygote64" (test-71: a boot that reached the home
- * screen at ~12 s dumped "no zygote" at 60, 120 and 180 s); system_server keeps its name */
-static bool op13_zygote_seen(void)
-{
-	struct task_struct *p;
-	bool seen = false;
-
-	rcu_read_lock();
-	for_each_process(p) {
-		if (!strncmp(p->comm, "zygote", 6) || !strcmp(p->comm, "system_server")) {
-			seen = true;
-			break;
-		}
-	}
-	rcu_read_unlock();
-	return seen;
-}
-
-/* init and the module loaders, whatever they wait in (an interruptible wait is not in the D list) */
-static void op13_show_boot_tasks(void)
-{
-	static const char * const names[] = { "init", "modprobe", "insmod", "k618", "ueventd" };
-	struct task_struct *g, *t;
-	unsigned int i;
-
-	pr_emerg("op13: init and the module loaders:\n");
-	rcu_read_lock();
-	for_each_process_thread(g, t) {
-		for (i = 0; i < ARRAY_SIZE(names); i++) {
-			if (!strncmp(t->comm, names[i], strlen(names[i]))) {
-				sched_show_task(t);
-				break;
-			}
-		}
-	}
-	rcu_read_unlock();
-}
-
-/* this boot's kernel errors so far, again: pstore's console keeps the start of the boot (its
- * pinned part) and the end, and the middle -- where the drivers load and fail -- is overwritten
- * by then (test-65: why the display never came up was in no log). The kernel's log buffer still
- * has all of it. The kernel's own lines only (user space's /dev/kmsg lines are a facility of their
- * own), error level or worse, and warnings about symbols or probes (a module refused for a symbol,
- * a probe that failed); at most 64 KiB, the earliest first: the first failure is the one that
- * matters. Only what was logged before this dump, so no dump replays an earlier one. */
-static void op13_replay_errors(void)
-{
-	static char line[1024];
-	struct kmsg_dump_iter iter;
-	unsigned int n = 0, over = 0;
-	size_t len, out = 0;
-	u64 stop;
-
-	kmsg_dump_rewind(&iter);
-	stop = iter.next_seq;
-	pr_emerg("op13: this boot's kernel errors so far:\n");
-	while (iter.cur_seq < stop && kmsg_dump_get_line(&iter, true, line, sizeof(line) - 1, &len)) {
-		unsigned int prio = 0, i = 1;
-
-		line[len] = '\0';
-		if (line[0] != '<')
-			continue;
-		while (line[i] >= '0' && line[i] <= '9')
-			prio = prio * 10 + (line[i++] - '0');
-		if (prio > 7)		/* not the kernel's (LOG_KERN is facility 0) */
-			continue;
-		if (prio > 4 || (prio == 4 && !strstr(line, "symbol") && !strstr(line, "probe")
-				 && !strstr(line, "fail") && !strstr(line, "error")))
-			continue;
-		if (strstr(line, "op13") || strstr(line, "blocked for more than"))
-			continue;
-		if (out + len > SZ_64K) {
-			over++;
-			continue;
-		}
-		out += len;
-		n++;
-		pr_emerg("op13| %s", line + i + 1);
-	}
-	pr_emerg("op13: %u error lines replayed, %u more past 64 KiB\n", n, over);
-}
-
-static unsigned int op13_deadline_runs;
-
-static void op13_deadline_fn(struct work_struct *work)
-{
-	if (op13_zygote_seen()) {
-		pr_emerg("op13: zygote is up, boot deadline off\n");
-		return;
-	}
-	console_verbose();	/* the task dump is KERN_INFO: past the bootloader's loglevel */
-	pr_emerg("op13: no zygote %u s into the boot: its errors, blocked tasks and CPUs follow\n",
-		 op13_deadline + 60 * op13_deadline_runs);
-	op13_replay_errors();
-	show_state_filter(TASK_UNINTERRUPTIBLE);
-	op13_show_boot_tasks();
-	trigger_all_cpu_backtrace();
-	/* no panic: it stops the CPUs, the unfed watchdog then resets the phone and the log is lost
-	 * (test-24); left running, a Power+VolUp reset keeps it (test-21) */
-	pr_emerg("op13: boot deadline (%u s) reached: reset with Power+VolUp\n", op13_deadline);
-	/* again every 60 s while there is no zygote: the newest dump stays at the end of pstore's
-	 * ring, the part a full ring still has (test-55: its lines were overwritten) */
-	if (++op13_deadline_runs < 6)
-		queue_delayed_work(system_highpri_wq, to_delayed_work(work), 60 * HZ);
-}
-static DECLARE_DELAYED_WORK(op13_deadline_work, op13_deadline_fn);
-
-static int __init op13_deadline_init(void)
-{
-	if (op13_deadline)
-		queue_delayed_work(system_highpri_wq, &op13_deadline_work, op13_deadline * HZ);
-	return 0;
-}
-late_initcall(op13_deadline_init);
-EOF
-	grep -q 'late_initcall(op13_deadline_init)' $PA || { echo "boot deadline: edit failed"; exit 1; }
-	echo "op13_deadline= boot deadline added"
-fi
-
-# (logger, OP13_LOGGER=1 only)
-# op13_hold_reboot=1: a restart is held -- logged, and the task that asked sleeps for good -- instead of done. The
-# phone's own restart is a cold one that loses the RAM log, a Power+VolUp reset keeps it (test-15),
-# and a bring-up boot that gives up restarts on its own (test-23: into recovery after ~15 s): held,
-# its log is still in ramoops after the button reset. What userspace asked for (a recovery boot, its
-# reason in misc) is already written by then and still happens.
-RB=$C/kernel/reboot.c
-if [ "$LOGGER" = 1 ] && ! grep -q 'op13_hold_reboot' $RB; then
-	python3 -I - "$RB" <<'PY'
-import sys
-p = sys.argv[1]
-s = open(p).read()
-hold = '''/* op13: see tools/prep_common.sh */
-#include <linux/moduleparam.h>
-#include <linux/sched.h>
-static bool op13_hold_reboot;
-core_param(op13_hold_reboot, op13_hold_reboot, bool, 0644);
-
-static void op13_hold(const char *cmd)
-{
-	pr_emerg("op13: restart%s%s held (op13_hold_reboot): reset with Power+VolUp\\n",
-		 cmd ? " with command " : "", cmd ? cmd : "");
-	dump_stack();
-	/* the caller sleeps, the rest keeps running: halted CPUs leave the watchdog unfed, and its
-	 * reset loses the log as the phone's own restart does (test-24). TASK_IDLE: no wakeup by a
-	 * signal (init gets SIGCHLD), not a hung task either */
-	for (;;)
-		schedule_timeout_idle(60 * HZ);
-}
-
-'''
-head = "void kernel_restart(char *cmd)\n{\n"
-assert s.count(head) == 1, "kernel_restart"
-s = s.replace(head, hold + head + "\tif (op13_hold_reboot)\n\t\top13_hold(cmd);\n", 1)
-open(p, "w").write(s)
-PY
-	grep -q 'op13_hold(cmd);' $RB || { echo "hold reboot: edit failed"; exit 1; }
-	echo "op13_hold_reboot= added"
-fi
-
-# android_rvh_commit_creds, as android15-6.6 has it (include/trace/hooks/creds.h; 6.18's ACK dropped
-# it): OnePlus' schedinfo (oplus_bsp_schedinfo, osi_amu.c) follows a task's uid through it
+# 按 android15-6.6 样式补回 android_rvh_commit_creds（include/trace/hooks/creds.h，ACK 6.18 已移除）：
+# OnePlus 的 schedinfo（oplus_bsp_schedinfo，osi_amu.c）依赖它跟踪任务 uid 变更
 CH=$C/include/trace/hooks/creds.h
 if [ ! -f $CH ]; then
 	cat > $CH <<'EOT'
@@ -1267,12 +913,10 @@ PY
 	echo "android_rvh_commit_creds added"
 fi
 
-# of_iommu_get_resv_regions(): an "iommu-addresses" entry that does not translate (of_translate_dma_
-# region() returns NULL, length left unset) ends that region's list instead of the next entry being
-# read through the NULL pointer. test-46 (boot-full): the Wi-Fi chip's PCIe device (cnss2 ->
-# msm_pcie_enumerate -> arm_smmu_get_resv_regions) oopsed there in the first stage ("Cannot reserve
-# IOVA region of 0 size", then a NULL read), the probe worker died with its locks held and the
-# first stage never finished.
+# of_iommu_get_resv_regions()：当 "iommu-addresses" 条目无法转换（of_translate_dma_region() 返回
+# NULL 且未写入 length）时终止该区域列表遍历，避免后续解引用 NULL。test-46（boot-full）中 Wi-Fi
+# PCIe 设备（cnss2 -> msm_pcie_enumerate -> arm_smmu_get_resv_regions）在一阶段因此触发空指针 oops，
+# 导致探测线程带锁崩溃、一阶段启动卡死。
 OI=$C/drivers/iommu/of_iommu.c
 if ! grep -q 'op13: an entry that does not translate' $OI; then
 	python3 -I - "$OI" <<'PY'
@@ -1298,14 +942,11 @@ PY
 	echo "of_iommu_get_resv_regions: untranslatable entries end the list"
 fi
 
-# of_match_bus(): a node without "#address-cells" of its own matched no bus in 6.18 (6.6's "default"
-# bus matched every node, with the cells inherited from its parents), so every address below it
-# was untranslatable. The OnePlus 13's DT has such nodes: the PCIe root ports (pcie0_rp: reg and
-# phandle only) between the Wi-Fi chip (cnss_pci0) and its controller, so the chip's
-# "iommu-addresses" did not translate -- the kernel set no reserved IOVA regions for it, and cnss2's
-# cnss_pci_get_iommu_addr() looped on the NULL for good in the first stage (test-55: boot-full
-# stuck on the logo, CPU 6 in of_translate_dma_region). Such a node gets 6.6's bus again: the
-# default one with a flags cell when it inherits 3 address cells, the plain default one otherwise.
+# of_match_bus()：6.18 中缺少自身 "#address-cells" 的设备树节点不再匹配任何总线（6.6 的 "default"
+# 总线会匹配并从父节点继承 cell 数），导致其下级地址全部无法转换。OnePlus 13 设备树中的 PCIe 根端口
+# （pcie0_rp，仅有 reg 与 phandle）即属此类，致使 Wi-Fi 芯片（cnss_pci0）的 "iommu-addresses" 转换失败、
+# 未设置保留 IOVA，cnss2 的 cnss_pci_get_iommu_addr() 在一阶段陷入死循环（test-55 卡开机 logo，CPU 6
+# 停在 of_translate_dma_region）。此处恢复 6.6 行为：继承 3 个地址 cell 时用 default-flags，否则用 default。
 OA=$C/drivers/of/address.c
 if ! grep -q 'op13: a node without #address-cells' $OA; then
 	python3 -I - "$OA" <<'PY'
@@ -1333,11 +974,10 @@ PY
 	echo "of_match_bus: nodes without #address-cells inherit their parents' cells again"
 fi
 
-# Missing #address-cells / #size-cells, inherited from the parents: 6.18 WARNs once each ("Missing
-# '#address-cells' in /firmware", "Missing '#size-cells' in /soc/pcie@1c00000/pcie0_rp", test-70)
-# and asks for such platforms to be added to its excluded list. The phone's DT is the stock one in
-# vendor_boot (not ours to change), and of_match_bus above relies on that inheritance: the SM8750
-# ("qcom,sun") on the list. The cells used are the same either way.
+# 节点缺少 #address-cells / #size-cells 而从父节点继承时，6.18 会各自触发一次 WARN（"Missing
+# '#address-cells' in /firmware"、"Missing '#size-cells' in /soc/pcie@1c00000/pcie0_rp"，见 test-70）
+# 并提示将对应平台加入排除列表。原厂设备树位于 vendor_boot 不可更改，且上方 of_match_bus 正依赖该继承：
+# 将 SM8750（"qcom,sun"）加入排除列表，实际使用的 cell 数量不变。
 OB=$C/drivers/of/base.c
 if ! grep -q 'op13: the stock SM8750 DT' $OB; then
 	python3 -I - "$OB" <<'PY2'
@@ -1357,12 +997,10 @@ PY2
 	echo "of cells: the SM8750 on the excluded list"
 fi
 
-# /proc/oplus_mem and /proc/task_info are directories a dozen OnePlus modules share: each calls
-# proc_mkdir(name, NULL), and every one after the first got a "proc_dir_entry '/proc/oplus_mem'
-# already registered" WARN with a backtrace (6 in test-70's boot) before falling back to
-# "oplus_mem/<entry>" paths -- 6.6 warned the same. op13_proc_mkdir_shared(name): the top-level
-# directory that is there already, or a new one; scripts/oplus_fix.py has those modules call it.
-# Their entries end up where they did.
+# /proc/oplus_mem 与 /proc/task_info 被十余个 OnePlus 模块共享：各模块分别调用 proc_mkdir(name, NULL)，
+# 后续调用会触发 "proc_dir_entry '/proc/oplus_mem' already registered" WARN 并打印调用栈（test-70 开机出现 6 次），
+# 再回退使用 "oplus_mem/<entry>" 路径（6.6 同样存在该告警）。此处新增 op13_proc_mkdir_shared(name) 返回已存在
+# 或新建的顶层目录，由 scripts/oplus_fix.py 将相关模块改调此函数，最终 proc 节点位置保持不变。
 PG=$C/fs/proc/generic.c
 PH=$C/include/linux/proc_fs.h
 if ! grep -q 'op13_proc_mkdir_shared' $PG; then
@@ -1396,14 +1034,12 @@ PY2
 	echo "op13_proc_mkdir_shared: shared top-level /proc directories"
 fi
 
-# A sysctl table ends at its first entry without a procname, as 6.6 read it: 6.6's vendor code ends
-# every table with a { } sentinel, and register_sysctl() is register_sysctl_sz(ARRAY_SIZE) since
-# 6.6 too, but 6.11 dropped the "&& entry->procname" stop from list_for_each_table_entry, so the
-# sentinel became an entry of its own and sysctl_check_table() refuses the whole table ("procname
-# is null", "No proc_handler"). test-71: 9 tables -- fbg, game_frame_sync, sched-penalty's
-# walt/sched_auto_penalty and 6 net/oplus_* -- were never created, and oplus_network_game_first did
-# not load at all (its init returns -ENOMEM without its table). Entries past the first unnamed one
-# were never read on 6.6 either. register_net_sysctl_sz() comes through here as well.
+# 按 6.6 语义在首个无 procname 的哨兵项处截断 sysctl 表：6.6 时代 vendor 代码习惯以 { } 哨兵结尾，
+# 虽然 register_sysctl() 自 6.6 起已按 ARRAY_SIZE 展开为 register_sysctl_sz()，但 6.11 从
+# list_for_each_table_entry 移除了 "&& entry->procname" 终止条件，导致哨兵项被当作有效项并被
+# sysctl_check_table() 整表拒绝（"procname is null"、"No proc_handler"）。test-71 中 fbg、
+# game_frame_sync、sched-penalty 的 walt/sched_auto_penalty 及 6 个 net/oplus_* 共 9 张表全部创建失败，
+# oplus_network_game_first 甚至因缺表返回 -ENOMEM 无法加载。register_net_sysctl_sz() 同样经此路径。
 PS=$C/fs/proc/proc_sysctl.c
 if ! grep -q 'op13: a table ends at its first' $PS; then
 	python3 -I - "$PS" <<'PY2'
@@ -1425,11 +1061,10 @@ PY2
 	echo "sysctl: tables end at their { } sentinel, as in 6.6"
 fi
 
-# shmem_file() exported: 6.18 LTS made it a function of mm/shmem.c (it was inline in shmem_fs.h),
-# and arm64's arch_calc_vm_flag_bits() -- inline in <asm/mman.h>, the MTE check every module that
-# includes <linux/mman.h> may reach -- calls it. Unexported, those modules no longer link
-# (test-72's first build: qcom-hv-haptics, "shmem_file" undefined). Kernels with the inline one
-# have nothing to export.
+# 导出 shmem_file()：6.18 LTS 将其从 shmem_fs.h 内联函数改为 mm/shmem.c 中的普通函数，而 arm64
+# <asm/mman.h> 的内联函数 arch_calc_vm_flag_bits()（MTE 检查，所有包含 <linux/mman.h> 的模块都可能
+# 触发）会调用它。未导出时相关模块无法链接（test-72 中 qcom-hv-haptics 报 "shmem_file" 未定义）。
+# 仍采用内联实现的内核无需导出。
 SM=$C/mm/shmem.c
 if grep -q '^bool shmem_file(struct file \*file)$' $SM && ! grep -q 'EXPORT_SYMBOL_GPL(shmem_file);' $SM; then
 	python3 -I - "$SM" <<'PY2'
@@ -1445,10 +1080,9 @@ PY2
 	echo "shmem_file: exported"
 fi
 
-# The interconnect test client's src_node/dst_node debugfs files read-only: 6.18 LTS made
-# debugfs_create_str() refuse a writable mode with a WARN, and the client asks for 0600 -- two
-# backtraces at every boot (test-72) and no files. Read-only, they are created again, as all a
-# writable one now gets.
+# 将 interconnect 测试客户端的 src_node/dst_node debugfs 节点改为只读：6.18 LTS 让 debugfs_create_str()
+# 拒绝可写权限并触发 WARN，而该客户端申请 0600 导致每次开机打印两次调用栈（test-72）且节点未创建。
+# 改为只读 0400 即可正常创建。
 IC=$C/drivers/interconnect/debugfs-client.c
 if grep -q 'does not support writable files' $C/fs/debugfs/file.c && grep -q 'debugfs_create_str("src_node", 0600' $IC; then
 	sed -i -e 's/debugfs_create_str("src_node", 0600,/debugfs_create_str("src_node", 0400,/' \
@@ -1457,11 +1091,10 @@ if grep -q 'does not support writable files' $C/fs/debugfs/file.c && grep -q 'de
 	echo "interconnect debugfs client: its node names read-only"
 fi
 
-# A NAPI context that was never added (napi->dev NULL) is deleted or disabled as in 6.6: nothing to
-# do. 6.18 takes the device's instance lock first (netdev_lock(napi->dev)), so the same call is a
-# NULL dereference. IPA deletes the TX NAPI of every producer pipe it tears down, added or not: the
-# modem's shutdown at `adb reboot` (ipa3_wwan_remove -> ipa_teardown_sys_pipe -> netif_napi_del)
-# oopsed on dev->lock at 0xa70 and froze the phone (log21).
+# 对从未注册过的 NAPI 上下文（napi->dev 为 NULL）执行删除或禁用时按 6.6 行为直接返回：6.18 会先调用
+# netdev_lock(napi->dev) 导致空指针解引用。IPA 在拆除每个生产者管道时都会删除 TX NAPI（无论是否已注册），
+# `adb reboot` 关机时（ipa3_wwan_remove -> ipa_teardown_sys_pipe -> netif_napi_del）曾在 dev->lock
+# 偏移 0xa70 处 oops 并死机（log21）。
 ND=$C/include/linux/netdevice.h
 DV=$C/net/core/dev.c
 if ! grep -q 'op13: a NAPI never added' $ND; then
@@ -1492,11 +1125,9 @@ PY
 	echo "napi: a NAPI never added is deleted/disabled as in 6.6"
 fi
 
-# The governor "walt" is schedutil here. The stock vendor_boot command line boots with
-# cpufreq.default_governor=performance, and the vendor's post-boot script switches every policy to
-# "walt" (Qualcomm's WALT, which this kernel does not build). That write failed, so every core
-# stayed at its highest frequency for good: the phone ran warm doing nothing (test-58). A write
-# of "walt" now gets the scheduler-driven governor the kernel has.
+# 将请求的 "walt" governor 兜底映射到 schedutil：原厂 vendor_boot 命令行以 cpufreq.default_governor=performance
+# 启动，随后由 vendor post-boot 脚本切换为 "walt"。若未加载 WALT 模块则写入失败，导致全核长期锁定最高频、
+# 机身空载发热（test-58）。兜底到 schedutil 可保证无 WALT 时仍能正常动态调频。
 CF=$C/drivers/cpufreq/cpufreq.c
 if ! grep -q 'op13: "walt" is schedutil' $CF; then
 	python3 -I - "$CF" <<'PY'
@@ -1520,10 +1151,9 @@ PY
 	echo "cpufreq: governor walt -> schedutil"
 fi
 
-# a 4096-byte command line: the bootloader appends its own (msm_drm.dsi_display0=<panel>,
-# oplus_bsp_tp_custom.dsi_display0=<panel> ...) after the boot image's, and with ours the whole was
-# cut at 2048 (test-46: 2045 bytes kept, oplus_bsp_tp_custom.dsi_display0 gone -- the touch driver
-# found no panel, "commandline not match", and did not probe)
+# 将命令行上限扩大至 4096 字节：bootloader 会在 boot 镜像命令行之后追加自身参数（msm_drm.dsi_display0=<面板>、
+# oplus_bsp_tp_custom.dsi_display0=<面板> 等），配合本内核较长命令行时在 2048 字节处被截断
+# （test-46 仅保留 2045 字节，丢失 oplus_bsp_tp_custom.dsi_display0 导致触控驱动报 "commandline not match" 无法探测）
 CL=$C/arch/arm64/include/uapi/asm/setup.h
 if ! grep -q 'COMMAND_LINE_SIZE	4096' $CL; then
 	sed -i 's/^#define COMMAND_LINE_SIZE\t2048$/#define COMMAND_LINE_SIZE\t4096\t\/* op13: the bootloader appends after a long one *\//' $CL
@@ -1531,15 +1161,14 @@ if ! grep -q 'COMMAND_LINE_SIZE	4096' $CL; then
 	echo "command line size 4096"
 fi
 
-# Built-in KernelSU removed: kernel stays pure; KernelSU LKM (kernelsu.ko) is built out-of-tree
-# by scripts/build_ksu_lkm.sh against this kernel's exact Module.symvers and vermagic.
+# 移除内置 KernelSU：保持内核 Image 纯净；KernelSU LKM（kernelsu.ko）由 scripts/build_ksu_lkm.sh
+# 按本内核精确的 Module.symvers 与 vermagic 树外构建。
 rm -f "$C/drivers/kernelsu"
 sed -i '/obj-\$(CONFIG_KSU) += kernelsu\//d' "$C/drivers/Makefile"
 sed -i '/source "drivers\/kernelsu\/Kconfig"/d' "$C/drivers/Kconfig"
 
-# f2fs: the tracepoints the OnePlus 13's io_metrics (oplus_bsp_storage_io_metrics) probes, exported --
-# ACK 6.18 exports none, its build failed at modpost and the OnePlus 15's copy, without the f2fs
-# metrics, was shipped (walunt236/op13_kernel_6.18, f522388)
+# f2fs：导出 OnePlus 13 io_metrics（oplus_bsp_storage_io_metrics）所挂接的 tracepoint——
+# ACK 6.18 默认未导出，此前导致 modpost 失败而回退到不含 f2fs 指标的 OnePlus 15 副本（walunt236/op13_kernel_6.18, f522388）
 FS=$C/fs/f2fs/super.c
 if ! grep -q 'op13: io_metrics' $FS; then
 	python3 -I - "$FS" <<'PY2'
@@ -1554,10 +1183,9 @@ PY2
 	echo "f2fs: io_metrics' tracepoints exported"
 fi
 
-# binder logs "ioctl %x %lx returned %d" for every ioctl that fails except with -EINTR; -EAGAIN is
-# how a non-blocking BINDER_WRITE_READ says there is no work (4928 lines in 42 minutes, all of them
-# c0306201 returning -11), and joins it. Every other error is logged as before
-# (walunt236/op13_kernel_6.18, e408d28)
+# binder 默认对除 -EINTR 外的所有失败 ioctl 打印 "ioctl %x %lx returned %d"；非阻塞 BINDER_WRITE_READ
+# 用 -EAGAIN 表示当前无待处理工作（42 分钟内刷屏 4928 行 c0306201 返回 -11），此处一并静默，其余错误照常记录
+# （walunt236/op13_kernel_6.18, e408d28）
 BD=$C/drivers/android/binder.c
 if ! grep -q 'op13: -EAGAIN is no error' $BD; then
 	python3 -I - "$BD" <<'PY2'
@@ -1570,27 +1198,26 @@ PY2
 	echo "binder: -EAGAIN not logged as a failed ioctl"
 fi
 
-# NoMount built in (src/nomount, scripts/fetch.sh pins it) as fs/nomount, wired the way its
-# kernel/setup.sh does (a link, its Makefile line, its Kconfig in the file systems menu); CONFIG_NOMOUNT
-# in tools/config_gki.sh. The link keeps NoMount's own git tree, which its Makefile reads its version from
+# 内置 NoMount（src/nomount，由 scripts/fetch.sh 固定版本）至 fs/nomount，按其 kernel/setup.sh 方式
+# 接入（软链接、Makefile 条目及文件系统菜单中的 Kconfig，配置开关见 tools/config_gki.sh）。
+# 使用软链接以保留 NoMount 自身的 git 树，供其 Makefile 读取版本号
 NM_SRC=$ROOT/src/nomount/kernel/src
 [ -f "$NM_SRC/Kconfig" ] || { echo "NoMount: $NM_SRC missing (scripts/fetch.sh)"; exit 1; }
 ln -sfn ../../nomount/kernel/src "$C/fs/nomount"
 [ -f "$C/fs/nomount/Kconfig" ] || { echo "NoMount: fs/nomount link broken"; exit 1; }
 grep -q 'nomount/' "$C/fs/Makefile" || printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> "$C/fs/Makefile"
 if ! grep -q 'source "fs/nomount/Kconfig"' "$C/fs/Kconfig"; then
-	# before the last endmenu (the file systems menu)
+	# 插入到文件系统菜单最后一个 endmenu 之前
 	n=$(grep -n '^endmenu' "$C/fs/Kconfig" | tail -1 | cut -d: -f1)
 	sed -i "${n}i source \"fs/nomount/Kconfig\"" "$C/fs/Kconfig"
 fi
 [ "$(grep -c 'source "fs/nomount/Kconfig"' "$C/fs/Kconfig")" = 1 ] || { echo "NoMount: Kconfig edit failed"; exit 1; }
 echo "NoMount: $(git -C "$ROOT/src/nomount" describe --tags) as fs/nomount"
 
-# fgetpriority built in (src/fgetpriority, scripts/fetch.sh; Shaosu's integration, JlANBA/op13_kernel_6.18
-# 1e72ba2) as drivers/fgetpriority; CONFIG_FGETPRIORITY in tools/config_gki.sh. An app asking for
-# another user's priority (getpriority/setpriority/ioprio_* with PRIO_USER / IOPRIO_WHO_USER) is told no
-# such user has processes: those calls told apps which other apps were installed and running (root
-# managers among them). At boot it redirects the four syscalls' calls to find_user(), kprobes failing that
+# 内置 fgetpriority（src/fgetpriority，由 scripts/fetch.sh 固定版本；参照 Shaosu 集成方案
+# JlANBA/op13_kernel_6.18 1e72ba2）至 drivers/fgetpriority（开关见 tools/config_gki.sh）。
+# 拦截应用通过 getpriority/setpriority/ioprio_*（PRIO_USER / IOPRIO_WHO_USER）查询其他用户进程，
+# 防止探测已安装和正在运行的其他应用（含 root 管理器）。开机时重定向这四个系统调用中的 find_user()，失败则回退 kprobes
 FGP_SRC=$ROOT/src/fgetpriority/kernel
 [ -f "$FGP_SRC/Kconfig" ] || { echo "fgetpriority: $FGP_SRC missing (scripts/fetch.sh)"; exit 1; }
 ln -sfn ../../fgetpriority/kernel "$C/drivers/fgetpriority"
@@ -1603,13 +1230,11 @@ fi
 [ "$(grep -c 'source "drivers/fgetpriority/Kconfig"' "$C/drivers/Kconfig")" = 1 ] || { echo "fgetpriority: Kconfig edit failed"; exit 1; }
 echo "fgetpriority: $(git -C "$ROOT/src/fgetpriority" rev-parse --short HEAD) as drivers/fgetpriority"
 
-# HMBird II's GKI patches (src/hmbird, scripts/fetch.sh pins it; Shaosu's): the BPF verifier treats
-# struct rq's donor/curr/idle as RCU-protected task pointers and, after 8 rounds of an iterator loop,
-# widens its scalars even when marked precise -- OnePlus' HMBird programs read the run queue's tasks
-# and loop over CPUs, and 6.18's verifier refused them; fair.c's vendor pick and newidle hooks
-# (OnePlus' sched_assist, written for 6.6) no longer hand a sched_ext task to the fair class, nor
-# retry for ever while sched_ext tasks are queued. Both only matter once a sched_ext scheduler is
-# loaded. Applied once (a patch that applies in reverse is in). Only when OP13_HMBIRD=1.
+# HMBird II 的 GKI 补丁（src/hmbird，由 scripts/fetch.sh 固定版本，Shaosu 维护）：
+# 让 BPF 验证器将 struct rq 的 donor/curr/idle 视作 RCU 保护的任务指针，并在迭代器循环 8 轮后放宽精确标量，
+# 使 OnePlus HMBird 遍历 CPU 运行队列的 BPF 程序通过 6.18 验证器；同时修正 fair.c 中 6.6 风格 vendor pick 与
+# newidle hook（OnePlus sched_assist），避免将 sched_ext 任务误交给 CFS 或在有 sched_ext 任务排队时死循环。
+# 两项改动仅在加载 sched_ext 调度器后生效，且仅当 OP13_HMBIRD=1 时应用一次（反向检查通过即跳过）。
 if [ "$HMBIRD" = 1 ]; then
 	for p in "$ROOT"/src/hmbird/patches/hmbird-ii/*.patch "$ROOT/tools/patches/hmbird-watchdog.patch"; do
 		[ -f "$p" ] || { echo "HMBird: no patches in src/hmbird (scripts/fetch.sh)"; exit 1; }
@@ -1627,11 +1252,10 @@ else
 	fi
 fi
 
-# Distill base BTF (.BTF.base) for in-tree modules too, not only KBUILD_EXTMOD: build_bootimg.sh
-# relinks vmlinux with the initramfs layer and cmdline, which can shift vmlinux's BTF type count.
-# Without .BTF.base, in-tree modules like clk_scmi.ko keep stale split-BTF IDs after relink, causing
-# userspace libbpf (oplusHmbirdBpfManager) to abort module BTF scanning with -EINVAL before finding
-# oplus_bsp_sched_ext's kfuncs. resolve_btfids already gates --distill_base on obj->base_btf.
+# 为树内模块也生成精简基线 BTF（.BTF.base），而非仅限 KBUILD_EXTMOD：build_bootimg.sh 将 initramfs 层
+# 与 cmdline 重链接进 vmlinux 时可能改变 vmlinux 的 BTF 类型数。缺少 .BTF.base 时，clk_scmi.ko 等树内模块
+# 会残留过期的分离 BTF ID，导致用户态 libbpf（oplusHmbirdBpfManager）扫描模块 BTF 时报 -EINVAL 提前中止，
+# 无法找到 oplus_bsp_sched_ext 的 kfunc。resolve_btfids 已按 obj->base_btf 自动门控 --distill_base。
 BTF_MK=$C/scripts/Makefile.btf
 if ! grep -q 'op13: distill_base for all modules' "$BTF_MK"; then
 	python3 -I - "$BTF_MK" <<'PY2'
@@ -1645,10 +1269,10 @@ PY2
 	echo "BTF: --distill_base enabled for all modules"
 fi
 
-# 6.12 sched_ext kfunc compatibility aliases for ColorOS 16 HMBird II BPF objects (libhmbird_v1/v2.so):
-# Linux 6.13 renamed scx_bpf_dispatch() -> scx_bpf_dsq_insert() and scx_bpf_consume() ->
-# scx_bpf_dsq_move_to_local() with identical signatures and semantics. Keep thin __bpf_kfunc aliases
-# in the same BTF kfunc sets so prebuilt 6.12-ABI HMBird BPF skeletons load on 6.18.
+# 为 ColorOS 16 的 HMBird II 预编译 BPF 对象（libhmbird_v1/v2.so）提供 6.12 sched_ext kfunc 兼容别名：
+# Linux 6.13 将 scx_bpf_dispatch() 重命名为 scx_bpf_dsq_insert()、scx_bpf_consume() 重命名为
+# scx_bpf_dsq_move_to_local()，签名与语义完全一致。在相同 BTF kfunc 集合中保留薄封装别名，使 6.12-ABI
+# 的 HMBird BPF 骨架可直接加载于 6.18。
 SCX_EXT=$C/kernel/sched/ext.c
 if [ "$HMBIRD" = 1 ] && ! grep -q 'op13: 6.12 sched_ext kfunc aliases' "$SCX_EXT"; then
 	python3 -I - "$SCX_EXT" <<'PY2'
@@ -1713,10 +1337,13 @@ elif [ "$HMBIRD" != 1 ] && grep -q 'op13: 6.12 sched_ext kfunc aliases' "$SCX_EX
 	exit 1
 fi
 
-# the performance tuning (above)
+# 可选的 bring-up 日志器（仅当 OP13_LOGGER=1 时启用，实现见 tools/prep_logger.sh）
+[ "$LOGGER" = 1 ] && bash "$ROOT/tools/prep_logger.sh" "$C"
+
+# 性能调优补丁与参数（OP13_PERF=1）
 [ "$PERF" = 1 ] && python3 -I "$ROOT/tools/perf_tune.py" "$C" "$ROOT/perf"
 
-# built-in initramfs (our module layer) unpacked after the bootloader's ramdisks, so it wins
+# 内置 initramfs（6.18 模块层）在 bootloader 传入的 ramdisk 之后解压，确保覆盖原厂模块
 python3 -I - "$REF" "$C" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -1725,3 +1352,5 @@ for name, edits in p.CHANGES:
     if name == 'initramfs_last':
         print('initramfs_last:', p.apply_change(sys.argv[2], name, edits))
 PY
+
+printf '%s\n' "$STAMP" > "$STAMP_FILE"

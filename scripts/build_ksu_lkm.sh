@@ -1,17 +1,17 @@
 #!/bin/bash
-# build_ksu_lkm.sh: build out-of-tree KernelSU LKMs against our exact 6.18 GKI configuration
-# (matching struct layouts, CFI, and vermagic).
-# The kernel Image itself stays pure (no built-in KSU); patch init_boot.img with the chosen .ko.
+# build_ksu_lkm.sh: 按当前精确的 6.18 GKI 配置树外构建 KernelSU LKM
+# （严格匹配结构体布局、kCFI 与 vermagic）。
+# 内核 Image 本身保持纯净（不内置 KSU），按需使用生成的 .ko 修补 init_boot.img 即可。
 #
-# Usage: bash scripts/build_ksu_lkm.sh [all | kowsu | kernelsu | bakasu]...
-#   Default (no args): all (builds KowSU, Official KernelSU, and BakaSU LKMs).
+# 用法：bash scripts/build_ksu_lkm.sh [all | kowsu | kernelsu | bakasu]...
+#   默认（无参数）：all（依次构建 KowSU、官方 KernelSU 与 BakaSU LKM）。
 set -e
 . "$(dirname "$0")/env.sh"
 
 OUT=$ROOT/out/ksu-lkm
 [ -f "$O/.config" ] || { echo "build_ksu_lkm: configure the kernel first (tools/config_gki.sh)"; exit 1; }
 
-# Resolve requested variants (CLI args > KSU_VARIANTS env > all)
+# 解析需要构建的变体（优先级：命令行参数 > KSU_VARIANTS 环境变量 > all）
 REQUESTED=("$@")
 if [ "${#REQUESTED[@]}" -eq 0 ]; then
 	if [ -n "${KSU_VARIANTS:-}" ]; then
@@ -73,10 +73,10 @@ for v in "${VARIANTS[@]}"; do
 	[ -f "$src_dir/Kbuild" ] || { echo "build_ksu_lkm: $src_dir missing for variant '$v' (scripts/fetch.sh)"; exit 1; }
 done
 
-# KernelSU LKMs intentionally reference unexported kernel symbols (resolved dynamically at load
-# time by ksuinit via kallsyms). Temporarily patch modpost.c so Kbuild skips export checks and
-# emits an empty __versions section (plus valid empty __version_ext_names on 6.18), then restore
-# modpost.c on exit. This works both after full build_gki.sh and in standalone LKM-only builds.
+# KernelSU LKM 会刻意引用未导出的内核符号（加载时由 ksuinit 通过 kallsyms 动态解析）。
+# 此处临时修补 modpost.c 以跳过导出检查并生成空的 __versions 段（在 6.18 上同时生成合法的
+# 空 __version_ext_names），脚本退出时自动恢复 modpost.c。完整 build_gki.sh 之后与独立
+# LKM 构建模式均适用。
 MODPOST=$C/scripts/mod/modpost.c
 MODPOST_BAK=$OUT/modpost.c.bak
 mkdir -p "$OUT"
@@ -96,7 +96,7 @@ sed -i 's/^static void check_exports(/static void __attribute__((unused)) check_
 sed -i 's/__version_ext_names\\") =\\n/__version_ext_names\\") = \\"\\"\\n/' "$MODPOST"
 grep -q '// check_exports(mod);' "$MODPOST" || { echo "build_ksu_lkm: modpost patch failed"; exit 1; }
 
-# One-time kernel preparation shared across all requested variants
+# 所有待构建变体共用的一次性内核准备工作
 PREP_LOG=$ROOT/out/ksu-lkm-prep.log
 {
 	"${KMAKE[@]}" -j"$J" modules_prepare
@@ -142,15 +142,15 @@ build_variant() {
 
 	case "$variant" in
 		kowsu)
-			# Match KowSU manager package (com.kowx712.supermanager) by default
+			# 默认匹配 KowSU 管理器包名（com.kowx712.supermanager）
 			extra_args=(CONFIG_KSU=m KSU_PACKAGE_NAME="${KSU_PACKAGE_NAME:-com.kowx712.supermanager}")
 			;;
 		kernelsu)
-			# Official tiann/KernelSU (me.weishu.kernelsu + official signature defaults)
+			# 官方 tiann/KernelSU（使用 me.weishu.kernelsu 与官方签名默认值）
 			extra_args=(CONFIG_KSU=m)
 			;;
 		bakasu)
-			# BakaSU LKM (ddk_compatible.mk): tracepoint hook + multi-manager (BakaSU/KernelSU/KowSU)
+			# BakaSU LKM（ddk_compatible.mk）：启用 tracepoint hook 与多管理器支持（BakaSU/KernelSU/KowSU）
 			extra_args=(CONFIG_KSU=m CONFIG_KSU_TRACEPOINT_HOOK=y CONFIG_KSU_MULTI_MANAGER_SUPPORT=y)
 			;;
 	esac
@@ -168,8 +168,8 @@ build_variant() {
 	ko=$build_dir/kernelsu.ko
 	[ -f "$ko" ] || { echo "build_ksu_lkm ($variant): kernelsu.ko missing after build"; exit 1; }
 
-	# When vmlinux is available (full build), run KernelSU's check_symbol against vmlinux;
-	# otherwise verify at minimum that __versions is present and empty.
+	# 若 vmlinux 存在（完整构建），运行 KernelSU 自带的 check_symbol 进行符号校验；
+	# 否则至少校验 __versions 段存在且为空。
 	if [ -f "$O/vmlinux" ] && [ -f "$ksu_src/tools/check_symbol.c" ]; then
 		clang "$ksu_src/tools/check_symbol.c" -o "$build_dir/check_symbol"
 		"$build_dir/check_symbol" "$ko" "$O/vmlinux"
@@ -177,7 +177,7 @@ build_variant() {
 		verify_empty_versions "$ko"
 	fi
 
-	# Strip debug info only; keep unsigned so ksuinit can relocate ELF in memory
+	# 仅裁剪调试信息；保持未签名状态以便 ksuinit 在内存中重定位 ELF
 	llvm-strip --strip-debug -o "$out_ko" "$ko"
 	vm=$(modinfo -F vermagic "$out_ko" 2>/dev/null || true)
 	rev=$(git -C "$ksu_src/.." rev-parse HEAD)

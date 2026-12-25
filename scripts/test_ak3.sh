@@ -1,22 +1,20 @@
 #!/bin/bash
-# test_ak3.sh <AnyKernel3 zip> <boot image> [boot image...]: flash the zip onto a fake boot partition
-# holding each image, with the zip's own update steps (its anykernel.sh, ak3-core.sh and arm64
-# magiskboot; on an x86 host through qemu-user's binfmt), then check the partition: the zip's kernel in
-# it, the header otherwise the image's own, and its AVB footer's properties (the security patch level
-# the keystore sees) unchanged.
+# test_ak3.sh <AnyKernel3 zip> <boot image> [boot image...]: 使用刷机包自带的更新流程
+# （anykernel.sh、ak3-core.sh 及 arm64 magiskboot；在 x86 宿主机上通过 qemu-user binfmt 运行）
+# 将 zip 刷入包含各测试镜像的模拟 boot 分区，随后校验：分区内内核已替换为 zip 中的内核，
+# 镜像头其余部分保持原样，且 AVB footer 属性（keystore 读取的安全补丁级别等）未被改动。
 #
-# Without an image it makes a stock-like one: a header-v4 boot with only a kernel (as GKI's) and an AVB
-# footer with a ROM's boot properties, signed with AOSP's test key. avbtool and the key are the pinned
-# ones (scripts/build_bootimg.sh). What differs from a phone: the partition is a file (ak3-core's block
-# detection takes a path; its "dd if=/dev/zero" fill is bounded to the partition's size), getprop answers
-# as the phone in Android (slot _a, SM8750), and the shell is the host's bash.
+# 若未传入镜像，则自动生成一个类原厂镜像：仅含内核的 header v4 boot（与 GKI 一致），附带
+# ROM boot 属性并使用 AOSP 测试密钥签名的 AVB footer。avbtool 与密钥采用固定版本（同 build_bootimg.sh）。
+# 与真机环境的差异：分区以普通文件模拟（ak3-core 块检测改为接受路径，dd if=/dev/zero 限制在
+# 分区大小内），getprop 模拟 Android 真机应答（slot _a、SM8750），shell 使用宿主机 bash。
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 ZIP=$(realpath "${1:?usage: test_ak3.sh <zip> [boot image...]}"); shift
 PART=$((96 * 1024 * 1024))
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 AVB_REV=761178607206f4cb2af79ed9eec52d8cbd814adb
-get() {	# get <path in platform/external/avb> <sha256> <out>
+get() {	# get <platform/external/avb 中的相对路径> <sha256> <输出路径>
 	local c=$ROOT/out/boot/avb/$(basename "$1")
 	if [ "$(sha256sum "$c" 2>/dev/null | cut -d' ' -f1)" = "$2" ]; then cp "$c" "$3"; return; fi
 	curl -fsSL --retry 5 "https://android.googlesource.com/platform/external/avb/+/$AVB_REV/$1?format=TEXT" | base64 -d > "$3"
@@ -29,7 +27,7 @@ props() { avb info_image --image "$1" | grep -E '^ *Prop: '; }
 
 imgs=("$@")
 if [ ${#imgs[@]} = 0 ]; then
-	# a stock-like boot: a raw "6.6" kernel only, header v4, the footer a ROM's boot carries
+	# 构造类原厂 boot 镜像：仅含原始 "6.6" 内核、header v4 及 ROM 标准 AVB footer
 	{ printf 'Linux version 6.6.118-android15-8-stocklike (test_ak3)\n'; head -c 30000000 /dev/urandom; } > "$T/k66"
 	python3 "$ROOT/src/mkbootimg/mkbootimg.py" --header_version 4 --kernel "$T/k66" -o "$T/stocklike.img"
 	avb add_hash_footer --image "$T/stocklike.img" --partition_name boot --partition_size "$PART" \
@@ -48,14 +46,14 @@ for img in "${imgs[@]}"; do
 	name=$(basename "$img")
 	[ "$(stat -c %s "$img")" = "$PART" ] || { echo "test_ak3: $name: not a whole 96 MB boot partition"; fail=1; continue; }
 	A=$T/ak && rm -rf "$A" && mkdir -p "$A/bin" "$T/dev" && (cd "$A" && unzip -q "$ZIP")
-	# On hosts without binfmt, run the zip's own magiskboot via qemu-user.
+	# 在未配置 binfmt 的宿主机上，通过 qemu-user 包装运行 zip 自带的 magiskboot。
 	if [ -n "${QEMU_AARCH64:-}" ]; then
 		mv "$A/tools/magiskboot" "$A/tools/magiskboot.arm64"
 		printf '%s\n' '#!/bin/sh' 'exec "$QEMU_AARCH64" "$0.arm64" "$@"' > "$A/tools/magiskboot"
 		chmod +x "$A/tools/magiskboot"
 	fi
 	cp "$img" "$T/dev/boot_a"
-	# the zip's anykernel.sh with the partition as a path, and ak3-core.sh taking any absolute path
+	# 将 zip 中的 anykernel.sh 指向模拟分区路径，并让 ak3-core.sh 接受任意绝对路径
 	sed -i "s|^BLOCK=boot;|BLOCK=$T/dev/boot;|" "$A/anykernel.sh"
 	sed -i 's|^    /dev/\*)$|    /*)|' "$A/tools/ak3-core.sh"
 	grep -q "^BLOCK=$T/dev/boot;" "$A/anykernel.sh" && grep -q '^    /\*)$' "$A/tools/ak3-core.sh" \
@@ -78,13 +76,13 @@ EOF
 		export AKHOME=$A OUTFD=1 PATH="$A/tools:$PATH" BOOTMODE=true TEST_MODEL=$1
 		bash "$T/run.sh" 1
 	)
-	# Another SM8750 device must be rejected before it can touch boot.
+	# 其他 SM8750 设备必须在触及 boot 分区前被拦截拒绝。
 	if run_zip PJZ110 > "$T/reject" 2>&1 || ! grep -qF 'OPD2413) required' "$T/reject" || ! cmp -s "$img" "$T/dev/boot_a"; then
 		echo "test_ak3: wrong-device guard failed"; exit 1
 	fi
 	run_zip OPD2413 > "$T/log" 2>&1 || { tail -40 "$T/log"; exit 1; }
 	out=$T/dev/boot_a
-	# the result: same size, the zip's kernel, the image's own footer properties and header otherwise
+	# 校验结果：分区大小不变、内核与 zip 一致、镜像头其余字段与 AVB footer 属性保持原样
 	bad=
 	[ "$(stat -c %s "$out")" = "$PART" ] || bad="the partition is $(stat -c %s "$out") bytes"
 	rm -rf "$T/u0" "$T/u1"

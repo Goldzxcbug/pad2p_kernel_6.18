@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the tablet's game attach and cpumask widening logic with simulated ColorOS, SCX and CPU policies."""
+"""在模拟 ColorOS、SCX 与 CPU 策略环境下验证平板的游戏挂载与 cpumask 放宽逻辑。"""
 from pathlib import Path
 import subprocess
 import tempfile

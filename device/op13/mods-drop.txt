@@ -1,13 +1,11 @@
-# Modules omitted on OPD2413, neither built (scripts/build_vendor.sh) nor in the image
-# (scripts/build_bootimg.sh): walunt236's opt/mods-drop.txt (scripts/env.sh's mods_drop reads this list,
-# and perf/memcomp/mods-drop.txt with memcomp). Not its oplus_bsp_sched_ext: HMBird II's driver here.
+# OPD2413 裁剪清单：不编译（scripts/build_vendor.sh）也不打包进镜像（scripts/build_bootimg.sh），
+# 由 scripts/env.sh 的 mods_drop 读取。保留 oplus_bsp_sched_ext（HMBird II 驱动）。
 
-# the integrated Wi-Fi platform driver: the OnePlus 13's Wi-Fi is on PCIe (cnss2)
+# 集成 Wi-Fi 平台驱动（SM8750 Wi-Fi 走 PCIe cnss2）
 icnss2
-# the kernel's lock torture test
+# 锁压力自测模块
 oplus_lock_torture
-# other Qualcomm chipsets' clocks, pins and interconnects (the OnePlus 13 is sun): the stock lists
-# load them into memory for nothing
+# 其他高通平台（kera/tuna/niobe）的时钟、引脚与互联驱动（本机为 sun）
 cambistmclkcc-tuna
 camcc-kera
 camcc-tuna
@@ -25,10 +23,9 @@ pinctrl-tuna
 qnoc-kera
 qnoc-tuna
 videocc-tuna
-# tuna's TCSR clocks (the OnePlus 13 uses tcsrcc-sun); the OnePlus 13's source does not build on
-# 6.18 (TCSR_PCIE_1_CLKREF_EN undefined)
+# tuna 平台的 TCSR 时钟（本机使用 tcsrcc-sun）
 tcsrcc-tuna
-# GKI modules for hardware the phone does not have: kheaders, MACsec, CAN, 6LoWPAN, IEEE 802.15.4
+# 本机无对应硬件的 GKI 模块（kheaders、MACsec、CAN、6LoWPAN、IEEE 802.15.4）
 kheaders
 macsec
 can_dev
@@ -50,11 +47,10 @@ ieee802154_6lowpan
 ieee802154
 ieee802154_socket
 mac802154
-# OnePlus' memory-leak debugging module (left out of the image already, build_bootimg.sh): the
-# OnePlus 13's does not build on 6.18, the OnePlus 15's carries 6.12's slab structures
+# 一加内存泄漏调试模块（6.12 slab 结构与 6.18 不兼容，会导致 slab 损坏）
 oplus_bsp_memleak_detect
-# Unused touch IC drivers on OPD2413 (Pad 2 Pro uses novatek,nf_nt36536 on spi0.0; keep the
-# novatek/nt36536 chain: oplus_bsp_tp_common, oplus_bsp_tp_novatek_common, oplus_bsp_tp_nt36536_noflash)
+# OPD2413 未使用的触控芯片驱动（Pad 2 Pro 使用 spi0.0 上的 novatek,nf_nt36536，
+# 仅保留 oplus_bsp_tp_common、oplus_bsp_tp_novatek_common、oplus_bsp_tp_nt36536_noflash）
 oplus_bsp_tp_focal_common
 oplus_bsp_tp_ft3518
 oplus_bsp_tp_ft3658u_spi

@@ -1,41 +1,32 @@
 #!/bin/bash
-# build_gki.sh: ACK 6.18 with the port's edits and config -> out/gki (Image, in-tree modules), and
-# the in-tree modules installed (stripped) under out/gki-staging.
+# build_gki.sh: 构建 ACK 6.18 GKI 内核（android17-6.18-kg6 ABI + memcg v2）-> out/gki 与 out/gki-staging。
 set -e
 . "$(dirname "$0")/env.sh"
-GKI_ABI=${OP13_GKI_ABI:-0}
-HMBIRD=${OP13_HMBIRD:-1}
-MEMCG_V2=${OP13_MEMCG_V2:-$GKI_ABI}
-if [ "$GKI_ABI" = 1 ]; then
-	if [ "$MEMCG_V2" != 1 ]; then
-		echo "build_gki: OP13_GKI_ABI=1 requires OP13_MEMCG_V2=1 (Google GKI 6.18 has CONFIG_MEMCG_V1=n)" >&2
-		exit 1
-	fi
-	if [ "$HMBIRD" != 1 ]; then
-		echo "build_gki: OP13_GKI_ABI=1 requires OP13_HMBIRD=1 (Google GKI 6.18 has CONFIG_SCHED_CLASS_EXT=y)" >&2
-		exit 1
-	fi
-fi
+
 bash "$ROOT/tools/prep_common.sh"
 bash "$ROOT/tools/config_gki.sh" "$C" "$O"
 start=$(date +%s)
-# Prepare the SELinux headers also used by the external KernelSU modules.
-{ "${KMAKE[@]}" "${AFDO[@]}" -j"$J" security/selinux/ && "${KMAKE[@]}" "${AFDO[@]}" -j"$J" Image modules; } > "$ROOT/out/gki-build.log" 2>&1 || {
-	grep -m 30 -E '^ERROR: modpost:|: (fatal )?error: |\*\*\* ' "$ROOT/out/gki-build.log" \
-		|| tail -30 "$ROOT/out/gki-build.log"
-	echo "build_gki: FAILED after $(( $(date +%s) - start )) s"
-	exit 1
-}
-test -s "$O/arch/arm64/boot/Image"
-test -s "$O/drivers/android/binder/rust_binder.ko"
-for symbol in init_ipc_ns put_ipc_ns; do
-	awk -v symbol="$symbol" '$2 == symbol && $3 == "vmlinux" && $4 == "EXPORT_SYMBOL" { print; found = 1 }
-		END { exit !found }' "$O/Module.symvers" \
-		|| { echo "build_gki: missing vmlinux export for $symbol"; exit 1; }
+# 同时生成树外 KernelSU 模块所需的 SELinux 头文件。
+{ "${KMAKE[@]}" "${AFDO[@]}" -j"$J" Image modules && "${KMAKE[@]}" "${AFDO[@]}" -j"$J" security/selinux/built-in.a; } > "$ROOT/out/gki-build.log" 2>&1 \
+	|| { tail -40 "$ROOT/out/gki-build.log"; exit 1; }
+
+# 校验 Google GKI 6.18 ABI、memcg v2 及 sched_ext 核心契约。
+for cfg in CONFIG_SHADOW_CALL_STACK CONFIG_HARDENED_USERCOPY CONFIG_FORTIFY_SOURCE \
+	CONFIG_LIST_HARDENED CONFIG_UBSAN CONFIG_PREEMPT CONFIG_SCHED_PROXY_EXEC \
+	CONFIG_SCHED_CLASS_EXT CONFIG_EXT_GROUP_SCHED CONFIG_MEMCG \
+	CONFIG_BLK_CGROUP_IOCOST CONFIG_OP13_MEMCG_V2; do
+	grep -q "^${cfg}=y" "$O/.config" \
+		|| { echo "build_gki: ${cfg} is not enabled"; exit 1; }
 done
-if [ "$HMBIRD" = 1 ]; then
-	grep -q '^CONFIG_SCHED_CLASS_EXT=y' "$O/.config" \
-		|| { echo "build_gki: OP13_HMBIRD=1 but CONFIG_SCHED_CLASS_EXT is not enabled"; exit 1; }
+grep -q '^# CONFIG_MEMCG_V1 is not set' "$O/.config" \
+	|| { echo "build_gki: CONFIG_MEMCG_V1 must be disabled"; exit 1; }
+awk '$3 == "op13_memcg_v2_on_policy_load" { found = 1 } END { exit !found }' "$O/System.map" \
+	|| { echo "build_gki: vmlinux lacks op13_memcg_v2_on_policy_load"; exit 1; }
+grep -aFq "SELinux: k618 applied memcg v2 compatibility rules" "$O/arch/arm64/boot/Image" \
+	|| { echo "build_gki: Image lacks memcg v2 SELinux rules"; exit 1; }
+
+# HMBird II 的 hook/kfunc 别名/SELinux 规则与 CONFIG_SCHED_CLASS_EXT（GKI ABI）解耦。
+if [ "$OP13_HMBIRD" = 1 ]; then
 	for symbol in ext_sched_class scx_bpf_dispatch scx_bpf_consume; do
 		awk -v s="$symbol" '$3 == s { found = 1 } END { exit !found }' "$O/System.map" \
 			|| { echo "build_gki: OP13_HMBIRD=1 but vmlinux lacks $symbol"; exit 1; }
@@ -43,11 +34,9 @@ if [ "$HMBIRD" = 1 ]; then
 	grep -aFq "SELinux: k618 applied HMBird II compatibility rules" "$O/arch/arm64/boot/Image" \
 		|| { echo "build_gki: OP13_HMBIRD=1 but Image lacks HMBird SELinux rules"; exit 1; }
 else
-	! grep -q '^CONFIG_SCHED_CLASS_EXT=y' "$O/.config" \
-		|| { echo "build_gki: OP13_HMBIRD=0 but CONFIG_SCHED_CLASS_EXT is still enabled"; exit 1; }
-	for symbol in ext_sched_class scx_bpf_dispatch scx_bpf_consume; do
+	for symbol in scx_bpf_dispatch scx_bpf_consume; do
 		if awk -v s="$symbol" '$3 == s { found = 1 } END { exit !found }' "$O/System.map"; then
-			echo "build_gki: OP13_HMBIRD=0 but vmlinux still contains $symbol"
+			echo "build_gki: OP13_HMBIRD=0 but vmlinux still contains HMBird kfunc alias $symbol"
 			exit 1
 		fi
 	done
@@ -58,42 +47,11 @@ else
 		fi
 	done
 fi
-if [ "$MEMCG_V2" = 1 ]; then
-	grep -q '^# CONFIG_MEMCG_V1 is not set' "$O/.config" \
-		|| { echo "build_gki: OP13_MEMCG_V2=1 but CONFIG_MEMCG_V1 is still enabled"; exit 1; }
-	for cfg in CONFIG_MEMCG CONFIG_BLK_CGROUP_IOCOST CONFIG_OP13_MEMCG_V2; do
-		grep -q "^${cfg}=y" "$O/.config" \
-			|| { echo "build_gki: OP13_MEMCG_V2=1 but ${cfg} is not enabled"; exit 1; }
-	done
-	awk '$3 == "op13_memcg_v2_on_policy_load" { found = 1 } END { exit !found }' "$O/System.map" \
-		|| { echo "build_gki: OP13_MEMCG_V2=1 but vmlinux lacks op13_memcg_v2_on_policy_load"; exit 1; }
-	grep -aFq "SELinux: k618 applied memcg v2 compatibility rules" "$O/arch/arm64/boot/Image" \
-		|| { echo "build_gki: OP13_MEMCG_V2=1 but Image lacks memcg v2 SELinux rules"; exit 1; }
-else
-	for cfg in CONFIG_MEMCG_V1 CONFIG_BLK_CGROUP_IOCOST; do
-		grep -q "^${cfg}=y" "$O/.config" \
-			|| { echo "build_gki: OP13_MEMCG_V2=0 but ${cfg} is not enabled"; exit 1; }
-	done
-	if awk '$3 == "op13_memcg_v2_on_policy_load" { found = 1 } END { exit !found }' "$O/System.map"; then
-		echo "build_gki: OP13_MEMCG_V2=0 but vmlinux still contains op13_memcg_v2_on_policy_load"
-		exit 1
-	fi
-	if grep -aFq "SELinux: k618 applied memcg v2 compatibility rules" "$O/arch/arm64/boot/Image"; then
-		echo "build_gki: OP13_MEMCG_V2=0 but Image still contains memcg v2 SELinux rules"
-		exit 1
-	fi
-fi
-if [ "$GKI_ABI" = 1 ]; then
-	for cfg in CONFIG_SHADOW_CALL_STACK CONFIG_HARDENED_USERCOPY CONFIG_FORTIFY_SOURCE \
-		CONFIG_LIST_HARDENED CONFIG_UBSAN CONFIG_PREEMPT CONFIG_SCHED_PROXY_EXEC; do
-		grep -q "^${cfg}=y" "$O/.config" \
-			|| { echo "build_gki: OP13_GKI_ABI=1 but ${cfg} is not enabled"; exit 1; }
-	done
-fi
+
 rm -rf "$ROOT/out/gki-staging"
 "${KMAKE[@]}" INSTALL_MOD_PATH="$ROOT/out/gki-staging" INSTALL_MOD_STRIP=1 modules_install > /dev/null
-# the build/ and source/ links lead back into the tree (the artifact upload would follow them)
 rm -f "$ROOT"/out/gki-staging/lib/modules/*/build "$ROOT"/out/gki-staging/lib/modules/*/source
+
 rel=$(cat "$O/include/config/kernel.release")
 if [ -n "${OP13_KNAME:-}" ]; then
 	case "$rel" in
@@ -106,12 +64,10 @@ if [ -n "${OP13_KNAME:-}" ]; then
 		;;
 	*) echo "build_gki: kernel release is $rel"; exit 1 ;;
 	esac
-elif [ "$GKI_ABI" = 1 ]; then
+else
 	grep -qE '^6\.18\.[0-9]+-android17-[0-9]+-Gold_bug$' "$O/include/config/kernel.release" \
 		|| { echo "build_gki: kernel release is $rel"; exit 1; }
-else
-	grep -qE '^6\.18\.[0-9]+-Gold_bug$' "$O/include/config/kernel.release" \
-		|| { echo "build_gki: kernel release is $rel"; exit 1; }
 fi
-echo "build_gki: built in $(( $(date +%s) - start )) s: $(cat "$O/include/config/kernel.release"), \
+
+echo "build_gki: built in $(( $(date +%s) - start )) s: $rel, \
 $(find "$ROOT/out/gki-staging" -name '*.ko' | wc -l) modules, $(grep -c ' warning: ' "$ROOT/out/gki-build.log") warnings"

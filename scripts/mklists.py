@@ -1,24 +1,21 @@
 #!/usr/bin/env python3
-"""mklists.py <rd lib/modules dir> <stock dir> <report dir> [new list [hold]]: the module lists of our layer.
+"""mklists.py <rd lib/modules dir> <stock dir> <report dir> [new list]: 生成本层（overlay）的模块加载清单。
 
-  modules.load (+ .recovery, .charger)  first-stage init's list: the phone's own first-stage
-                                        order, only the modules we have, then k618_load last
-  k618_batch.load                       what k618_load loads, one child process each: the phone's
-                                        second stage (vendor_dlkm, then system_dlkm) that we have,
-                                        in dependency order -- after switch_root our ramdisk is gone
-                                        and the ROM's own second stage only has the 6.6 modules
-  modules.softdep                       depmod's, plus k618_load after every first-stage module:
-                                        this phone loads its first stage in parallel
-                                        (androidboot.load_modules_parallel), where only
-                                        dependencies and pre-softdeps order anything
-  modules.options                       k618_load's parameters
-  modules.blocklist                     the phone's
+  modules.load (+ .recovery, .charger)  first-stage init 清单：按原厂第一阶段顺序，仅保留本层已有模块，
+                                        并将 k618_load 排在最后
+  k618_batch.load                       由 k618_load 逐个派生子进程加载的模块：本层已有的原厂第二阶段
+                                        （先 vendor_dlkm，后 system_dlkm）模块，按依赖顺序排列——因为
+                                        switch_root 后本层 ramdisk 即被丢弃，而 ROM 自带的第二阶段仅有 6.6 模块
+  modules.softdep                       depmod 生成内容，外加让 k618_load 排在所有第一阶段模块之后：
+                                        本机第一阶段为并行加载（androidboot.load_modules_parallel），
+                                        仅依赖关系与 pre-softdep 能保证先后顺序
+  modules.options                       k618_load 及相关模块的参数
+  modules.blocklist                     沿用原厂黑名单
 
-A module listed but missing ends first-stage init, so every list names only modules in the layer.
-EARLY modules go to the front of the first stage whatever list the phone has them in: the RAM
-console (pstore) the phone keeps across a reboot is set up by qcom_dynamic_ramoops, which the
-stock ROM loads only in its second stage -- a bring-up boot that dies in the first stage would
-leave nothing to read. pstore's console replays the log buffer when it registers.
+若清单中列出缺失模块会导致 first-stage init 中止，因此所有清单只包含本层实际存在的模块。
+EARLY 模块无论原厂归属哪份清单，都置于第一阶段最前：本机跨重启保留的 RAM console（pstore）由
+qcom_dynamic_ramoops 建立，原厂 ROM 仅在第二阶段加载它——若 bring-up 阶段在第一阶段崩溃，将无日志可读。
+pstore console 在注册时会回放缓冲区日志。
 """
 
 import os
@@ -27,29 +24,24 @@ import sys
 
 
 EARLY = ["qcom_dynamic_ramoops"]
-# LATE modules go to the end of the batch, whatever list the phone has them in: drivers new to this
-# port (scripts/build_extra.sh) that are not needed to boot -- one that hangs or oopses at load then
-# holds nothing else up. Their probes also run asynchronously (driver_async_probe= in the cmdline).
+# LATE 模块无论原厂位于哪份清单，均移至批处理末尾：本移植新增驱动（scripts/build_extra.sh）
+# 非开机必需，即使加载时卡死或 oops 也不会阻塞其它模块。其 probe 也会异步执行（cmdline 中
+# 的 driver_async_probe=）。
 LATE = ["oplus_bsp_synaptics_tcm2"]
-# ... but not async_probe=1 for these: it makes every driver of the module probe in the background,
-# and cnss2 registers its PCI driver inside its own (already asynchronous) platform probe and, when
-# no chip probes, unregisters it there: driver_detach() then waits for all background probes, its
-# own included, for good (test-55: the first stage stuck, a kworker in cnss_pci_init ->
-# pci_unregister_driver -> async_synchronize_full). Stock loads it without the option.
+# ……但下列模块不可加 async_probe=1：该选项会使模块内所有驱动后台异步 probe，而 cnss2 会在自身
+# （已异步的）platform probe 中注册 PCI 驱动，未探测到芯片时又在原地注销；driver_detach() 随后会
+# 永久等待所有后台 probe（包括它自身）完成（test-55：第一阶段卡死，kworker 停在 cnss_pci_init ->
+# pci_unregister_driver -> async_synchronize_full）。原厂亦未加此选项加载。
 SYNC = {"cnss2"}
-# AFTER: a module loaded after another, whatever list the phone has either in. The kernel's zram and
-# OnePlus' hybridswap zram (its own zram driver) claim the same CPU hotplug state and zram-control
-# class: the first to load is the phone's zram, the other one's init gives up. The phone has
-# hybridswap's first (vendor_dlkm before system_dlkm); in our batch it is a new driver, loaded late,
-# so the kernel's would win and leave ColorOS without hybridswap. After it, the kernel's zram is
-# there only if hybridswap's did not load.
+# AFTER：强制某模块在另一模块之后加载，无论原厂清单如何排列。主线内核 zram 与一加 HybridSwap zram
+# （独立 zram 驱动）争抢同一 CPU hotplug 状态与 zram-control 类：先加载者生效，后者 init 退出。
+# 原厂先加载 HybridSwap（vendor_dlkm 早于 system_dlkm）；但在本批处理中它属于新驱动而被后置，
+# 若不调整顺序则内核 zram 会抢占并导致 ColorOS 失去 HybridSwap。后置后，内核 zram 仅在 HybridSwap
+# 未加载时作为兜底生效。
 AFTER = {"zram": "oplus_bsp_hybridswap_zram"}
-# the new list (optional, one module name a line): every driver scripts/build_vendor.sh brought over
-# from OnePlus' 6.6 sources. They are LATE too, also those the phone loads in its first stage (they
-# move to the end of the batch), and each gets async_probe=1 in modules.options: its probes run in
-# the background and loading it does not wait for them (test-31: a probe that oopsed while the load
-# waited stopped the boot). With "hold" after it, they are in no list at all: in the layer for
-# modprobe, not loaded (boot.img; boot-full.img loads them).
+# new list（可选，每行一个模块名）：由 scripts/build_vendor.sh 从一加 6.6 源码移植过来的所有驱动。
+# 它们同样归入 LATE，即使原厂在第一阶段加载也会移至批处理末尾，并在 modules.options 中加上
+# async_probe=1：probe 后台执行，加载过程不阻塞等待（test-31：加载等待期间 probe 触发 oops 会卡死开机）。
 
 
 def canon(name):
@@ -65,12 +57,10 @@ def main(argv):
     new = set()
     if len(argv) > 4 and os.path.isfile(argv[4]):
         new = {canon(line) for line in open(argv[4]) if line.strip()}
-    hold = len(argv) > 5 and argv[5] == "hold"
-    # device/op13/bringup-hold.txt: new drivers no image loads yet (OnePlus' failure-recovery ones):
-    # held in boot-full.img too
+    # device/op13/bringup-hold.txt：在 boot-full.img 中暂扣不加载的新驱动
     bh = os.path.join(os.path.dirname(stock.rstrip("/")), "bringup-hold.txt")
     bringup = {canon(l) for l in open(bh) if l.strip() and not l.startswith("#")} if os.path.isfile(bh) else set()
-    held_full = (new & bringup) if not hold else set()
+    held_full = new & bringup
     late_names = set(LATE) | new
     have = {}
     for f in sorted(os.listdir(rd)):
@@ -96,7 +86,7 @@ def main(argv):
     early = [have[k] for k in EARLY if k in have]
     first = early + [m for m in first if m not in early]
 
-    # everything init loads for the first stage, dependencies included
+    # init 在第一阶段实际加载的所有模块（含依赖）
     in_init, todo = set(), list(first)
     while todo:
         m = todo.pop()
@@ -104,12 +94,12 @@ def main(argv):
             in_init.add(m)
             todo += deps.get(m, [])
 
-    # new drivers the phone has in its first stage: to the batch (unless a first-stage one needs them)
-    # stock modules with no public source, skipped by decision (device/op13/no-source.txt)
+    # 原厂第一阶段中的新驱动：移入批处理（除非被其它第一阶段模块依赖）
+    # 无公开源码的原厂模块，按决策跳过（device/op13/no-source.txt）
     nosrc_file = os.path.join(os.path.dirname(stock.rstrip("/")), "no-source.txt")
     nosrc = {canon(l) for l in open(nosrc_file) if l.strip() and not l.startswith("#")} \
         if os.path.isfile(nosrc_file) else set()
-    wanted, missing_second = [m for m in moved if m not in in_init and not hold
+    wanted, missing_second = [m for m in moved if m not in in_init
                               and canon(m) not in held_full], []
     for lst in ("vendor_dlkm.load", "system_dlkm.load"):
         for n in read_list(f"{stock}/{lst}"):
@@ -117,14 +107,14 @@ def main(argv):
             if k not in have:
                 if k not in nosrc:
                     missing_second.append(os.path.basename(n))
-            elif (hold and k in new) or k in held_full:
+            elif k in held_full:
                 continue
             elif k not in blocked and have[k] not in in_init and have[k] not in wanted:
                 wanted.append(have[k])
-    # modules no stock list names stay in the layer for modprobe on demand, never loaded blindly:
-    # some are self-tests (torture, KUnit) that must not run on a phone
+    # 原厂清单未列出的模块保留在本层供 modprobe 按需加载，绝不盲目自动加载：
+    # 其中部分为自测模块（torture、KUnit），不应在手机上运行
     extra = sorted(f for k, f in have.items() if f not in in_init and f not in wanted
-                   and k not in blocked and k != "k618_load" and not (hold and k in new)
+                   and k not in blocked and k != "k618_load"
                    and k not in held_full)
     ordered, placed = [], set()
 
@@ -145,11 +135,11 @@ def main(argv):
         pos = {canon(m): i for i, m in enumerate(ordered)}
         if name in pos and before in pos and pos[name] < pos[before]:
             m = ordered.pop(pos[name])
-            # nothing in between may need it (it would load before its dependency)
+            # 中间不能有依赖它的模块（否则会导致在其依赖之前加载）
             if any(m in deps.get(x, []) for x in ordered[pos[name]:pos[before]]):
                 ordered.insert(pos[name], m)
             else:
-                ordered.insert(pos[before], m)	# right after it (one place up since the pop)
+                ordered.insert(pos[before], m)	# 紧随其后（因已 pop，索引已前移一位）
 
     init_list = first + ["k618_load.ko"]
     for name in ("modules.load", "modules.load.recovery", "modules.load.charger"):

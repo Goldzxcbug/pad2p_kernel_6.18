@@ -1,32 +1,28 @@
 #!/bin/bash
-# build_walt.sh: WALT -- Qualcomm's window-assisted load tracking scheduler and its "walt" cpufreq
-# governor (sched-walt), with OnePlus' yield penalty (sched-penalty) -- the two modules the stock
-# phone loads first in its first stage.
+# build_walt.sh: 构建 WALT（Qualcomm 窗口辅助负载跟踪调度器及其 "walt" cpufreq governor，即 sched-walt）
+# 及 OnePlus 的 yield penalty（sched-penalty）——原厂设备一阶段最先加载的两个模块。
 #
-# sched-walt: the SM8850 SoC repo's WALT (6.12; it knows sun: walt_config.c's "SUN"), with OnePlus'
-# options (its registry entry in kernel/sched/walt/modules.bzl). It calls into OnePlus' scheduler
-# modules (sched_assist, frame_boost, task_overload, cpufreq_bouncing), built by build_vendor.sh, so
-# it is built after them, out of the SoC tree; the SoC modules themselves stay built without
-# CONFIG_SCHED_WALT (configs/op13_overrides.bzl), against walt.h's stubs, as before.
-# sched-penalty: the OnePlus 13's own (its 6.6 vendor kernel's penalty.c), against WALT's headers.
-# oplus_bsp_close_loop: OnePlus' CPU close loop, the OnePlus 13's (a Makefile-only module), against
-# WALT's headers and the close-loop callbacks walt_fix.py brings over from the OnePlus 13's own WALT.
+# sched-walt：取自 SM8850 SoC 仓库的 6.12 WALT（原生支持 sun，见 walt_config.c 的 "SUN"），并启用
+# OnePlus 选项（对应 kernel/sched/walt/modules.bzl 注册项）。因它反调 OnePlus 调度器模块
+# （sched_assist、frame_boost、task_overload、cpufreq_bouncing），故在 build_vendor.sh 构建完这些模块后
+# 于 SoC 树外独立编译；SoC 模块自身仍按关闭 CONFIG_SCHED_WALT（configs/op13_overrides.bzl）对 walt.h 桩编译。
+# sched-penalty：取自 OnePlus 13 自有 6.6 vendor 内核（penalty.c），针对 WALT 头文件编译。
+# oplus_bsp_close_loop：OnePlus 13 的 CPU 闭环调频模块（纯 Makefile 模块），依赖 WALT 头文件及
+# walt_fix.py 从 OnePlus 13 原厂 WALT 移植过来的闭环回调。
 #
-# Run by build_vendor.sh, once OnePlus' modules it needs are built: OnePlus' modules and SoC modules
-# still to be tried there link against it (schedinfo: walt_rq; hung_task_enh, cpu_mpam: WALT's task
-# data).
+# 由 build_vendor.sh 在所需的 OnePlus 模块构建完成后调用；随后待重试的 OnePlus 模块（schedinfo：walt_rq）
+# 与后置 SoC 模块（hung_task_enh、cpu_mpam：WALT 任务数据）将链接至本脚本产物。
 #
-# Modules in out/waltmods, their names in out/waltmods.list: build_bootimg.sh treats them as drivers
-# new to the boot (boot.img holds them, boot-full.img loads them at the end of the batch). Logs in
-# out/walt-log. A module that does not build is left out (the image is made without it).
+# 产物输出到 out/waltmods，模块名写入 out/waltmods.list（build_bootimg.sh 将其作为新增驱动处理，
+# boot-full.img 在批次末尾加载），日志位于 out/walt-log。任一模块失败将被跳过，不阻断镜像打包。
 set -e
 . "$(dirname "$0")/env.sh"
 W=$ROOT/out/walt
 OUTM=$ROOT/out/waltmods
 LOG=$ROOT/out/walt-log
-# `build_walt.sh hmbird`: HMBird II's oplus_bsp_sched_ext alone (below), next to the WALT a full run
-# built -- build_vendor.sh runs it after its second chances: it links against oplus_locking_strategy
-# (g_opt_enable), which the OnePlus 13's tree builds only there, after WALT (test-88 had it undefined)
+# `build_walt.sh hmbird`：单独构建 HMBird II 的 oplus_bsp_sched_ext（见下文），复用先前构建好的 WALT；
+# 由 build_vendor.sh 在二次重试之后调用，因其依赖 oplus_locking_strategy（g_opt_enable），而后者在
+# OnePlus 13 树中直到二次重试才构建完成（test-88 曾报符号未定义）
 MODE=${1:-}
 HMBIRD=${OP13_HMBIRD:-1}
 [ -f "$S/Module.symvers" ] || { echo "build_walt: build the SoC modules first"; exit 1; }
@@ -46,34 +42,31 @@ else
 	python3 -I "$ROOT/scripts/vendor_fix618.py" "$W/walt"
 	python3 -I "$ROOT/scripts/walt_fix.py" "$W/walt"
 	git -C "$ROOT" apply --directory="${W#"$ROOT"/}/walt" "$ROOT/scripts/walt-ds-sched.patch"
-	# its trace header names its directory from the kernel's include/trace (../../kernel/sched/walt): here
+	# 将 trace 头文件相对内核 include/trace 的路径（../../kernel/sched/walt）改写为当前工作目录
 	sed -i -E "s#(define[[:space:]]+TRACE_INCLUDE_PATH[[:space:]]+)\.[^[:space:]]*#\1$W/walt#" "$W"/walt/*.h
 	soc_autoconf "$CONF"
 	OMRG=$(find "$ROOT/out/vendor" -path '*cpu/oplus_omrg/oplus_omrg.h' 2>/dev/null | head -1)
 	[ -n "$OMRG" ] && ln -sfn "$OMRG" "$W/inc/linux/oplus_omrg.h"
 fi
-# (and the late SoC modules', there in hmbird mode)
+# 汇总所有前置模块符号表（在 hmbird 模式下亦包含后置 SoC 模块符号表）
 SYMS="$S/Module.symvers $(find "$ROOT/out/vendor" "$ROOT/out/oplus" "$ROOT/out/extra" "$ROOT/out/soc-late" -name Module.symvers 2>/dev/null | tr '\n' ' ') $(ls "$ROOT"/out/tp-log/*.symvers 2>/dev/null | tr '\n' ' ')"
-# OnePlus' options for WALT (modules.bzl's copts) and its headers by OnePlus' paths
-# (and the CPU close loop's callbacks: the OnePlus 13's WALT has them, its oplus_bsp_close_loop uses them)
+# OnePlus 为 WALT 启用的编译选项（来自 modules.bzl 的 copts，含 OnePlus 13 闭环调频回调宏）
 COPTS="-DCONFIG_OPLUS_ADD_CORE_CTRL_MASK -DCONFIG_OPLUS_FEATURE_SCHED_ASSIST -DCONFIG_OPLUS_SCHED_HALT_MASK_PRT -DCONFIG_OPLUS_FEATURE_FRAME_BOOST -DCONFIG_OPLUS_FEATURE_GEAS -DCONFIG_OPLUS_FEATURE_CPU_CLOSE_LOOP"
 [ "$HMBIRD" = 1 ] && COPTS="$COPTS -DCONFIG_OPLUS_FEATURE_SCHED_EXT"
-# OnePlus' scheduler headers (sa_fair.h, frame_group.h, ... and the per-task struct they reach) from
-# the tree OnePlus' sched_assist was built from (build_vendor.sh builds the whole group from one): the
-# OnePlus 13's as build_vendor.sh prepared it, else the OnePlus 15's
+# OnePlus 调度器头文件（sa_fair.h、frame_group.h 等及其每任务结构体定义）必须与实际构建出
+# sched_assist 的源码树保持一致（build_vendor.sh 保证整组同源）：优先取 OnePlus 13 预处理树，否则取 OnePlus 15
 CPU=$ROOT/src/mods8850/vendor/oplus/kernel/cpu
 if find "$ROOT/out/vendor/op13/obj" -name oplus_bsp_sched_assist.ko 2>/dev/null | grep -q . \
 		&& [ -f "$ROOT/out/vendormods/oplus_bsp_sched_assist.ko" ]; then
 	CPU=$ROOT/out/vendor/op13/tree/vendor/oplus/kernel/cpu
 fi
 echo "build_walt: OnePlus' scheduler headers from $CPU"
-# ... ahead of the SoC tree's include/: its sched_assist/ and frame_boost/ are links to the OnePlus
-# 15's sources (sa_fair.h: android_rvh_replace_next_task_fair_handler(), the per-task struct). WALT
-# was built against those with the OnePlus 13's sched_assist loaded (test-62): its call of the
-# OnePlus 13's handler, which took two more arguments, corrupted its stack at the first pick
+# 将覆盖目录置于 SoC 树 include/ 之前：SoC 树的 sched_assist/ 与 frame_boost/ 链接指向 OnePlus 15 源码
+# （sa_fair.h 中的 android_rvh_replace_next_task_fair_handler 签名与每任务结构体）。若用 OnePlus 15
+# 头文件编译 WALT 却搭配 OnePlus 13 的 sched_assist（参数多两个），首次调度就会破坏内核栈（test-62）
 [ "$MODE" = hmbird ] || oplus_overlay "$W/oinc" "${CPU%/kernel/cpu}"
 INCS="-nostdinc -I$W/oinc -I$S/include -I$W/inc -I$CPU/sched -I$CPU -idirafter $C"
-# kmake <dir> <log> <extra symbols>
+# kmake <模块目录> <日志文件> <附加符号表>
 kmake() {
 	set +e
 	"${KMAKE[@]}" M="$1" modules -j"$J" KBUILD_EXTRA_SYMBOLS="$3" NOSTDINC_FLAGS="$INCS" \
@@ -83,12 +76,11 @@ kmake() {
 	return $rc
 }
 
-# oplus_bsp_sched_ext: HMBird II, OnePlus' sched_ext scheduler driver (src/hmbird: OnePlus' OnePlus 15
-# release ported to 6.18 and ColorOS 17 by Shaosu), in place of the OnePlus 13's (a /proc-only stub).
-# ColorOS supplies the BPF programs (libhmbird_v1/v2 on OPD2413). The manager loads them on a
-# 6.12 or 6.18 kernel; without it this module stays idle. Its sources include the kernel's
-# kernel/sched/sched.h one directory above themselves: a link there. Built in hmbird mode (above), with
-# WALT on (CONFIG_SCHED_WALT, as its Kbuild) and against OnePlus' scheduler headers above
+# oplus_bsp_sched_ext：HMBird II，即 OnePlus 的 sched_ext 调度器驱动（src/hmbird：由 Shaosu 将
+# OnePlus 15 开源版移植至 6.18 与 ColorOS 17），用于替代 OnePlus 13 原厂的 /proc 占位模块。
+# ColorOS 提供对应的 BPF 程序（OPD2413 上的 libhmbird_v1/v2），由管理服务在 6.12/6.18 内核上加载；
+# 若未加载则模块保持空闲。其源码会引用上一级目录的 kernel/sched/sched.h，故在 $W/kernel 建立软链接。
+# 在 hmbird 模式下启用 CONFIG_SCHED_WALT 并使用上方匹配的 OnePlus 调度器头文件构建
 hmbird() {
 	HB=$W/oplus_bsp_sched_ext
 	rm -rf "$HB"
@@ -97,9 +89,8 @@ hmbird() {
 	ln -sfn "$C/kernel" "$W/kernel"
 	python3 -I "$ROOT/scripts/vendor_fix618.py" "$HB"
 	git -C "$ROOT" apply --directory="${HB#"$ROOT"/}" "$ROOT/scripts/hmbird-scx-detach.patch"
-	# Fix cfg_cpus() in hmbird_II_sysctl.c: avoid uninitialized upper 32 bits from proc_dointvec
-	# into unsigned long, do not sleep under raw_spin_lock, validate against cpu_possible_mask,
-	# and treat idempotent writes (val == old_val, e.g. gameopt writing 0xf0/0x0 at boot) cleanly.
+	# 修复 hmbird_II_sysctl.c 中的 cfg_cpus()：避免 proc_dointvec 写入 unsigned long 时高 32 位未初始化，
+	# 避免持有 raw_spin_lock 时睡眠，校验 cpu_possible_mask 范围，并安静处理幂等写入（val == old_val，如开机时 gameopt 写入 0xf0/0x0）。
 	python3 -I - "$HB/hmbird_II/hmbird_II_sysctl.c" <<'PY'
 import sys
 p = sys.argv[1]
@@ -175,11 +166,11 @@ new = """\traw_spin_lock(&cfg_cpus_lock);
 assert t.count(old) == 1, "hmbird_II_sysctl.c: cfg_cpus anchor"
 open(p, "w").write(t.replace(old, new, 1))
 PY
-	# Built-in 6.18 HMBird II boot-start (ctl.start oplusHmbirdBpfManager), official gameopt-service
-	# compatibility (topapp_boost_tbl, perf_mode_req, disjoint prefer_cpu guard, owner-validated
-	# scx_entity_pool + dup_task_struct parent protection), and zero-module game_pid auto-attach
-	# (/proc/sys/hmbird_II/auto_attach: 0=off/official-only, 1=auto+pipeline-bridge [default], 2=force).
-	# Also fix hb_bpf_cpuperf_set() remote-CPU rq_clock() WARN_ON_ONCE in hmbird_kfunc.c.
+	# 内置 6.18 HMBird II 开机拉起（ctl.start oplusHmbirdBpfManager）、官方 gameopt-service 兼容
+	# （topapp_boost_tbl、perf_mode_req、无交集 prefer_cpu 保护、带 owner 校验的 scx_entity_pool 及
+	# dup_task_struct 父进程保护）以及免模块 game_pid 自动挂载（/proc/sys/hmbird_II/auto_attach：
+	# 0=关闭/仅官方，1=自动+管线桥接[默认]，2=强制）。同时修复 hmbird_kfunc.c 中 hb_bpf_cpuperf_set()
+	# 跨 CPU 调用 rq_clock() 触发的 WARN_ON_ONCE。
 	python3 -I - "$HB/hmbird_dfx.c" "$HB/hmbird_op16_compat.c" "$HB/hmbird_kfunc.c" "$HB/hmbird_common.h" "$HB/hmbird_II/hmbird_II.c" <<'PY'
 import sys
 
@@ -814,12 +805,12 @@ t = t.replace(veto, (
 
 open(compat_p, "w").write(t)
 PY
-	# its Kbuild's object list; its include paths (its author's build tree) are this build's
+	# 保留原 Kbuild 的目标文件列表，将其作者本地构建树的头文件路径替换为当前构建路径
 	sed -i '/^ccflags-y/,$d' "$HB/Kbuild"
 	echo "ccflags-y += -I\$(src) -I\$(src)/hmbird_II -I\$(src)/hmbird_CameraScene -I$CPU -I$CPU/sched/sched_assist -I$CPU/sched/frame_boost -I$W/walt -DCONFIG_OPLUS_SYSTEM_KERNEL_QCOM=1 -DCONFIG_SCHED_WALT=1 $COPTS" >> "$HB/Kbuild"
 	grep -q '^oplus_bsp_sched_ext-y' "$HB/Kbuild" || { echo "build_walt: src/hmbird's Kbuild has no object list"; exit 1; }
 	if kmake "$HB" "$LOG/oplus_bsp_sched_ext.log" "$SYMS $W/walt/Module.symvers" && [ -f "$HB/oplus_bsp_sched_ext.ko" ]; then
-		# the OnePlus 13's stub, built by build_vendor.sh, makes way
+		# 移除 build_vendor.sh 先前生成的 OnePlus 13 占位模块，由 HMBird II 接替
 		rm -f "$ROOT/out/vendormods/oplus_bsp_sched_ext.ko"
 		sed -i '/^oplus_bsp_sched_ext$/d' "$ROOT/out/vendormods.list" 2> /dev/null || true
 		cp "$HB/oplus_bsp_sched_ext.ko" "$OUTM/"
@@ -840,7 +831,7 @@ if [ "$MODE" = hmbird ]; then
 	exit $rc
 fi
 
-# sched-walt: its objects as its registry entry lists them
+# sched-walt：按 modules.bzl 注册项提取目标文件列表
 OBJS=$(python3 -I - "$S/kernel/sched/walt/modules.bzl" <<'PY'
 import re, sys
 t = open(sys.argv[1]).read()
@@ -864,7 +855,7 @@ else
 fi
 
 rc=0
-# sched-penalty: the OnePlus 13's own, in a directory of its own next to WALT's headers
+# sched-penalty：取自 OnePlus 13 自有源码，独立目录针对 WALT 头文件编译
 P=$W/penalty
 mkdir -p "$P"
 cp "$ROOT/src/msm8750/kernel/sched/walt/penalty."[ch] "$P/"
@@ -884,8 +875,8 @@ else
 	rc=1
 fi
 
-# oplus_bsp_close_loop: the OnePlus 13's, as build_vendor.sh prepared it (its 6.6 -> 6.18 sweeps), else
-# from its sources; its include of WALT's header by OnePlus' tree path is WALT's here
+# oplus_bsp_close_loop：优先复用 build_vendor.sh 预处理后的 OnePlus 13 副本（已完成 6.6 -> 6.18 适配），
+# 否则回退到原始源码；将其中按 OnePlus 目录布局包含的 WALT 头文件路径重定向到当前 WALT 目录
 CL=$W/close_loop
 CLSRC=$ROOT/out/vendor/op13/tree/vendor/oplus/kernel/cpu/close_loop
 [ -f "$CLSRC/close_loop.c" ] || CLSRC=$ROOT/src/mods8750/vendor/oplus/kernel/cpu/close_loop

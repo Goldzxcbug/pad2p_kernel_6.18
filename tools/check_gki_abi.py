@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
-"""Host-side GKI 6.18 ABI parity verifier.
+"""宿主机侧 GKI 6.18 ABI 一致性校验工具。
 
-Mathematically verifies zero-byte struct layout drift and KMI/hardening config
-parity between Google's official android17-6.18 gki_defconfig and our
-OP13_GKI_ABI=1 configuration (or directly between two compiled vmlinux images
-via pahole).
+通过数学比对验证 Google 官方 android17-6.18 gki_defconfig 与本项目
+tools/config_gki.sh 配置之间的零字节结构体布局漂移及 KMI/安全加固配置一致性
+（也可直接通过 pahole 对比两个已编译的 vmlinux 镜像）。
 
-Modes:
-  1. --compare-configs (default):
-     Configures pure gki_defconfig (ref) and OP13_GKI_ABI=1 (target) in temp
-     build directories, compiles a tiny DWARF probe object (abi_probe.o) for
-     each, and compares all 18 critical kernel structs via pahole, plus the
-     20 required KSU/GKI ABI config options and ksud KMI release string.
+运行模式：
+  1. --compare-configs（默认）：
+     在临时构建目录中分别配置纯净 gki_defconfig（ref）与 tools/config_gki.sh（target），
+     各自编译轻量 DWARF 探针目标文件（abi_probe.o），并通过 pahole 比对全部 18 个关键
+     内核结构体，同时校验 20 项必需的 KSU/GKI ABI 配置及 ksud KMI release 字符串。
 
-  2. --vmlinux-ref <path> --vmlinux-target <path>:
-     Directly compares the 18 critical kernel structs via pahole between two
-     vmlinux binaries (with optional --config-ref / --config-target checks).
+  2. --vmlinux-ref <path> --vmlinux-target <path>：
+     直接通过 pahole 比对两个 vmlinux 二进制中的 18 个关键内核结构体
+     （可选配合 --config-ref / --config-target 检查配置项）。
 """
 
 from __future__ import annotations
@@ -82,7 +80,7 @@ REQUIRED_ABI_CONFIGS: Tuple[str, ...] = (
     "CONFIG_FS_POSIX_ACL",
 )
 
-# Official ksud KMI regex (KernelSU userspace/ksud)
+# 官方 ksud KMI 正则（KernelSU userspace/ksud）
 KSUD_KMI_RE = re.compile(r"(\d+\.\d+)(?:\S+)?(android\d+)(?:-(\d+))?")
 
 ABI_PROBE_C = r"""// SPDX-License-Identifier: GPL-2.0
@@ -165,7 +163,7 @@ class StructLayout:
             if f.name not in result:
                 result[f.name] = f
             else:
-                # Disambiguate rare duplicate names by offset
+                # 按偏移量消歧罕见的同名字段
                 result[f"{f.name}@{f.offset}"] = f
         return result
 
@@ -194,7 +192,7 @@ def build_toolchain_env(
     root: Path = ROOT,
     base_env: Optional[Dict[str, str]] = None,
 ) -> Dict[str, str]:
-    """Build subprocess environment matching scripts/env.sh toolchain discovery."""
+    """构建与 scripts/env.sh 工具链发现逻辑一致的子进程环境变量。"""
     env = dict(os.environ if base_env is None else base_env)
     env["LC_ALL"] = "C.UTF-8"
 
@@ -232,7 +230,7 @@ def build_toolchain_env(
 
 
 def strip_attributes(text: str) -> str:
-    """Remove __attribute__((...)) clauses with balanced parentheses."""
+    """移除括号配平的 __attribute__((...)) 子句。"""
     out = text
     while True:
         idx = out.find("__attribute__")
@@ -257,25 +255,25 @@ def strip_attributes(text: str) -> str:
 
 
 def _extract_field_name(decl: str) -> Tuple[Optional[str], Optional[int]]:
-    """Extract (field_name, bit_width) from a pahole member declaration."""
+    """从 pahole 成员声明中提取 (field_name, bit_width)。"""
     cleaned = strip_attributes(decl).strip().rstrip(";").strip()
     if not cleaned:
         return None, None
 
-    # Function pointer: e.g. void (*free_inode)(struct inode *)
+    # 函数指针，例如 void (*free_inode)(struct inode *)
     fn_m = re.search(r"\(\s*\*+\s*([A-Za-z_]\w*)\s*(?:\[[^\]]*\])*\s*\)", cleaned)
     if fn_m:
         return fn_m.group(1), None
 
-    # Named bitfield: pahole prints `name:1` with no space before `:`
-    # Unnamed bitfield padding: `unsigned int :0` or `int :4` (space before `:`)
+    # 命名位域：pahole 输出 `name:1`，`:` 前无空格
+    # 匿名位域填充：`unsigned int :0` 或 `int :4`（`:` 前有空格）
     bf_named = re.search(r"([A-Za-z_]\w*):(\d+)\s*$", cleaned)
     if bf_named:
         return bf_named.group(1), int(bf_named.group(2))
     if re.search(r"\s:\s*\d+\s*$", cleaned):
         return None, None
 
-    # Strip trailing array subscripts: regs[31], arr[2][4], flex[]
+    # 去除末尾数组下标：regs[31]、arr[2][4]、flex[]
     no_arr = re.sub(r"(?:\s*\[[^\]]*\])+\s*$", "", cleaned).strip()
     ident = re.search(r"([A-Za-z_]\w*)\s*$", no_arr)
     if not ident:
@@ -284,7 +282,7 @@ def _extract_field_name(decl: str) -> Tuple[Optional[str], Optional[int]]:
 
 
 def _extract_closing_member_name(line_before_comment: str) -> Optional[str]:
-    """Extract optional member name after `}` in `} member[N] __attribute__(...);`."""
+    """提取 `} member[N] __attribute__(...);` 中 `}` 后的可选成员名。"""
     after_brace = line_before_comment.split("}", 1)[1]
     cleaned = strip_attributes(after_brace).strip().rstrip(";").strip()
     if not cleaned:
@@ -300,7 +298,7 @@ _OPEN_CONTAINER_RE = re.compile(r"^(?:struct|union|enum)\b[^;]*\{\s*$")
 
 
 def parse_pahole_output(text: str) -> Dict[str, StructLayout]:
-    """Parse `pahole -M -C ...` output into a dict of StructLayout objects."""
+    """解析 `pahole -M -C ...` 输出为 StructLayout 字典。"""
     layouts: Dict[str, StructLayout] = {}
     blocks = re.split(r"(?=^struct\s+[A-Za-z_]\w*\s*\{)", text, flags=re.M)
 
@@ -317,8 +315,8 @@ def parse_pahole_output(text: str) -> Dict[str, StructLayout]:
             raise ValueError(f"Could not find /* size: N */ for struct {struct_name}")
         struct_size = int(size_m.group(1))
 
-        # Stack of field lists for nested struct/union/enum containers.
-        # stack[0] is the top-level struct's collected fields.
+        # 用于嵌套 struct/union/enum 容器的字段列表栈。
+        # stack[0] 保存顶层结构体收集到的字段。
         stack: List[Tuple[str, List[FieldInfo]]] = [("root", [])]
 
         lines = block.splitlines()[1:]
@@ -326,21 +324,21 @@ def parse_pahole_output(text: str) -> Dict[str, StructLayout]:
             stripped = raw_line.strip()
             if not stripped:
                 continue
-            # Pure comment lines (cachelines, holes, padding, size summary)
+            # 纯注释行（cacheline、空洞、填充、大小汇总）
             if stripped.startswith("/*"):
                 continue
 
-            # Outer struct closing `};` (only when at root depth)
+            # 外层结构体闭合 `};`（仅在根层级生效）
             if len(stack) == 1 and re.match(r"^\}\s*(?:__attribute__.*)?;\s*$", stripped):
                 break
 
-            # Nested container opening: `struct {`, `union {`, `enum foo {`, etc.
+            # 嵌套容器起始：`struct {`、`union {`、`enum foo {` 等
             if _OPEN_CONTAINER_RE.match(stripped):
                 kind = stripped.split(None, 1)[0]
                 stack.append((kind, []))
                 continue
 
-            # Nested container closing: `} [name] [__attribute__(...)]; [/* off sz */]`
+            # 嵌套容器闭合：`} [name] [__attribute__(...)]; [/* off sz */]`
             if stripped.startswith("}") and len(stack) > 1:
                 kind, children = stack.pop()
                 loc_m = _COMMENT_LOC_RE.search(stripped)
@@ -348,7 +346,7 @@ def parse_pahole_output(text: str) -> Dict[str, StructLayout]:
                 member_name = _extract_closing_member_name(before_comment)
 
                 if kind == "enum":
-                    # Enum field inside struct: record as leaf if named and has loc
+                    # 结构体内的枚举字段：若具名且带位置注释则记录为叶子字段
                     if member_name and loc_m:
                         stack[-1][1].append(
                             FieldInfo(
@@ -385,15 +383,15 @@ def parse_pahole_output(text: str) -> Dict[str, StructLayout]:
                             )
                         )
                 else:
-                    # Anonymous struct/union: flatten children into enclosing scope
+                    # 匿名 struct/union：将子字段展平到外层作用域
                     stack[-1][1].extend(children)
                 continue
 
-            # Inside an inline enum body (enumerator lines have no /* off sz */)
+            # 内联 enum 内部（枚举项行不带 /* off sz */）
             if stack[-1][0] == "enum":
                 continue
 
-            # Regular leaf data member with /* offset[:bit] size */
+            # 带 /* offset[:bit] size */ 的常规叶子数据成员
             loc_m = _COMMENT_LOC_RE.search(stripped)
             if not loc_m:
                 continue
@@ -427,7 +425,7 @@ def run_pahole(
     structs: Sequence[str],
     env: Optional[Dict[str, str]] = None,
 ) -> Dict[str, StructLayout]:
-    """Run pahole on an ELF object or vmlinux and parse the requested structs."""
+    """对 ELF 目标文件或 vmlinux 运行 pahole 并解析目标结构体。"""
     class_arg = ",".join(structs)
     last_err = ""
     for fmt in ("dwarf", "btf"):
@@ -452,7 +450,7 @@ def compare_struct_layout(
     target: Optional[StructLayout],
     struct_name: str,
 ) -> StructDiff:
-    """Compare a single struct layout between ref (GKI) and target."""
+    """比对单个结构体在 ref（GKI）与 target 间的布局。"""
     if ref is None or target is None:
         errs = []
         if ref is None:
@@ -516,7 +514,7 @@ def _compare_task_struct(
     ref_map: Dict[str, FieldInfo],
     tgt_map: Dict[str, FieldInfo],
 ) -> StructDiff:
-    """Compare task_struct with strict 0-byte drift and KABI slot 1..3 SYSVIPC mapping."""
+    """比对 task_struct：严格零字节漂移，并校验 KABI 槽位 1..3 的 SYSVIPC 映射。"""
     errors: List[str] = []
     notes: List[str] = []
 
@@ -529,7 +527,7 @@ def _compare_task_struct(
     allowed_extra: set[str] = set()
     allowed_replaced_kabi: set[str] = set()
 
-    # Check KABI slot 1 -> sysvsem
+    # 检查 KABI 槽位 1 -> sysvsem
     if "sysvsem" in tgt_map and "sysvsem" not in ref_map:
         tf = tgt_map["sysvsem"]
         rk1 = ref_map.get("__kabi_reserved1")
@@ -550,7 +548,7 @@ def _compare_task_struct(
                 f"ref __kabi_reserved1({rk1.format_loc()})"
             )
 
-    # Check KABI slots 2..3 -> sysvshm
+    # 检查 KABI 槽位 2..3 -> sysvshm
     if "sysvshm" in tgt_map and "sysvshm" not in ref_map:
         tf = tgt_map["sysvshm"]
         rk2 = ref_map.get("__kabi_reserved2")
@@ -577,7 +575,7 @@ def _compare_task_struct(
                 f"ref __kabi_reserved2({rk2.format_loc()}), __kabi_reserved3({rk3.format_loc()})"
             )
 
-    # Verify every ref field (including __kabi_reserved4) has exact offset/size parity
+    # 验证所有 ref 字段（含 __kabi_reserved4）偏移量与大小完全一致
     for fname, rf in ref_map.items():
         tf = tgt_map.get(fname)
         if tf is None:
@@ -611,7 +609,7 @@ def _compare_selinux_state(
     ref_map: Dict[str, FieldInfo],
     tgt_map: Dict[str, FieldInfo],
 ) -> StructDiff:
-    """Compare selinux_state: 0 offset diff on all ref fields; allow trailing 2-bool extension."""
+    """比对 selinux_state：所有 ref 字段偏移零差异，允许末尾追加 2 个 bool 字段。"""
     errors: List[str] = []
     notes: List[str] = []
     allowed_trailing = {"android_netlink_route", "android_netlink_getneigh"}
@@ -670,7 +668,7 @@ def _compare_selinux_state(
 
 
 def parse_dot_config(path: Path) -> Dict[str, str]:
-    """Parse a kernel .config into {CONFIG_FOO: value} ('n' for explicitly unset)."""
+    """解析内核 .config 为 {CONFIG_FOO: value}（显式未设置项记为 'n'）。"""
     cfg: Dict[str, str] = {}
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         m_set = re.match(r"^(CONFIG_[A-Za-z0-9_]+)=(.*)$", line)
@@ -688,7 +686,7 @@ def compare_abi_configs(
     target_cfg: Dict[str, str],
     options: Sequence[str] = REQUIRED_ABI_CONFIGS,
 ) -> List[ConfigDiff]:
-    """Compare required KSU/GKI ABI config options between ref and target."""
+    """比对 ref 与 target 之间必需的 KSU/GKI ABI 配置项。"""
     diffs: List[ConfigDiff] = []
     for opt in options:
         rv = ref_cfg.get(opt, "n")
@@ -698,7 +696,7 @@ def compare_abi_configs(
 
 
 def read_build_constants(common_dir: Path) -> Tuple[str, str]:
-    """Read (BRANCH, KMI_GENERATION) from src/common/build.config.constants."""
+    """从 src/common/build.config.constants 读取 (BRANCH, KMI_GENERATION)。"""
     constants = common_dir / "build.config.constants"
     text = constants.read_text(encoding="utf-8")
     m_branch = re.search(r'^BRANCH="([^"]+)"', text, flags=re.M)
@@ -709,11 +707,11 @@ def read_build_constants(common_dir: Path) -> Tuple[str, str]:
 
 
 def parse_ksud_kmi(kernel_release: str) -> Optional[Tuple[str, str, Optional[str]]]:
-    """Parse kernel.release using official ksud KMI regex.
+    """使用官方 ksud KMI 正则解析 kernel.release。
 
-    Returns (kmi_base, kmi_full, kmi_gen) e.g.
+    返回 (kmi_base, kmi_full, kmi_gen)，例如：
       '6.18.70-android17-6-4k' -> ('android17-6.18', 'android17-6.18-kg6', '6')
-    or None if the release does not match ksud's regex.
+    若 release 不匹配 ksud 正则则返回 None。
     """
     m = KSUD_KMI_RE.search(kernel_release.strip())
     if not m:
@@ -729,7 +727,7 @@ def check_kernel_release(
     expected_branch: str,
     expected_kmi_gen: str,
 ) -> Tuple[bool, str]:
-    """Verify kernel.release matches ksud KMI regex and build.config.constants."""
+    """校验 kernel.release 是否符合 ksud KMI 正则及 build.config.constants 定义。"""
     rel = kernel_release.strip()
     expected_full = f"{expected_branch}-kg{expected_kmi_gen}"
     parsed = parse_ksud_kmi(rel)
@@ -783,7 +781,7 @@ def _build_probe(
     jobs: int,
     config_script: Optional[Path] = None,
 ) -> Tuple[Path, Path, str]:
-    """Configure, run prepare0, and compile abi_probe.o for either ref or target."""
+    """为 ref 或 target 完成配置、执行 prepare0 并编译 abi_probe.o。"""
     out_dir.mkdir(parents=True, exist_ok=True)
     _write_probe_dir(probe_dir)
 
@@ -803,11 +801,10 @@ def _build_probe(
     elif role == "target":
         assert config_script is not None
         tgt_env = dict(env)
-        tgt_env["OP13_GKI_ABI"] = "1"
         _run_checked(
             ["bash", str(config_script), str(common_dir), str(out_dir)],
             env=tgt_env,
-            label="target config_gki.sh (OP13_GKI_ABI=1)",
+            label="target config_gki.sh",
         )
     else:
         raise ValueError(f"Unknown role: {role}")
@@ -845,10 +842,13 @@ def run_compare_configs(
     structs: Sequence[str],
     jobs: int,
     keep_temp: bool = False,
+    extra_env: Optional[Dict[str, str]] = None,
 ) -> Dict[str, object]:
-    """Run fast header-probe ABI parity verification (gki_defconfig vs OP13_GKI_ABI=1)."""
+    """运行快速的头文件探针 ABI 一致性校验（gki_defconfig vs config_gki.sh）。"""
     t0 = time.monotonic()
     env = build_toolchain_env(ROOT)
+    if extra_env:
+        env.update(extra_env)
 
     tmp_ctx = tempfile.TemporaryDirectory(prefix="op13_gki_abi_")
     td = Path(tmp_ctx.name)
@@ -920,7 +920,7 @@ def run_compare_configs(
         if not keep_temp:
             tmp_ctx.cleanup()
         else:
-            # Keep temp directory by detaching finalizer
+            # 分离 finalizer 以保留临时目录
             tmp_ctx._finalizer.detach()  # type: ignore[attr-defined]
 
 
@@ -931,7 +931,7 @@ def run_compare_vmlinux(
     config_ref: Optional[Path] = None,
     config_target: Optional[Path] = None,
 ) -> Dict[str, object]:
-    """Compare struct layouts directly between two vmlinux binaries via pahole."""
+    """通过 pahole 直接比对两个 vmlinux 二进制的结构体布局。"""
     t0 = time.monotonic()
     env = build_toolchain_env(ROOT)
 
@@ -969,7 +969,7 @@ def run_compare_vmlinux(
 
 
 def format_report(result: Dict[str, object], verbose: bool = False) -> str:
-    """Format a human-readable verification report."""
+    """格式化人类可读的校验报告。"""
     lines: List[str] = []
     mode = result["mode"]
     elapsed = result["elapsed_sec"]
@@ -1025,7 +1025,7 @@ def format_report(result: Dict[str, object], verbose: bool = False) -> str:
 
 
 def serialize_result_json(result: Dict[str, object]) -> str:
-    """Serialize verification result to JSON."""
+    """将校验结果序列化为 JSON。"""
     payload = dict(result)
     payload["structs"] = [dataclasses.asdict(s) for s in result["structs"]]  # type: ignore[arg-type]
     payload["configs"] = [dataclasses.asdict(c) for c in result["configs"]]  # type: ignore[arg-type]
@@ -1034,72 +1034,72 @@ def serialize_result_json(result: Dict[str, object]) -> str:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verify zero-byte GKI 6.18 struct layout and KMI/config parity."
+        description="校验 GKI 6.18 零字节结构体布局漂移与 KMI/配置一致性。"
     )
     parser.add_argument(
         "--compare-configs",
         action="store_true",
-        help="Compare pure gki_defconfig vs OP13_GKI_ABI=1 via fast abi_probe.o (default).",
+        help="通过轻量 abi_probe.o 对比纯净 gki_defconfig 与 tools/config_gki.sh（默认）。",
     )
     parser.add_argument(
         "--vmlinux-ref",
         type=Path,
-        help="Path to reference GKI vmlinux binary (enables vmlinux comparison mode).",
+        help="参考 GKI vmlinux 二进制路径（启用 vmlinux 对比模式）。",
     )
     parser.add_argument(
         "--vmlinux-target",
         type=Path,
-        help="Path to target vmlinux binary (enables vmlinux comparison mode).",
+        help="目标 vmlinux 二进制路径（启用 vmlinux 对比模式）。",
     )
     parser.add_argument(
         "--config-ref",
         type=Path,
-        help="Optional reference .config for --vmlinux-ref mode.",
+        help="--vmlinux-ref 模式下可选的参考 .config 路径。",
     )
     parser.add_argument(
         "--config-target",
         type=Path,
-        help="Optional target .config for --vmlinux-target mode.",
+        help="--vmlinux-target 模式下可选的目标 .config 路径。",
     )
     parser.add_argument(
         "--common",
         type=Path,
         default=DEFAULT_COMMON,
-        help=f"Path to ACK 6.18 kernel source (default: {DEFAULT_COMMON}).",
+        help=f"ACK 6.18 内核源码路径（默认：{DEFAULT_COMMON}）。",
     )
     parser.add_argument(
         "--config-script",
         type=Path,
         default=DEFAULT_CONFIG_SCRIPT,
-        help=f"Path to config_gki.sh (default: {DEFAULT_CONFIG_SCRIPT}).",
+        help=f"config_gki.sh 脚本路径（默认：{DEFAULT_CONFIG_SCRIPT}）。",
     )
     parser.add_argument(
         "--structs",
         type=str,
         default=",".join(CRITICAL_STRUCTS),
-        help="Comma-separated list of structs to compare.",
+        help="以逗号分隔的待比对结构体列表。",
     )
     parser.add_argument(
         "--jobs",
         type=int,
         default=os.cpu_count() or 4,
-        help="Total parallel build jobs for --compare-configs.",
+        help="--compare-configs 模式下的并行构建任务总数。",
     )
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Emit machine-readable JSON output.",
+        help="输出机器可读的 JSON 格式结果。",
     )
     parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
-        help="Show per-config and per-struct details even on PASS.",
+        help="即使全部 PASS 也显示逐项配置与结构体详情。",
     )
     parser.add_argument(
         "--keep-temp",
         action="store_true",
-        help="Preserve temporary build directories in --compare-configs mode.",
+        help="在 --compare-configs 模式下保留临时构建目录。",
     )
 
     args = parser.parse_args(argv)

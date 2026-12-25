@@ -1,32 +1,30 @@
 #!/usr/bin/env python3
-"""vendor_fix618.py <dir>...: the 6.6 -> 6.18 API changes that OnePlus' and Qualcomm's 6.6 driver
-sources trip over, beyond what the reference's k618_fix618.py does. Mechanical, idempotent, on
-every .c/.h under the directories. Each rule is a kernel change between 6.6 and 6.18:
+"""vendor_fix618.py <dir>...：一加与高通 6.6 驱动源码在 6.6 -> 6.18 升级中遇到的 API 变更修复
+（补充参考仓 k618_fix618.py 未覆盖部分）。对给定目录下所有 .c/.h 执行机械、幂等改写。
+每条规则对应 6.6 至 6.18 之间的一项内核变更：
 
-  platform remove        struct platform_driver.remove returns void (6.11): an int-returning
-                         remove function becomes void, its returns plain returns
-  bin_attribute          sysfs binary attribute read/write take a const struct bin_attribute (6.13)
-  proc_handler           sysctl handlers take a const struct ctl_table (6.11)
-  struct fd              fd.file is fd_file(fd) (6.12)
-  asm/unaligned.h        moved to linux/unaligned.h (6.12)
-  strlcpy                removed (6.8): strscpy
-  pwm_apply_state        pwm_apply_might_sleep (6.8)
-  kthread workers        kthread_create_worker() no longer starts the thread (6.13): kthread_run_worker()
-  DAI formats            SND_SOC_DAIFMT_CB{S,M}_CF{S,M} -> CB{C,P}_CF{C,P} (6.x)
-  ANDROID_KABI           the reserved fields are __kabi_reservedN in 6.18's android_kabi.h
-  no_llseek              removed (6.12): a NULL .llseek is the same
-  dma-fence              .fence_value_str/.timeline_value_str gone; __dma_fence_is_later(fence, a, b)
-  compression            the legacy crypto_comp API is gone (6.15+): hybridswap's zcomp on acomp,
-                         legacy compress registrations dropped where scomp is there, scomp's
-                         per-stream allocators in .streams
-  snd_soc_unregister_component   a macro now (dev only): a function pointer to it goes through a
-                         small wrapper
-  Wi-Fi (qcacld)         the OnePlus 13's: page_frag_cache's encoded page (6.13), set_monitor_channel's
-                         net_device (6.13), no link id for its get_tx_power
-  missing includes       vmalloc/vfree, platform_device_id, devm_gpio_request: headers 6.6
-                         pulled in indirectly and 6.18 does not
+  platform remove        struct platform_driver.remove 返回 void（6.11）：将返回 int 的 remove 函数
+                         改为 void，并去掉 return 返回值
+  bin_attribute          sysfs 二进制属性 read/write 接收 const struct bin_attribute（6.13）
+  proc_handler           sysctl 处理函数接收 const struct ctl_table（6.11）
+  struct fd              fd.file 改为 fd_file(fd)（6.12）
+  asm/unaligned.h        迁移至 linux/unaligned.h（6.12）
+  strlcpy                已移除（6.8）：改用 strscpy
+  pwm_apply_state        改名为 pwm_apply_might_sleep（6.8）
+  kthread workers        kthread_create_worker() 不再启动线程（6.13）：改用 kthread_run_worker()
+  DAI formats            SND_SOC_DAIFMT_CB{S,M}_CF{S,M} -> CB{C,P}_CF{C,P}（6.x）
+  ANDROID_KABI           6.18 的 android_kabi.h 中保留字段名为 __kabi_reservedN
+  no_llseek              已移除（6.12）：.llseek 置 NULL 等价
+  dma-fence              移除 .fence_value_str/.timeline_value_str；__dma_fence_is_later(fence, a, b)
+  compression            移除旧 crypto_comp API（6.15+）：HybridSwap zcomp 迁移至 acomp，
+                         存在 scomp 时移除旧 compress 注册，scomp 流上下文分配器迁入 .streams
+  snd_soc_unregister_component   现为宏（仅接 dev）：函数指针引用改为轻量包装函数
+  Wi-Fi (qcacld)         OnePlus 13 专属：page_frag_cache 编码页（6.13）、set_monitor_channel 的
+                         net_device（6.13）、无 link_id 的 get_tx_power
+  missing includes       vmalloc/vfree、platform_device_id、devm_gpio_request：6.6 间接引入但 6.18
+                         不再间接包含的头文件
 
-Prints the files it changed. A rule only applies where its old form is there.
+输出修改过的文件统计。每条规则仅在旧形式存在时生效。
 """
 import multiprocessing
 import os
@@ -41,7 +39,7 @@ def note(path, rule):
 
 
 def find_body(text, start):
-	"""the index range of the {...} block starting at the first '{' from start."""
+	"""返回从 start 起首个 '{' 开始的完整 {...} 代码块起止下标。"""
 	i = text.find("{", start)
 	if i < 0:
 		return None
@@ -58,15 +56,14 @@ def find_body(text, start):
 
 
 def wrap_external_remove(text, path):
-	"""a platform_driver whose .remove is defined in another file (still returning int there): a
-	void wrapper here that calls it."""
+	"""为 .remove 定义在外部文件（仍返回 int）的 platform_driver 生成本地 void 包装函数。"""
 	for blk in re.finditer(r"^(?:static\s+)?(?:const\s+)?struct\s+platform_driver\s+\w+\s*=\s*\{.*?\n\};", text, re.S | re.M):
 		m = re.search(r"\.remove\s*=\s*(\w+)\s*,", blk.group(0))
 		if not m or m.group(1).startswith("k618_"):
 			continue
 		f = m.group(1)
-		# defined (or declared) here: fix_platform_remove's -- unless the same function is also
-		# stored in another int-returning pointer (pogo_keyboard: client->remove = it), which keeps it int
+		# 本文件已有定义或声明则交由 fix_platform_remove 处理——除非该函数同时赋给其它返回 int
+		# 的函数指针（如 pogo_keyboard 的 client->remove = it），此时需保留原函数返回 int
 		if re.search(r"\b(?:int|void)\s+(?:__exit\s+)?%s\s*\(\s*struct\s+platform_device" % re.escape(f), text) \
 				and not re.search(r"->\s*\w+\s*=\s*%s\s*;" % re.escape(f), text):
 			continue
@@ -78,13 +75,13 @@ def wrap_external_remove(text, path):
 	return text
 
 
-# comments and string literals, which a rewrite of code leaves alone
+# 注释与字符串字面量，代码改写时保持原样不动
 _NONCODE = re.compile(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', re.S)
 
 
 def sub_code(pattern, repl, text):
-	"""re.sub on the code only: a "return ...;" in a comment is not a statement (test-57: msm_vidc's
-	remove() comment "It return immediately ... ;" was rewritten with the code after it)."""
+	"""仅对非注释/非字符串的代码部分执行 re.sub：注释中的 "return ...;" 不是语句
+	（test-57：msm_vidc remove() 注释中的 "It return immediately ... ;" 曾被连带后续代码误改）。"""
 	out, pos = [], 0
 	for m in _NONCODE.finditer(text):
 		out.append(re.sub(pattern, repl, text[pos:m.start()]))
@@ -100,7 +97,7 @@ def fix_platform_remove(text, path):
 	for name in names:
 		sig = re.compile(r"(static\s+)?int\s+(__exit\s+)?" + re.escape(name) +
 			r"\s*\(\s*struct\s+platform_device\s*\*\s*\w*\s*\)")
-		# prototypes first
+		# 先处理函数原型声明
 		def proto(m):
 			return m.group(0).replace("int", "void", 1)
 		new = []
@@ -131,49 +128,45 @@ def fix_platform_remove(text, path):
 
 RULES = [
 	("asm/unaligned.h", re.compile(r"#include\s*<asm/unaligned\.h>"), "#include <linux/unaligned.h>"),
-	# zpool is gone (6.18, CONFIG_ZPOOL with it): its header only where the zpool code still is
+	# 6.18 已移除 zpool（及 CONFIG_ZPOOL）：仅在仍启用 CONFIG_ZPOOL 时包含其头文件
 	("zpool.h", re.compile(r"(?<!#ifdef CONFIG_ZPOOL\n)^#include\s*<linux/zpool\.h>[ \t]*$", re.M),
 		"#ifdef CONFIG_ZPOOL\n#include <linux/zpool.h>\n#endif"),
 	("strlcpy", re.compile(r"\bstrlcpy\s*\("), "strscpy("),
 	("pwm_apply_state", re.compile(r"\bpwm_apply_state\s*\("), "pwm_apply_might_sleep("),
-	# kthread_create_worker() no longer starts its thread (6.13): kthread_run_worker() does, as the old
-	# one did. Unstarted, the worker sits in an uninterruptible sleep until its first work, and the
-	# hung task detector reports it every 2 minutes (test-70)
+	# 6.13 起 kthread_create_worker() 不再启动线程：kthread_run_worker() 恢复原行为。
+	# 未启动的 worker 会在首次任务前一直处于不可中断睡眠，每 2 分钟触发 hung task 告警（test-70）
 	("kthread_run_worker", re.compile(r"\bkthread_create_worker(_on_cpu)?\s*\("), r"kthread_run_worker\1("),
 	("ANDROID_KABI", re.compile(r"\bandroid_kabi_reserved(\d+)\b"), r"__kabi_reserved\1"),
-	# the legacy GPIO direction flags (6.x): GPIOF_IN, GPIOF_OUT_INIT_LOW
+	# 旧 GPIO 方向标志（6.x）：替换为 GPIOF_IN、GPIOF_OUT_INIT_LOW
 	("GPIOF", re.compile(r"\bGPIOF_DIR_IN\b"), "GPIOF_IN"),
 	("GPIOF", re.compile(r"\bGPIOF_DIR_OUT\b"), "GPIOF_OUT_INIT_LOW"),
 	("no_llseek", re.compile(r"(\.llseek\s*=\s*)no_llseek\b"), r"\1NULL"),
-	# the inode times are behind accessors (6.7): a helper updating one in place gets a copy written back
+	# 6.7 起 inode 时间戳改用访问器：原地更新时间戳的辅助函数改为先读出副本再写回
 	("inode times", re.compile(r"\b(\w+)\(\s*&\s*(file_inode\(\s*\w+\s*\)|\w+)->i_(m|a)time\s*\)\s*;"),
 		r"{ struct timespec64 __k618_t = inode_get_\3time(\2); \1(&__k618_t); inode_set_\3time_to_ts(\2, __k618_t); }"),
-	# the kernel's own private headers, by the path OnePlus' tree layout gives them: from the kernel
-	# source (build_vendor.sh puts it after every other include directory)
+	# 按一加源码树相对路径引用的内核私有头文件：改为从内核源码树包含（build_vendor.sh 将其置于所有 -I 之后）
 	("kernel headers", re.compile(r'#include\s*"(?:\.\./)+(kernel/(?:irq|sched|locking|time|cgroup|workqueue|rcu)/[\w./-]+\.h)"'),
 		r"#include <\1>"),
-	# WALT's private header by the path OnePlus' kernel tree gives it (<../../../kernel/sched/walt/
-	# walt.h>): the SoC tree's, which build_vendor.sh has after every other include directory
+	# 按一加内核树相对路径引用的 WALT 私有头文件（<../../../kernel/sched/walt/walt.h>）：改指 SoC 仓库版本
 	("walt header", re.compile(r"#include\s*<(?:\.\./)+(kernel/sched/walt/walt\.h)>"), r"#include <\1>"),
-	# WALT's per-task data is out of line on 6.18 (android_task_vendor_data(); the task's own
-	# android_vendor_data1 is 6 u64s, WALT's struct 448 bytes): reached through the accessor, as the
-	# OnePlus 15's 6.12 code does -- the 6.6 cast read whatever follows that array in task_struct
+	# 6.18 中 WALT 每任务数据移出 task_struct（通过 android_task_vendor_data() 获取；task 自带的
+	# android_vendor_data1 仅 6 个 u64，而 WALT 结构体达 448 字节）：对齐 OnePlus 15 的 6.12 写法，
+	# 避免 6.6 强制类型转换越界读取 task_struct 后续字段
 	("walt task data", re.compile(r"\(\s*struct\s+walt_task_struct\s*\*\s*\)\s*([\w>.-]+?)->android_vendor_data1\b"),
 		r"(struct walt_task_struct *)android_task_vendor_data(\1)"),
-	# check_preempt_curr() is wakeup_preempt() since 6.8 (same arguments, exported)
+	# 6.8 起 check_preempt_curr() 更名为 wakeup_preempt()（参数不变且已导出）
 	("wakeup_preempt", re.compile(r"\bcheck_preempt_curr\("), "wakeup_preempt("),
-	# root_domain's overload flag is "overloaded" since 6.9
+	# 6.9 起 root_domain 的 overload 字段更名为 overloaded
 	("rd overloaded", re.compile(r"\brd->overload\b"), "rd->overloaded"),
-	# cfs_rq.h_nr_running is h_nr_queued since 6.14 (h_nr_runnable leaves the delayed ones out)
+	# 6.14 起 cfs_rq.h_nr_running 更名为 h_nr_queued（h_nr_runnable 不含延迟出队任务）
 	("h_nr_queued", re.compile(r"\bh_nr_running\b"), "h_nr_queued"),
-	# the runnable ones without the delayed-dequeue ones: h_nr_runnable (6.14; h_nr_delayed is gone)
+	# 扣除延迟出队后的可运行任务数：6.14 改为 h_nr_runnable（h_nr_delayed 已移除）
 	("h_nr_runnable", re.compile(r"\b([\w>.-]+?)->h_nr_queued\s*-\s*\1->h_nr_delayed\b"), r"\1->h_nr_runnable"),
-	# EEVDF's bookkeeping renamed (6.18): min_vruntime -> zero_vruntime, the weighted key sum and the
-	# weight behind avg_vruntime() -> sum_w_vruntime, sum_weight
+	# 6.18 重命名 EEVDF 记账字段：min_vruntime -> zero_vruntime，avg_vruntime/avg_load -> sum_w_vruntime/sum_weight
 	("eevdf fields", re.compile(r"\b(cfs_rq|cfs)->min_vruntime\b"), r"\1->zero_vruntime"),
 	("eevdf fields", re.compile(r"\b(cfs_rq|cfs)->avg_vruntime\b"), r"\1->sum_w_vruntime"),
 	("eevdf fields", re.compile(r"\b(cfs_rq|cfs)->avg_load\b"), r"\1->sum_weight"),
-	# dma_fence_ops lost its debug printers (6.12); __dma_fence_is_later takes the fence first (6.13)
+	# 6.12 移除 dma_fence_ops 调试打印回调；6.13 起 __dma_fence_is_later 将 fence 作为首参
 	("dma-fence", re.compile(r"^[ \t]*\.(?:fence|timeline)_value_str\s*=\s*\w+\s*,[ \t]*\n", re.M), ""),
 	("dma-fence", re.compile(r"\b__dma_fence_is_later\(\s*([^,()]+?)\s*,\s*([^,()]+?)\s*,\s*(\w+)->ops\s*\)"),
 		r"__dma_fence_is_later(\3, \1, \2)"),
@@ -186,7 +179,7 @@ DAIFMT = {"S": "C", "M": "P"}
 
 
 def insert_top_level(text, marker, code):
-	"""code placed after the last #include ahead of marker's first use that no #if encloses."""
+	"""将 code 插入到 marker 首次出现之前、且未被任何 #if 包裹的最后一条 #include 之后。"""
 	first = text.index(marker)
 	at, any_at, depth = 0, 0, 0
 	for x in re.finditer(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|endif|include)\b.*$", text, re.M):
@@ -200,7 +193,7 @@ def insert_top_level(text, marker, code):
 			any_at = x.end()
 			if depth == 0:
 				at = x.end()
-	# a header's includes are all inside its guard: after the last one before the use, then
+	# 头文件中的所有 #include 均在其 include guard 内：此时退而插在使用前的最后一条 #include 之后
 	at = at or any_at
 	return text[:at] + "\n" + code + text[at:]
 
@@ -214,10 +207,9 @@ def include_if(text, used, header):
 	return text, False
 
 
-# OnePlus' hybridswap zram keeps the zcomp of zram before 6.12, on the legacy crypto_comp API that
-# 6.18 no longer has: the same zcomp on acomp. Synchronous algorithms only (CRYPTO_ALG_ASYNC masked:
-# the scomp-backed lz4/zstd/zstdn_o): compression runs under the per-CPU stream's local lock, where
-# it must not sleep; linear buffers (the nondma source/destination).
+# 一加 HybridSwap zram 仍沿用 6.12 之前基于旧 crypto_comp API（6.18 已移除）的 zcomp：
+# 迁移至 acomp。仅限同步算法（屏蔽 CRYPTO_ALG_ASYNC，即基于 scomp 的 lz4/zstd/zstdn_o）：
+# 压缩在 per-CPU stream 的本地锁下执行，不可休眠，且使用线性缓冲区（nondma 源/目的）。
 ZCOMP_H = [("struct crypto_comp *tfm;", "struct crypto_acomp *tfm;\n\tstruct acomp_req *req;")]
 ZCOMP_C = [
 	("#include <linux/crypto.h>\n", "#include <linux/crypto.h>\n#include <crypto/acompress.h>\n"),
@@ -262,9 +254,8 @@ def fix_zcomp(path, text):
 
 
 def fix_comp_alg(path, text):
-	"""a compression algorithm registered both the legacy way (crypto_alg with cra_u.compress, gone in
-	6.18) and as scomp: the scomp one alone, its per-stream context allocators in 6.18's .streams
-	(no tfm argument: these do not use it)."""
+	"""同时以旧方式（crypto_alg 的 cra_u.compress，6.18 已移除）与 scomp 注册的压缩算法：
+	仅保留 scomp 注册，并将每流上下文分配/释放函数迁入 6.18 的 .streams（去掉未使用的 tfm 参数）。"""
 	if "struct scomp_alg" not in text or "coa_compress" not in text:
 		return text
 	for m in list(re.finditer(r"static\s+struct\s+crypto_alg\s+(\w+)\s*=\s*\{.*?\n\};\n", text, re.S)):
@@ -290,7 +281,7 @@ def fix_comp_alg(path, text):
 
 
 def balanced_args(text, start):
-	"""the arguments of the call whose '(' is at start: (list of top-level argument strings, end)."""
+	"""解析位于 start 处的 '(' 所对应调用的顶层参数：返回 (参数字符串列表, 结束下标)。"""
 	depth, args, cur, i = 0, [], [], start
 	while i < len(text):
 		c = text[i]
@@ -315,7 +306,7 @@ def balanced_args(text, start):
 
 
 def fix_assign_str(path, text):
-	"""__assign_str(dst) takes the field alone since 6.10 (the source is __string()'s)."""
+	"""6.10 起 __assign_str(dst) 仅接收目标字段名（源表达式由 __string() 提供）。"""
 	out, pos = [], 0
 	for m in re.finditer(r"\b__assign_str\s*\(", text):
 		if m.start() < pos:
@@ -332,7 +323,7 @@ def fix_assign_str(path, text):
 
 
 def const_param(text, names, pattern, repl):
-	"""in the definitions and prototypes of the named functions, pattern -> repl in the parameters."""
+	"""在指定函数名的定义与原型声明的参数列表中，执行 pattern -> repl 替换。"""
 	for name in names:
 		rx = re.compile(r"(\b%s\s*\()([^;{)]*\))" % re.escape(name))
 		text = rx.sub(lambda m: m.group(1) + re.sub(pattern, repl, m.group(2)), text)
@@ -341,11 +332,11 @@ def const_param(text, names, pattern, repl):
 
 def fix_callbacks(path, text):
 	orig = text
-	# bus_type.match takes a const struct device_driver (6.11)
+	# 6.11 起 bus_type.match 接收 const struct device_driver
 	names = set(re.findall(r"\.match\s*=\s*(\w+)\s*,", text))
 	text = const_param(text, names, r"(?<!const )\bstruct\s+device_driver\s*\*", "const struct device_driver *")
-	# snd_soc_dai_ops: set_channel_map's slot arrays and get_channel_map's dai are const (6.11): a
-	# wrapper of the new type in front of each (the functions themselves pass them on as they were)
+	# 6.11 起 snd_soc_dai_ops 中 set_channel_map 的 slot 数组与 get_channel_map 的 dai 均为 const：
+	# 在结构体前各生成一个新签名包装函数转发给原实现
 	for op, wrap in (("set_channel_map",
 			"static int k618_%(f)s(struct snd_soc_dai *dai, unsigned int tx_num, const unsigned int *tx_slot,\n"
 			"\t\tunsigned int rx_num, const unsigned int *rx_slot)\n{\n"
@@ -367,7 +358,7 @@ def fix_callbacks(path, text):
 	return text
 
 
-# devm_gpio_request() is gone (6.17): the same through gpio_request() and a devres action
+# 6.17 移除 devm_gpio_request()：改用 gpio_request() 配合 devres 清理回调实现
 DEVM_GPIO = (
 	"\n/* 6.18: devm_gpio_request() is gone (vendor_fix618.py) */\n"
 	"static void k618_devm_gpio_free(void *gpio)\n{\n\tgpio_free((unsigned long)gpio);\n}\n\n"
@@ -376,34 +367,33 @@ DEVM_GPIO = (
 	"\treturn devm_add_action_or_reset(dev, k618_devm_gpio_free, (void *)(unsigned long)gpio);\n}\n")
 
 
-# functions kernel/sched/sched.h has in 6.18 that OnePlus' 6.6 files carry their own copies of
+# 6.18 的 kernel/sched/sched.h 已自带、但一加 6.6 文件自行复制了一份的函数
 SCHED_H_FUNCS = ("css_tg", "uclamp_bucket_id")
 
 
 def fix_hrtimer_expr(path, text):
-	"""hrtimer_init(T, C, M); T.function = <any expression>; -> hrtimer_setup(T, <expr>, C, M); (the
-	reference's k618_fix618 takes only a plain name there, and falls back to the file's only hrtimer
-	callback otherwise: the touch panel's per-finger timers from a function table got a wrong one)"""
+	"""将 hrtimer_init(T, C, M); T.function = <任意表达式>; 改写为 hrtimer_setup(T, <expr>, C, M);
+	（参考仓 k618_fix618 仅支持纯标识符，否则回退为文件内唯一 hrtimer 回调：导致触控驱动从函数表取
+	每指定时器回调时被错配）。"""
 	out, pos = [], 0
 	for m in re.finditer(r"\bhrtimer_init\(\s*([^,;]+?)\s*,\s*([^,;]+?)\s*,\s*([^,;)]+?)\s*\);", text):
 		if m.start() < pos:
 			continue
 		t = m.group(1)
-		# the timer by its tokens, whitespace between them free: datarmnet-ext's generated sources
-		# break "&X.\nY" over lines, and an exact match missed them (rmnet_mem's and rmnet_shs'
-		# timers were set up with no callback: "WARNING: ... __hrtimer_setup", test-46)
+		# 按 token 匹配定时器表达式（忽略空白差异）：datarmnet-ext 生成源码常在 "&X.\nY" 处换行，
+		# 精确字符串匹配会漏掉（导致 rmnet_mem 与 rmnet_shs 定时器无回调："WARNING: ... __hrtimer_setup"，test-46）
 		tok = re.findall(r"\w+|[^\w\s]", t)
 		amp = tok[:1] == ["&"]
 		lhs = r"\s*".join(re.escape(x) for x in (tok[1:] if amp else tok)) + (r"\s*\.\s*" if amp else r"\s*->\s*")
 		a = re.compile(r"\s*" + lhs + r"function\s*=\s*([^;]+?)\s*;").match(text, m.end())
 		if not a:
-			# an array of timers set up in a loop, each one's callback assigned after by index (the
-			# charger's ufcs_timer.c): 6.18's placeholder callback for that, not NULL (a WARN each)
+			# 在循环中初始化定时器数组、之后再按下标赋回调的场景（如充电 ufcs_timer.c）：
+			# 使用 6.18 提供的占位回调而非 NULL（否则每个都会触发 WARN）
 			if re.search(r"\[\s*\w+\s*\]\s*$", t):
 				out.append(text[pos:m.start()] + "hrtimer_setup(%s, hrtimer_dummy_timeout, %s, %s);"
 					% (t, m.group(2), m.group(3)))
 				pos = m.end()
-			continue		# otherwise none right after: k618_fix618's
+			continue		# 若紧随其后无赋值则留给 k618_fix618 处理
 		out.append(text[pos:m.start()] + "hrtimer_setup(%s, %s, %s, %s);" % (t, a.group(1), m.group(2), m.group(3)))
 		pos = a.end()
 	if not out:
@@ -413,10 +403,9 @@ def fix_hrtimer_expr(path, text):
 
 
 def required_literal(pattern):
-	"""the longest identifier (5+ characters) a pattern requires: outside any group, character class
-	or escape, and not under a quantifier -- a file without it cannot match, so the rule is skipped
-	there (unanchored rules starting with a class ran at every position of every file: the
-	preparation of the vendor trees went from ~9 to ~21 min a pass)"""
+	"""提取正则必需的最长标识符字面量（>=5 字符，位于分组/字符类/转义之外且不受量词修饰）：
+	不含该字面量的文件必然无法匹配，可直接跳过以提速（否则以字符类开头的未锚定正则会对每个文件的
+	每个位置回溯，使厂商树预处理从约 9 分钟涨到约 21 分钟）。"""
 	best, depth, i, cls = "", 0, 0, False
 	while i < len(pattern):
 		c = pattern[i]
@@ -437,13 +426,13 @@ def required_literal(pattern):
 				j += 1
 			run = pattern[i:j]
 			if j < len(pattern) and pattern[j] in "?*{":
-				run = run[:-1]		# its last character is optional
+				run = run[:-1]		# 末尾字符是可选的
 			if len(run) >= 5 and len(run) > len(best):
 				best = run
 			i = j
 			continue
 		elif c == "|" and depth == 0:
-			return ""		# alternatives at the top: nothing is required
+			return ""		# 顶层存在分支选择：无必现字面量
 		i += 1
 	return best
 
@@ -451,7 +440,7 @@ def required_literal(pattern):
 RULE_LITERALS = [required_literal(rx.pattern) for _n, rx, _r in RULES]
 
 
-# Wi-Fi: the OnePlus 13's own qcacld (the OnePlus 15's has these behind LINUX_VERSION_CODE checks)
+# Wi-Fi：OnePlus 13 自带 qcacld（OnePlus 15 版本已内置 LINUX_VERSION_CODE 条件编译）
 QDF_DRAIN_OLD = ("void __qdf_frag_cache_drain(qdf_frag_cache_t *pf_cache)\n{\n\tstruct page *page;\n\n"
 	"\tif (!pf_cache->va)\n\t\treturn;\n\n\tpage  = virt_to_page(pf_cache->va);\n"
 	"\t__page_frag_cache_drain(page, pf_cache->pagecnt_bias);\n\tmemset(pf_cache, 0, sizeof(*pf_cache));\n}\n")
@@ -480,11 +469,10 @@ HDD_WIPHY_LOCK_NEW = ("#else\n"
 
 
 def fix_qcacld(path, text):
-	"""6.7+/6.13+ changes the OnePlus 13's qcacld meets: hdd_wiphy_lock/unlock(NULL, wdev) in 6.7+,
-	struct page_frag_cache lost .va (an encoded page instead: page_frag_cache_drain() does what its
-	drain did), cfg80211's set_monitor_channel takes the net_device, and tp_fix.py's get_tx_power
-	wrapper passes a link id this release's handler does not take (it predates MLO TX power: one
-	value per interface)."""
+	"""适配 OnePlus 13 qcacld 遇到的 6.7+/6.13+ 变更：6.7+ 的 hdd_wiphy_lock/unlock(NULL, wdev)、
+	struct page_frag_cache 移除 .va（改为编码页，改调 page_frag_cache_drain()）、cfg80211 的
+	set_monitor_channel 新增 net_device 参数，以及 tp_fix.py 的 get_tx_power 包装多传了本版驱动
+	不支持的 link_id（本版早于 MLO TX power，每个接口仅单一值）。"""
 	if path.endswith("/core/hdd/inc/wlan_hdd_main.h") and HDD_WIPHY_LOCK_OLD in text:
 		text = text.replace(HDD_WIPHY_LOCK_OLD, HDD_WIPHY_LOCK_NEW)
 		note(path, "hdd_wiphy_lock null wiphy")
@@ -517,7 +505,7 @@ def fix(path):
 	text = fix_comp_alg(path, text)
 	for (name, rx, repl), lit in zip(RULES, RULE_LITERALS):
 		if lit and lit not in text:
-			continue		# cannot match: the literal it requires is not there
+			continue		# 必现字面量缺失，不可能匹配
 		text2 = rx.sub(repl, text)
 		if text2 != text:
 			note(path, name)
@@ -527,10 +515,9 @@ def fix(path):
 	if text2 != text:
 		note(path, "DAI formats")
 		text = text2
-	# capacity_orig_of() (kernel/sched/sched.h: rq->cpu_capacity_orig, arch_scale_cpu_capacity() as
-	# 6.6's update_cpu_capacity() set it) is gone since 6.8: the value itself, in files where nothing
-	# else provides one (WALT's own kernel/sched/walt/walt.h has its own, from its thermal-capped
-	# capacity; include/linux/sched/walt.h has none)
+	# 6.8 起移除了 capacity_orig_of()（kernel/sched/sched.h 中原为 rq->cpu_capacity_orig，即 6.6
+	# update_cpu_capacity() 所设的 arch_scale_cpu_capacity()）：在无其它定义的文件中直接替换为后者
+	# （WALT 自带的 kernel/sched/walt/walt.h 有考虑温控上限的独立实现；include/linux/sched/walt.h 则无）
 	if "capacity_orig_of(" in text \
 			and not re.search(r'#include\s*["<][^">]*walt/walt\.h|#include\s*"walt\.h"', text) \
 			and not re.search(r"\bcapacity_orig_of\s*\(\s*int\b|define\s+capacity_orig_of\b", text):
@@ -538,34 +525,32 @@ def fix(path):
 		if text2 != text:
 			note(path, "capacity_orig_of")
 			text = text2
-	# struct fd: .file / .flags
+	# struct fd：.file 与 .flags 变更
 	for var in set(re.findall(r"\bstruct\s+fd\s+(\w+)", text)):
 		text2 = re.sub(r"\b%s\.file\b" % re.escape(var), "fd_file(%s)" % var, text)
-		# its flags are the low bits of .word (6.12): FDPUT_POS_UNLOCK set or tested there
+		# 6.12 起标志位存放在 .word 低位：改写 FDPUT_POS_UNLOCK 等读写
 		text2 = re.sub(r"\b%s\.flags(\s*(?:\|=|&=?)\s*~?\s*FDPUT_)" % re.escape(var), r"%s.word\1" % var, text2)
 		if text2 != text:
 			note(path, "struct fd")
 			text = text2
-	# android_vh_page_should_be_protected lost its u64 *data argument (6.12 ACK); OnePlus' handlers
-	# never read it
+	# 6.12 ACK 移除 android_vh_page_should_be_protected 的 u64 *data 参数；一加回调本就未使用它
 	text2 = re.sub(r"(s8\s+priority\s*,\s*)u64\s*\*\s*\w+\s*,(\s*int\s*\*\s*should_protect)", r"\1\2", text)
 	if text2 != text:
 		note(path, "page_should_be_protected hook")
 		text = text2
-	# blk_rq_map_kern() lost its request_queue argument (6.16): (q, rq, buf, len, gfp) -> (rq, ...)
+	# 6.16 移除 blk_rq_map_kern() 的 request_queue 参数：(q, rq, buf, len, gfp) -> (rq, ...)
 	text2 = re.sub(r"\bblk_rq_map_kern\(\s*[\w>.-]+\s*,(\s*[\w>.-]+\s*,[^,;()]+,[^,;()]+,[^,;()]+\))",
 		r"blk_rq_map_kern(\1", text)
 	if text2 != text:
 		note(path, "blk_rq_map_kern")
 		text = text2
-	# UTP_CMD_TYPE_DEV_MANAGE left ufshci.h (6.x: device commands are UFS_STORAGE ones); its value
+	# 6.x 从 ufshci.h 移除 UTP_CMD_TYPE_DEV_MANAGE（设备命令归入 UFS_STORAGE）：补回原常量值
 	if "UTP_CMD_TYPE_DEV_MANAGE" in text and "define UTP_CMD_TYPE_DEV_MANAGE" not in text:
 		text = re.sub(r"(\A(?:.*\n)*?#include\s*[<\"].*\n)",
 			r"\1#ifndef UTP_CMD_TYPE_DEV_MANAGE\n#define UTP_CMD_TYPE_DEV_MANAGE 0x2\t/* gone from ufshci.h (vendor_fix618.py) */\n#endif\n",
 			text, count=1)
 		note(path, "UTP_CMD_TYPE_DEV_MANAGE")
-	# cpufreq_get_policy() is gone (6.x): what it did -- a copy of the CPU's policy -- through
-	# cpufreq_cpu_get()/cpufreq_cpu_put() (game_opt)
+	# 6.x 移除 cpufreq_get_policy()：通过 cpufreq_cpu_get()/cpufreq_cpu_put() 拷贝 CPU policy（供 game_opt）
 	if re.search(r"\bcpufreq_get_policy\s*\(", text) and "k618_cpufreq_get_policy" not in text \
 			and not re.search(r"^\w[^;]*\bcpufreq_get_policy\s*\([^;]*\)\s*\{", text, re.M):
 		text = re.sub(r"\bcpufreq_get_policy\s*\(", "k618_cpufreq_get_policy(", text)
@@ -576,27 +561,27 @@ def fix(path):
 			"\tif (!p)\n\t\treturn -EINVAL;\n\tmemcpy(policy, p, sizeof(*policy));\n"
 			"\tcpufreq_cpu_put(p);\n\treturn 0;\n}\n")
 		note(path, "cpufreq_get_policy")
-	# file->f_path is const (6.13)
+	# 6.13 起 file->f_path 为 const
 	text2 = re.sub(r"(?<!const )\bstruct\s+path\s*\*\s*(\w+)\s*=\s*(&\s*\(?[^;]*->\s*f_path\s*\)?\s*;)",
 		r"const struct path *\1 = \2", text)
 	if text2 != text:
 		note(path, "const f_path")
 		text = text2
-	# wakeup sources in a header too (the fingerprint driver's wakelock.h): <linux/device.h>
+	# 头文件中也使用 wakeup_source（如指纹驱动 wakelock.h）：补充 <linux/device.h>
 	if path.endswith(".h") and re.search(r"\bwakeup_source_(?:add|remove|create|register)\s*\(", text) \
 			and "linux/device.h" not in text and "pm_wakeup.h" not in text:
 		text, did = include_if(text, r".", "linux/device.h")
 		if did:
 			note(path, "include linux/device.h")
-	# GPIO_DYNAMIC_BASE left the public headers (6.x; still 512 in gpiolib.h) and GPIOF_INIT_LOW/HIGH
-	# are gone (6.18): their old values, where a file still uses them (OnePlus' camera actuator)
+	# GPIO_DYNAMIC_BASE 移出公共头文件（6.x；gpiolib.h 中仍为 512）且 6.18 移除 GPIOF_INIT_LOW/HIGH：
+	# 在仍引用它们的文件（如一加相机马达驱动）中补回旧值
 	for name, val in (("GPIO_DYNAMIC_BASE", "512"), ("GPIOF_INIT_LOW", "(0 << 1)"), ("GPIOF_INIT_HIGH", "(1 << 1)")):
 		if re.search(r"\b%s\b" % name, text) and not re.search(r"#\s*define\s+%s\b" % name, text):
 			text = insert_top_level(text, name, "#ifndef %s\n#define %s %s\t/* gone in 6.18 (vendor_fix618.py) */\n#endif\n"
 				% (name, name, val))
 			note(path, name)
-	# try_to_free_mem_cgroup_pages() takes a swappiness pointer since 6.12 (NULL: the memcg's own); a
-	# file's own extern copy of the old prototype goes (linux/swap.h has it)
+	# 6.12 起 try_to_free_mem_cgroup_pages() 新增 swappiness 指针参数（传 NULL 表示沿用 memcg 默认）；
+	# 同时删除文件内手写的旧 extern 声明（linux/swap.h 已有）
 	if "try_to_free_mem_cgroup_pages" in text:
 		text2 = re.sub(r"^[ \t]*extern\s+unsigned\s+long\s+try_to_free_mem_cgroup_pages\s*\([^;]*\)\s*;[ \t]*\n", "",
 			text, flags=re.M)
@@ -609,7 +594,7 @@ def fix(path):
 				depth -= c == ")"
 				commas += c == "," and depth == 1
 				j += 1
-			# a call with the old four arguments (a definition or a prototype has types: skipped)
+			# 仅改写旧 4 参调用（带类型的定义或声明跳过）
 			if commas == 3 and not re.search(r"\bstruct\s+mem_cgroup\s*\*", text2[m.end():j]):
 				out.append(text2[i:j - 1] + ", NULL)")
 				i = j
@@ -617,16 +602,16 @@ def fix(path):
 		if text2 != text:
 			note(path, "try_to_free_mem_cgroup_pages")
 			text = text2
-	# bus match callbacks take a const driver (6.11): the bus's to_<x>_driver() helpers have to take
-	# one too (Qualcomm's soundwire: swr_device_match -> to_swr_driver) -- container_of drops it
+	# 6.11 起总线 match 回调接收 const driver：对应总线的 to_<x>_driver() 辅助函数也需接收 const
+	# （如高通 soundwire：swr_device_match -> to_swr_driver，container_of 会去掉 const）
 	text2 = re.sub(r"(static\s+inline\s+struct\s+\w+\s*\*\s*to_\w+_driver\s*\()\s*struct\s+device_driver\s*\*",
 		r"\1const struct device_driver *", text)
 	if text2 != text:
 		note(path, "const to_*_driver")
 		text = text2
-	# the thermal core keeps trip descriptors since 6.12: tz->trips[i] is a struct thermal_trip_desc
-	# (its .trip the trip), each with its own instance list (thermal_instances/trip_node: tz-wide
-	# thermal_instances/tz_node are gone), and __thermal_zone_get_trip() is gone (oplus_ipa_thermal)
+	# 6.12 起 thermal 核心改用 trip descriptor：tz->trips[i] 变为 struct thermal_trip_desc（.trip 为原 trip），
+	# 每个 trip 各自维护 thermal_instances/trip_node（原 tz 级 thermal_instances/tz_node 已移除），
+	# 且 __thermal_zone_get_trip() 已移除（供 oplus_ipa_thermal）
 	if re.search(r"->thermal_instances\s*,\s*tz_node|__thermal_zone_get_trip\s*\(|struct\s+thermal_trip\s*\*\s*\w+\s*=\s*&\s*\w+->trips\[", text):
 		text = re.sub(r"(struct\s+thermal_trip\s*\*\s*\w+\s*=\s*&\s*\w+->trips\[[^\];]+\])(\s*;)", r"\1.trip\2", text)
 		text = re.sub(r"\blist_for_each_entry\(\s*(\w+)\s*,\s*&\s*(\w+)->thermal_instances\s*,\s*tz_node\s*\)",
@@ -646,8 +631,8 @@ def fix(path):
 				"\tif (!tz || id < 0 || id >= tz->num_trips || !trip)\n\t\treturn -EINVAL;\n"
 				"\t*trip = tz->trips[id].trip;\n\treturn 0;\n}\n")
 		note(path, "thermal trip descriptors")
-	# init_dummy_netdev() is static since 6.13 (alloc_netdev_dummy() allocates one): IPA and Wi-Fi
-	# embed theirs (NAPI only). What alloc_netdev() + the dummy init set up, on the embedded one
+	# 6.13 起 init_dummy_netdev() 变为 static（改用 alloc_netdev_dummy() 动态分配）：IPA 与 Wi-Fi
+	# 将其内嵌于结构体中（仅用于 NAPI），此处直接对内嵌结构做同等初始化
 	if re.search(r"\binit_dummy_netdev\s*\(", text) and "k618_init_dummy_netdev" not in text \
 			and not re.search(r"^\w[^;]*\binit_dummy_netdev\s*\([^;]*\)\s*\{", text, re.M):
 		text = re.sub(r"\binit_dummy_netdev\s*\(", "k618_init_dummy_netdev(", text)
@@ -664,18 +649,18 @@ def fix(path):
 			"\tset_bit(__LINK_STATE_PRESENT, &dev->state);\n\tset_bit(__LINK_STATE_START, &dev->state);\n"
 			"\treturn 0;\n}\n#endif\n")
 		note(path, "init_dummy_netdev")
-	# struct sched_param is in linux/sched.h (6.x): a file's own copy goes (camera's request manager)
+	# 6.x 中 linux/sched.h 已定义 struct sched_param：删去文件内重复定义（如相机 request manager）
 	text2 = re.sub(r"^struct\s+sched_param\s*\{[^}]*\};[ \t]*\n", "/* 6.x: struct sched_param is linux/sched.h's (vendor_fix618.py) */\n",
 		text, flags=re.M)
 	if text2 != text:
 		note(path, "sched_param")
 		text = text2
-	# blkdev_get_by_dev()/blkdev_put() are gone (6.9+): bdev_file_open_by_dev() hands back a file,
-	# put when done -- as the kernel's own zram does. The files opened, by their bdev (hybridswap)
+	# 6.9+ 移除 blkdev_get_by_dev()/blkdev_put()：改由 bdev_file_open_by_dev() 返回 struct file，
+	# 释放时 fput（与内核 zram 一致）。按 bdev 缓存已打开的 file（供 HybridSwap）
 	if re.search(r"\bblkdev_get_by_dev\s*\(", text) and "k618_blkdev_get_by_dev" not in text:
 		text = re.sub(r"\bblkdev_get_by_dev\s*\(", "k618_blkdev_get_by_dev(", text)
 		text = re.sub(r"\bblkdev_put\s*\(", "k618_blkdev_put(", text)
-		# set_blocksize() takes the opened file (6.10+): the one this shim opened for the bdev
+		# 6.10+ set_blocksize() 接收打开的 struct file：复用本垫片为该 bdev 打开的 file
 		text = re.sub(r"\bset_blocksize\s*\(", "k618_set_blocksize(", text)
 		marker = "k618_blkdev_put(" if text.find("k618_blkdev_put(") != -1 and \
 			text.find("k618_blkdev_put(") < text.find("k618_blkdev_get_by_dev(") else "k618_blkdev_get_by_dev("
@@ -699,7 +684,7 @@ def fix(path):
 			"\t\t\treturn set_blocksize(k618_bdev_files[i], size);\n"
 			"\treturn -EINVAL;\n}\n")
 		note(path, "blkdev_get_by_dev")
-	# attribute_group.bin_attrs holds const pointers (6.15): the lists it is given become const
+	# 6.15 起 attribute_group.bin_attrs 存放 const 指针：对应数组改为 const
 	names = set(re.findall(r"\.bin_attrs\s*=\s*(\w+)\s*,", text))
 	for nm in names:
 		text2 = re.sub(r"\bstatic\s+struct\s+bin_attribute\s*\*\s*%s\s*\[\]" % re.escape(nm),
@@ -707,21 +692,19 @@ def fix(path):
 		if text2 != text:
 			note(path, "const bin_attrs")
 			text = text2
-	# alarm callbacks return void (6.18: enum alarmtimer_restart is gone). Every OnePlus/Qualcomm one
-	# returns ALARMTIMER_NORESTART -- none re-arms through its return value
+	# 6.18 起 alarm 回调返回 void（enum alarmtimer_restart 已移除）。一加/高通全部回调均返回
+	# ALARMTIMER_NORESTART，不通过返回值重新武装
 	if "enum alarmtimer_restart" in text and "ALARMTIMER_RESTART;" not in text:
 		text = re.sub(r"\benum\s+alarmtimer_restart\b", "void", text)
 		text = re.sub(r"\breturn\s+ALARMTIMER_NORESTART\s*;", "return;", text)
 		note(path, "alarm callbacks void")
-	# NR_BOUNCE is gone (6.16, no bounce buffering left): it counted 0 pages here anyway
+	# 6.16 移除 NR_BOUNCE（已无 bounce buffering）：本机统计恒为 0 页
 	text2 = re.sub(r"\b(?:global_)?zone_page_state\(\s*(?:\w+\s*,\s*)?NR_BOUNCE\s*\)", "0UL", text)
 	if text2 != text:
 		note(path, "NR_BOUNCE")
 		text = text2
-	# dma_buf_get_each() is gone (6.16): the exported iterator walks the same list, a reference held
-	# on each buffer while the callback looks at it
-	# so is android16-6.12's get_dmabuf_debugfs_data(): the same walk with the same callback
-	# (mm_osvelte's sys-dmabuf, the stability helper's lowmem watcher)
+	# 6.16 移除 dma_buf_get_each()：改用导出的迭代器遍历同一链表，回调期间持有每个 buffer 引用；
+	# android16-6.12 的 get_dmabuf_debugfs_data() 同理（供 mm_osvelte 的 sys-dmabuf 及低内存监控）
 	text2 = re.sub(r"\bget_dmabuf_debugfs_data\s*\(", "dma_buf_get_each(", text)
 	if text2 != text:
 		note(path, "get_dmabuf_debugfs_data")
@@ -748,8 +731,8 @@ def fix(path):
 		if "MODULE_IMPORT_NS" not in text or "DMA_BUF" not in text:
 			text += '\nMODULE_IMPORT_NS("DMA_BUF");\n'
 		note(path, "dma_buf_get_each")
-	# v4l2_fh_add()/v4l2_fh_del() take the file (6.18) only to set or clear its private_data: drivers
-	# that keep their own private_data (video's msm_vidc) pass a scratch one, as before
+	# 6.18 中 v4l2_fh_add()/v4l2_fh_del() 接收 file 仅用于设置或清空其 private_data：自行维护
+	# private_data 的驱动（如视频 msm_vidc）传入临时 file 即可维持原行为
 	if re.search(r"\bv4l2_fh_(?:add|del)\(\s*[^,()]+\)", text) and "k618_v4l2_fh_add" not in text:
 		text = re.sub(r"\bv4l2_fh_(add|del)\(\s*([^,()]+)\)", r"k618_v4l2_fh_\1(\2)", text)
 		marker = re.search(r"k618_v4l2_fh_(?:add|del)\(", text).group(0)
@@ -760,21 +743,20 @@ def fix(path):
 			"static inline void k618_v4l2_fh_del(struct v4l2_fh *fh)\n{\n"
 			"\tstruct file f = {};\n\n\tv4l2_fh_del(fh, &f);\n}\n")
 		note(path, "v4l2_fh_add/del")
-	# vb2_queue.num_buffers is private since 6.8: vb2_get_num_buffers()
+	# 6.8 起 vb2_queue.num_buffers 私有化：改用 vb2_get_num_buffers()
 	text2 = re.sub(r"([\w.\[\]>-]*\bvb2q)->num_buffers\b", r"vb2_get_num_buffers(\1)", text) if "num_buffers" in text else text
 	if text2 != text:
 		note(path, "vb2 num_buffers")
 		text = text2
-	# gpio_free_array() is gone (6.18): each one freed, as the OnePlus 15's camera does
+	# 6.18 移除 gpio_free_array()：循环逐个 gpio_free，与 OnePlus 15 相机驱动一致
 	text2 = re.sub(r"\bgpio_free_array\(\s*([^,()]+?)\s*,\s*([^;()]+?)\s*\);",
 		r"{ unsigned int k618_i; for (k618_i = 0; k618_i < (\2); k618_i++) gpio_free((\1)[k618_i].gpio); }",
 		text)
 	if text2 != text:
 		note(path, "gpio_free_array")
 		text = text2
-	# the sched_stat_runtime tracepoint has no vruntime since 6.8: its handlers lose that parameter
-	# (as the OnePlus 15's game_opt has them)
-	# (also registered through OnePlus' REGISTER_TRACE_VH(sched_stat_runtime, handler): schedinfo)
+	# 6.8 起 sched_stat_runtime tracepoint 移除 vruntime 参数：回调同步去掉该参数（与 OnePlus 15 game_opt 一致）
+	# （同时覆盖一加通过 REGISTER_TRACE_VH(sched_stat_runtime, handler) 注册的 schedinfo）
 	for name in set(re.findall(r"\bregister_trace_sched_stat_runtime\(\s*(\w+)", text)
 			+ re.findall(r"\bREGISTER_TRACE_VH\(\s*sched_stat_runtime\s*,\s*(\w+)", text)):
 		text2 = re.sub(r"(\b%s\s*\(\s*void\s*\*\s*\w+\s*,\s*struct\s+task_struct\s*\*\s*\w+\s*,\s*u64\s+\w+)"
@@ -782,41 +764,38 @@ def fix(path):
 		if text2 != text:
 			note(path, "sched_stat_runtime")
 			text = text2
-	# plist_node_init() without <linux/plist.h>, which 6.6's headers pulled in (OnePlus 13's
-	# sched_assist sa_common.h)
+	# 缺少 <linux/plist.h> 的 plist_node_init()（6.6 曾间接包含；如 OnePlus 13 sched_assist sa_common.h）
 	text, did = include_if(text, r"\bplist_(?:node_init|head_init|add|del)\s*\(", "linux/plist.h")
 	if did:
 		note(path, "include linux/plist.h")
-	# a driver's .remove that is __exit: modpost rejects the reference from the driver structure
-	# (a section mismatch is an error in 6.18: fpga_monitor); an ordinary function, as remove is
+	# 标为 __exit 的驱动 .remove：6.18 中 section mismatch 视为错误（如 fpga_monitor），modpost 会拒绝；
+	# 改为常规函数
 	for name in set(re.findall(r"\.remove\s*=\s*__exit_p\(\s*(\w+)\s*\)", text)):
 		text2 = re.sub(r"\.remove\s*=\s*__exit_p\(\s*%s\s*\)" % name, ".remove = %s" % name, text)
 		text2 = re.sub(r"(\b(?:static\s+)?(?:int|void)\s+)__exit\s+(%s\s*\()" % name, r"\1\2", text2)
 		if text2 != text:
 			note(path, "__exit remove")
 			text = text2
-	# device_find_child()'s match callback takes const data (device_match_t, 6.13+): the charger's
-	# dev_is_pm8550b and the like
+	# 6.13+ device_find_child() 的 match 回调接收 const data（device_match_t）：如充电驱动 dev_is_pm8550b 等
 	for name in set(re.findall(r"\bdevice_find_child\(\s*[^,()]+,\s*[^,()]+,\s*(\w+)\s*\)", text)):
 		text2 = re.sub(r"(\bint\s+%s\s*\(\s*struct\s+device\s*\*\s*\w+\s*,\s*)void\s*\*" % re.escape(name),
 			r"\1const void *", text)
 		if text2 != text:
 			note(path, "device_find_child match")
 			text = text2
-	# page->index is gone (6.16, the folio's): hybridswap stores a sector in its bio pages' index
+	# 6.16 移除 page->index（迁至 folio）：HybridSwap 在 bio 页的 index 中保存扇区号
 	text2 = re.sub(r"((?:\b\w+\s*(?:->|\.)\s*)*\bdest_pages\[\s*\w+\s*\])->index\b", r"page_folio(\1)->index", text) if "dest_pages" in text else text
 	if text2 != text:
 		note(path, "page index")
 		text = text2
-	# android_rvh_after_dequeue_task passes dequeue_task()'s result too (6.18 ACK): its handlers
-	# (OnePlus' sched_tune) take it, unused
+	# 6.18 ACK 中 android_rvh_after_dequeue_task 额外传入 dequeue_task() 返回值：回调（如一加 sched_tune）补参忽略
 	for name in set(re.findall(r"\bregister_trace_android_rvh_after_dequeue_task\(\s*(\w+)", text)):
 		text2 = re.sub(r"(\b%s\s*\(\s*void\s*\*\s*\w+\s*,\s*struct\s+rq\s*\*\s*\w+\s*,\s*struct\s+task_struct"
 			r"\s*\*\s*\w+\s*,\s*int\s+\w+)\s*\)" % re.escape(name), r"\1, bool *k618_dequeue_result)", text)
 		if text2 != text:
 			note(path, "after_dequeue_task")
 			text = text2
-	# hrtimer_clock_base.get_time is gone (6.18): the timer's clock through hrtimer_cb_get_time()
+	# 6.18 移除 hrtimer_clock_base.get_time：改用 hrtimer_cb_get_time() 获取定时器时钟
 	text2 = text
 	if "->get_time()" in text:
 		text2 = re.sub(r"(&?)\b([\w.>-]+?)\.base->get_time\(\)", lambda m: "hrtimer_cb_get_time(&%s)" % m.group(2) if not m.group(1) else m.group(0), text2)
@@ -824,34 +803,34 @@ def fix(path):
 	if text2 != text:
 		note(path, "hrtimer get_time")
 		text = text2
-	# eventfd_signal() takes no count since 6.8 (it was 1)
+	# 6.8 起 eventfd_signal() 不再接收 count 参数（原固定为 1）
 	text2 = text
 	if "eventfd_signal" in text2:
 		text2 = re.sub(r"\beventfd_signal\(\s*([^,()]+?)\s*,\s*1\s*\)", r"eventfd_signal(\1)", text2)
-		# ... and returns nothing: an assignment of its result gets what it returned, 1
+		# ……且返回值改为 void：原接收返回值的赋值改赋 1
 		text2 = re.sub(r"\b(\w+)\s*=\s*eventfd_signal\(([^;]+?)\)\s*;", r"eventfd_signal(\2);\n\t\1 = 1;\t/* op13: void since 6.8 */", text2)
-	# page_memcg() is gone: the page's folio's
+	# page_memcg() 已移除：改取对应 folio 的 memcg
 	if "page_memcg" in text2:
 		text2 = re.sub(r"\bpage_memcg\(\s*([\w>.-]+)\s*\)", r"folio_memcg(page_folio(\1))", text2)
-	# struct memory_notify has no status_change_nid (6.17+): the node of the range's first page
+	# 6.17+ struct memory_notify 移除 status_change_nid：改为取区间首页所属节点
 	if "status_change_nid" in text2:
 		text2 = re.sub(r"\b(\w+)->status_change_nid\b", r"pfn_to_nid(\1->start_pfn)", text2)
 	if text2 != text:
 		note(path, "eventfd/page_memcg/memory_notify")
 		text = text2
-	# page_mapcount() is gone (6.15): a page's folio's mapcount
+	# 6.15 移除 page_mapcount()：改取对应 folio 的 mapcount
 	text2 = re.sub(r"\bpage_mapcount\(\s*(\w+)\s*\)", r"folio_mapcount(page_folio(\1))", text)
 	if text2 != text:
 		note(path, "page_mapcount")
 		text = text2
-	# uprobe_consumer handlers take the session cookie (__u64 *data) since 6.12
+	# 6.12 起 uprobe_consumer 回调新增会话 cookie 参数（__u64 *data）
 	text2 = re.sub(r"(\(\s*struct\s+uprobe_consumer\s*\*\s*\w+\s*,\s*(?:unsigned\s+long\s+\w+\s*,\s*)?"
 		r"struct\s+pt_regs\s*\*\s*\w+)\s*\)(\s*\{)", r"\1, __u64 *data)\2", text)
 	if text2 != text:
 		note(path, "uprobe handlers")
 		text = text2
-	# kernel/irq/internals.h has irq_is_nmi() itself (6.x): a file's own copy gets its own name; and
-	# desc->kstat_irqs is a per-CPU struct irqstat (its count in .cnt) since 6.10
+	# 6.x 中 kernel/irq/internals.h 已自带 irq_is_nmi()：重命名文件自带副本；
+	# 另 6.10 起 desc->kstat_irqs 改为 per-CPU struct irqstat（计数在 .cnt 字段）
 	if re.search(r"^static\s+(?:inline\s+)?bool\s+irq_is_nmi\s*\(", text, re.M) and "internals.h" in text:
 		text = re.sub(r"\birq_is_nmi\b", "k618_irq_is_nmi", text)
 		note(path, "irq_is_nmi")
@@ -859,13 +838,13 @@ def fix(path):
 	if text2 != text:
 		note(path, "kstat_irqs")
 		text = text2
-	# nr_irqs is not exported in 6.18: irq_get_nr_irqs() (where the file has no nr_irqs of its own)
+	# 6.18 不再导出 nr_irqs：在未自行定义 nr_irqs 的文件中改用 irq_get_nr_irqs()
 	if re.search(r"\bnr_irqs\b", text) and not re.search(r"\b(?:int|unsigned|u32|u16|size_t)\s+(?:int\s+)?nr_irqs\b|->nr_irqs|\.nr_irqs", text):
 		text2 = re.sub(r"\bnr_irqs\b(?!\s*\()", "irq_get_nr_irqs()", text)
 		if text2 != text:
 			note(path, "nr_irqs")
 			text = text2
-	# kernel/sched/sched.h has css_tg() since 6.7: a file that includes it drops its own copy
+	# 6.7 起 kernel/sched/sched.h 已自带 css_tg()：包含该头文件的文件去掉自有副本
 	if "kernel/sched/sched.h" in text:
 		for fn in SCHED_H_FUNCS:
 			text2 = re.sub(r"^(?:static\s+)?(?:inline\s+)?[\w \t\*]*?\b%s\s*\([^)]*\)\s*\{(?:[^{}]|\{[^{}]*\})*\}\n" % fn,
@@ -875,14 +854,14 @@ def fix(path):
 				text = text2
 	text = fix_assign_str(path, text)
 	text = fix_hrtimer_expr(path, text)
-	# OnePlus' boot headers (oplus_project.h, oplus_midplat.h ...) use u32/int32_t with no header for them
+	# 一加 boot 头文件（oplus_project.h、oplus_midplat.h 等）使用 u32/int32_t 却未包含 types.h
 	if "/boot/include/" in path and path.endswith(".h") and "#include <linux/types.h>" not in text:
 		m = re.search(r"^#define\s+\w+_H_*\s*$", text, re.M)
 		if m:
 			text = text[:m.end()] + "\n#include <linux/types.h>" + text[m.end():]
 			note(path, "include linux/types.h")
-	# OnePlus' project info (get_eng_version, FACTORY, AGING ...) used where its header is included only
-	# under some option (Wi-Fi's cnss2/debug.h: inside IPC_LOGGING): included unconditionally too
+	# 一加项目信息（get_eng_version、FACTORY、AGING 等）被引用但头文件仅在部分宏下包含
+	# （如 Wi-Fi cnss2/debug.h 仅在 IPC_LOGGING 下包含）：改为无条件包含
 	if re.search(r"\bget_eng_version\s*\(", text) and "soc/oplus/system/oplus_project.h" in text \
 			and "/* k618: oplus_project.h */" not in text:
 		m = re.search(r"^#include\s*[<\"].*$", text, re.M)
@@ -896,28 +875,27 @@ def fix(path):
 			text = re.sub(r"\bdevm_gpio_request\s*\(", "k618_devm_gpio_request(", text)
 			if "linux/gpio.h" not in text:
 				text, _ = include_if(text, r".", "linux/gpio.h")
-			# after an include no #if encloses (fingerprint's fp_platform.c ends its includes in an
-			# #if/#else: the helper went into the branch the build does not take)
+			# 必须插在未被 #if 包裹的 #include 之后（指纹 fp_platform.c 末尾的 #include 落在未编译的 #if/#else 分支内）
 			text = insert_top_level(text, "k618_devm_gpio_request(", DEVM_GPIO)
 			note(path, "devm_gpio_request")
-		# struct thermal_zone_device is opaque outside drivers/thermal (6.x): its definition
+		# 6.x 在 drivers/thermal 之外将 struct thermal_zone_device 不透明化：显式包含其定义
 		if re.search(r"\bstruct\s+thermal_zone_device\b", text) and \
 				re.search(r"\b\w*tz\w*->(type|temperature|last_temperature|devdata|ops|tzp|mode|id|device)\b", text) and \
 				"thermal_core.h" not in text:
 			text, did = include_if(text, r".", "drivers/thermal/thermal_core.h")
 			if did:
 				note(path, "thermal_core.h")
-		# v4l2_ioctl_ops lost vidioc_g_ctrl/vidioc_s_ctrl (6.x: the control framework handles them)
+		# 6.x 移除 v4l2_ioctl_ops 的 vidioc_g_ctrl/vidioc_s_ctrl（已由控制框架接管）
 		text2 = re.sub(r"^[ \t]*\.vidioc_(?:[gs]_ctrl|queryctrl)\s*=\s*\w+\s*,[ \t]*\n", "", text, flags=re.M)
 		if text2 != text:
 			note(path, "v4l2 g/s_ctrl")
 			text = text2
 		text = fix_platform_remove(text, path)
-		# a function pointer to the snd_soc_unregister_component macro
+		# 将 snd_soc_unregister_component 宏作为函数指针使用时，替换为静态包装函数
 		if re.search(r"\bsnd_soc_unregister_component\b(?!\s*\()", text):
 			text = re.sub(r"\bsnd_soc_unregister_component\b(?!\s*\()", "k618_snd_soc_unregister_component", text)
-			# after the last #include before its first use that no #if encloses (some files include
-			# more further down; aw882xx's last one sits in a version #if that is false)
+			# 插在首次使用前且未被 #if 包裹的最后一条 #include 之后（部分文件在下方还有 include；
+			# aw882xx 的最后一条位于为假的版本 #if 内）
 			first = text.index("k618_snd_soc_unregister_component")
 			at, depth = 0, 0
 			for x in re.finditer(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|endif|include)\b.*$", text, re.M):
@@ -938,8 +916,8 @@ def fix(path):
 				(r"\bstruct\s+platform_device_id\b", "linux/mod_devicetable.h"),
 				(r"\bstruct\s+platform_(?:device|driver)\b", "linux/platform_device.h"),
 				(r"\balarmtimer_restart\b|\bstruct\s+alarm\b", "linux/alarmtimer.h"),
-				# (wakeup sources: <linux/device.h>, which includes pm_wakeup.h; that one must not be
-				# included on its own -- doing so broke audio's gpr and every module after it)
+				# （wakeup source 须包含 <linux/device.h>，由它引入 pm_wakeup.h；切勿单独包含
+				# pm_wakeup.h，否则会破坏音频 gpr 及其后所有模块编译）
 				(r"\bwakeup_source_(?:add|remove|create|register)\s*\(", "linux/device.h"),
 				(r"\bdevm_gpio_request(?:_one)?\s*\(", "linux/gpio.h")):
 			text, did = include_if(text, used, header)

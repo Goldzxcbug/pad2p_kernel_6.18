@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the actual vendor callbacks with the 6.18 sched_ext hook order."""
+"""按 6.18 sched_ext 钩子调用顺序验证真实的厂商回调逻辑。"""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 HB = 'hmbird_II/hmbird_II.c'
 core = (ROOT / 'src/common/kernel/sched/ext.c').read_text()
 disable = core[core.index('static void scx_root_disable('):core.index('static bool scx_claim_exit(')]
-# The completion hook must be after task migration, before the final state.
+# 完成通知钩子必须位于任务迁移之后、最终状态切换之前。
 pos = 0
 for item in ('trace_android_vh_scx_ops_enable_state(SCX_DISABLING);',
              'scx_task_iter_stop(&sti);', 'static_branch_disable(&__scx_enabled);',

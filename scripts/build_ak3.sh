@@ -1,19 +1,17 @@
 #!/bin/bash
-# build_ak3.sh: out/boot/AnyKernel3-pad2p.zip, boot-full.img's kernel in an AnyKernel3 zip (Shaosu's
-# method, JlANBA/op13_kernel_6.18 scripts/build_ak3.sh).
+# build_ak3.sh: 将 boot-full.img 中的内核打包为 out/boot/AnyKernel3-pad2p.zip
+# （参照 Shaosu 方案，JlANBA/op13_kernel_6.18 scripts/build_ak3.sh）。
 #
-# boot-full.img replaces the whole boot partition, its AVB footer included, and the footer's security
-# patch level is what the bootloader reports to the keystore: one fixed level cannot fit every ROM
-# (device/op13/stock/avb-boot.txt, scripts/stock_boot.sh). The zip instead takes the tablet's own boot,
-# puts this kernel in it and writes it back (AnyKernel3's split_boot / flash_boot, magiskboot repack): the
-# header and the AVB footer stay the ROM's own, so the patch level always matches the ROM, and going
-# back to the stock boot stays a plain flash. Everything the kernel needs is in the Image itself: the
-# driver layer (its initramfs) and the command line (CONFIG_CMDLINE, scripts/build_bootimg.sh). KernelSU
-# LKMs ship separately and are not installed by this zip.
+# 直接刷入 boot-full.img 会覆盖整个 boot 分区（含 AVB footer），而 bootloader 会把 footer 中的
+# 安全补丁级别上报给 keystore，固定补丁级别无法适配所有 ROM（见 device/op13/stock/avb-boot.txt）。
+# AnyKernel3 刷机包则从平板自身 boot 分区解包、替换内核并重新打包回写（split_boot / flash_boot、
+# magiskboot repack）：完整保留 ROM 原有的头部与 AVB footer，确保补丁级别始终与 ROM 一致，且回退
+# 原厂 boot 只需普通刷回。内核所需的全部内容都已内嵌在 Image 中：驱动层（内置 initramfs）与
+# 命令行（CONFIG_CMDLINE，见 scripts/build_bootimg.sh）。KernelSU LKM 独立分发，不由此包安装。
 #
-# AnyKernel3 (osm0sis, src/AnyKernel3: master's scripts) with its arm64 tools (src/AnyKernel3-arm64: the
-# arm64-tools branch; master ships 32-bit ARM ones, which a 64-bit-only CPU cannot run).
-# scripts/test_ak3.sh flashes the zip onto a fake boot partition to check it.
+# 使用 osm0sis 的 AnyKernel3（src/AnyKernel3，master 分支脚本）搭配 arm64 工具集
+# （src/AnyKernel3-arm64，arm64-tools 分支；master 默认附带 32 位 ARM 工具，纯 64 位 CPU 无法运行）。
+# 可通过 scripts/test_ak3.sh 在模拟 boot 分区上验证该刷机包。
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 B=$ROOT/out/boot
@@ -25,7 +23,7 @@ OUT=$B/AnyKernel3-pad2p.zip
 [ -f "$AK/tools/ak3-core.sh" ] && [ -f "$AK/META-INF/com/google/android/update-binary" ] \
 	|| { echo "build_ak3: $AK missing (scripts/fetch.sh)"; exit 1; }
 [ -f "$AK64/magiskboot" ] || { echo "build_ak3: $AK64 missing (scripts/fetch.sh)"; exit 1; }
-# the arm64 tools' Magisk release, from the branch's last commit ("tools: update magisk utils to vX")
+# 从 arm64-tools 分支最新提交信息（"tools: update magisk utils to vX"）提取 Magisk 工具版本
 v64=$(git -C "$AK64" log -1 --format=%s 2>/dev/null | sed -n 's/.*magisk utils to \(v[^ ]*\).*/\1/p')
 
 ST=$B/ak3-stage
@@ -42,7 +40,7 @@ cp "$AK/tools/ak3-core.sh" "$Z/tools/"
 for t in busybox magiskboot magiskpolicy fec httools_static lptools_static snapshotupdater_static; do
 	f=$AK64/$t
 	[ -f "$f" ] || { echo "build_ak3: no arm64 $t"; exit 1; }
-	# ELF, 64-bit, little-endian, e_machine 0xb7 (AArch64)
+	# 校验 ELF 头：64 位、小端序、e_machine 为 0xb7（AArch64）
 	[ "$(od -An -tx1 -N5 "$f" | tr -d ' \n')" = 7f454c4602 ] && [ "$(od -An -tx1 -j18 -N2 "$f" | tr -d ' \n')" = b700 ] \
 		|| { echo "build_ak3: $t is not an arm64 binary"; exit 1; }
 	cp "$f" "$Z/tools/$t"

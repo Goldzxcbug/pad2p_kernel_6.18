@@ -1,22 +1,18 @@
 #!/usr/bin/env python3
-"""disp_op13_fix.py <display-drivers>: the OnePlus 13's own display driver (its SM8750 release,
-Qualcomm's display techpack with OnePlus' display extension, oplus/SM8750) made to build on 6.18
-as msm_drm, with the extension in it. scripts/build_display.sh runs it on build_vendor.sh's fixed
-copy of the OnePlus 13's tree (the generic 6.6 -> 6.18 sweeps are applied there already).
+"""disp_op13_fix.py <display-drivers>：适配 OnePlus 13 自带显示驱动（SM8750 版本，高通显示 techpack
+含一加显示扩展 oplus/SM8750），使其在 6.18 上编入 msm_drm 并包含该扩展。scripts/build_display.sh 在
+build_vendor.sh 已修复的 OnePlus 13 源码副本上运行本脚本（通用 6.6 -> 6.18 扫描替换已事先完成）。
 
-1. The kernel API changes of 6.7 .. 6.13 this 6.6-era release meets, ported from Qualcomm's own
-   handling of them in the OnePlus 15's release of the same driver (its 6.12 tree): the DRM fields
-   that went away (output_poll_changed, lastclose -- now run from postclose on the last close, as
-   there --, date), the file operations' FOP_UNSIGNED_OFFSET (6.12: drm_open() refuses a device
-   without it), iommu_present() (gone in 6.13: whether a platform device sits behind an IOMMU,
-   as there), the DP MST payload helper's 6.10 arguments, of_property_for_each_u32()'s 6.11 ones,
-   vmap()'s header, and the void platform remove() the sweeps gave its definition but not its
-   prototype.
-2. OnePlus' extension in the module, as OnePlus builds it (display_modules.bzl: the sources of the
-   options targets/sun.bzl turns on; their includes, BUILD.bazel's oplus_drm_headers). Qualcomm's
-   Kbuild leaves it out; config/gki_sundispconf.h defines the options except OPLUS_FEATURE_APDMR.
+1. 适配 6.7 .. 6.13 内核 API 变更，移植自 OnePlus 15 同款驱动（6.12 源码树）中高通的处理方式：
+   已移除的 DRM 字段（output_poll_changed、lastclose——改为在最后一个 fd 的 postclose 时调用——及 date）、
+   file_operations 的 FOP_UNSIGNED_OFFSET（6.12 起缺少它会导致 drm_open() 拒绝打开设备）、iommu_present()
+   （6.13 移除，改为检测 platform 设备是否挂在 IOMMU 之后）、DP MST payload 辅助函数 6.10 参数变更、
+   of_property_for_each_u32() 6.11 参数变更、vmap() 头文件，以及通用替换已改定义但未改原型的 void platform remove()。
+2. 按一加构建方式将扩展编入模块（display_modules.bzl 中由 targets/sun.bzl 开启选项对应的源文件，
+   及其头文件目录 BUILD.bazel 的 oplus_drm_headers）。高通原版 Kbuild 不含此扩展；
+   config/gki_sundispconf.h 已定义除 OPLUS_FEATURE_APDMR 外的全部选项。
 
-Idempotent; a change whose text is missing is an error (the tree it was written for changed)."""
+具备幂等性；任何锚点缺失均报错退出（说明目标源码树已变动）。"""
 
 import os
 import re
@@ -54,7 +50,7 @@ EDITS = [
     ("msm/msm_drv.c", "static void msm_postclose(struct drm_device *dev, struct drm_file *file)\n{",
      IOMMU_DEF.lstrip("\n") + "\nstatic void msm_lastclose(struct drm_device *dev);\n\n"
      "static void msm_postclose(struct drm_device *dev, struct drm_file *file)\n{"),
-    # lastclose: gone from struct drm_driver (6.12); Qualcomm runs it on the last file's postclose
+    # lastclose：6.12 从 struct drm_driver 移除；高通改为在最后一个打开文件的 postclose 中调用
     ("msm/msm_drv.c", "\tcontext_close(ctx);\n}\n",
      "\tcontext_close(ctx);\n\n"
      "\t/* op13: drm_driver.lastclose is gone (6.12): the last close, as Qualcomm's 6.12 release */\n"
@@ -66,10 +62,10 @@ EDITS = [
     ("msm/msm_drv.c", "\t.date               = \"20130625\",\n",
      "#if (KERNEL_VERSION(6, 13, 0) > LINUX_VERSION_CODE)\n"
      "\t.date               = \"20130625\",\n#endif\n"),
-    # drm_open() refuses (-EINVAL, a WARN once) a DRM device whose file operations do not say their
-    # offsets are unsigned (6.12: FOP_UNSIGNED_OFFSET instead of the FMODE flag drm_open set itself),
-    # as Qualcomm's 6.12 release has it. Without it /dev/dri/card0 is there and no one can open it:
-    # the composer's "Failed to acquire DRMMaster instance 0", no SurfaceFlinger (test-65)
+    # 6.12 起若 DRM 设备的 file_operations 未声明偏移量无符号（FOP_UNSIGNED_OFFSET，取代此前
+    # drm_open 自行设置的 FMODE 标志），drm_open() 会返回 -EINVAL 并触发一次 WARN，此处对齐高通 6.12 写法。
+    # 缺少该标志时 /dev/dri/card0 虽存在但无法打开：composer 报 "Failed to acquire DRMMaster instance 0"，
+    # SurfaceFlinger 无法启动（test-65）
     ("msm/msm_drv.c",
      "static const struct file_operations fops = {\n\t.owner              = THIS_MODULE,\n",
      "static const struct file_operations fops = {\n\t.owner              = THIS_MODULE,\n"
@@ -78,14 +74,14 @@ EDITS = [
     # vmap()
     ("msm/msm_gem.c", "#include <linux/spinlock.h>\n",
      "#include <linux/spinlock.h>\n#include <linux/vmalloc.h>\n"),
-    # of_property_for_each_u32(): no prop/cur (6.11)
+    # of_property_for_each_u32()：6.11 移除了 prop/cur 参数
     ("msm/sde_io_util.c",
      "\tof_property_for_each_u32(pdev->dev.of_node, \"qcom,pmic-arb-address\",\n\t\t\tprop, cur, val) {",
      "\tof_property_for_each_u32(pdev->dev.of_node, \"qcom,pmic-arb-address\", val) {"),
-    # platform remove() is void (6.11): the prototype, as the sweeps made the definition
+    # platform remove() 在 6.11 改为返回 void：同步修改头文件原型，与通用替换已改的函数定义一致
     ("msm/dsi/dsi_display.h", "int dsi_display_dev_remove(struct platform_device *pdev);",
      "void dsi_display_dev_remove(struct platform_device *pdev);"),
-    # drm_dp_add_payload_part2() without the atomic state (6.10)
+    # 6.10 起 drm_dp_add_payload_part2() 移除 atomic state 参数
     ("msm/dp/dp_mst_drm.c",
      "\tint (*update_payload_part2)(struct drm_dp_mst_topology_mgr *mgr,\n"
      "\t\t\tstruct drm_atomic_state *state,\n"
@@ -101,25 +97,23 @@ EDITS = [
      "#if (KERNEL_VERSION(6, 10, 0) <= LINUX_VERSION_CODE)\n"
      "\tmst->mst_fw_cbs->update_payload_part2(&mst->mst_mgr, payload);\n#else\n"
      "\tmst->mst_fw_cbs->update_payload_part2(&mst->mst_mgr, mst_state->base.state, payload);\n#endif\n"),
-    # the kickoff delay before a frame's expected present time: with under 1 ms left the minimum
-    # (timeout_us - USEC_PER_MSEC, u64) wrapped, and usleep_range() got min > max -- 6.13+ WARNs
-    # (sleep_timeout.c:367, test-70) and the sleep's length was whatever the wrapped value made it
+    # 帧预期显示时间前的 kickoff 延时：剩余不足 1 ms 时下限（timeout_us - USEC_PER_MSEC，u64）下溢回绕，
+    # 导致 usleep_range() 收到 min > max —— 6.13+ 会触发 WARN（sleep_timeout.c:367，test-70）且睡眠时长错乱
     ("msm/sde/sde_encoder.c",
      "\tusleep_range((timeout_us - USEC_PER_MSEC), timeout_us);\n",
      "\t/* op13: no wrap with under 1 ms left (scripts/disp_op13_fix.py) */\n"
      "\tusleep_range(timeout_us > USEC_PER_MSEC ? timeout_us - USEC_PER_MSEC : 0, timeout_us);\n"),
-    # the reference's tp_fix.py adds the eDP PLLs to the Kbuild for its tree's dp_pll.c, which calls
-    # into them; the OnePlus 13's calls neither (nor does OnePlus build them: display_modules.bzl),
-    # and has no edp_pll_4nm.c ("No rule to make target")
+    # 参考仓 tp_fix.py 为其源码树的 dp_pll.c 向 Kbuild 追加了 eDP PLL；OnePlus 13 的 dp_pll.c 并不调用它们
+    # （一加 display_modules.bzl 亦不构建），且不存在 edp_pll_4nm.c（触发 "No rule to make target"）
     ("msm/Kbuild",
      "\t\t\t\tdp/dp_pll_3nm.o \\\n\t\t\t\tdp/edp_pll_4nm.o \\\n\t\t\t\tdp/edp_pll_5nm.o\n",
      "\t\t\t\tdp/dp_pll_3nm.o\n# op13: no eDP PLLs here (scripts/disp_op13_fix.py)\n"),
 ]
 
-# every call of iommu_present() on the platform bus
+# 替换所有在 platform 总线上的 iommu_present() 调用
 SWEEP = ("iommu_present(&platform_bus_type)", "k618_iommu_present()")
 
-# the options targets/sun.bzl turns on that have sources (display_modules.bzl's config_srcs)
+# targets/sun.bzl 开启且对应源文件的选项（见 display_modules.bzl 的 config_srcs）
 EXT_OPTIONS = ("OPLUS_FEATURE_DISPLAY", "OPLUS_FEATURE_DISPLAY_ADFR", "OPLUS_FEATURE_AP_UIR_DIMMING",
                "OPLUS_FEATURE_DISPLAY_ONSCREENFINGERPRINT", "OPLUS_FEATURE_TP_BASIC")
 KBUILD_MARK = "# op13: OnePlus' display extension"
