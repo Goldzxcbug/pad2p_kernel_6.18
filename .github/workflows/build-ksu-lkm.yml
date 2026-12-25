@@ -3,6 +3,18 @@ name: build-ksu-lkm
 on:
   workflow_dispatch:
     inputs:
+      gki_abi:
+        description: Match a kernel built with strict Google Android 17 GKI 6.18 ABI alignment (implies memcg_v2)
+        type: boolean
+        default: false
+      memcg_v2:
+        description: Google GKI 6.18 memcg v2 mode (CONFIG_MEMCG_V1=n, HybridSwap v2, ColorOS 16 boot-only v2 compat; experimental)
+        type: boolean
+        default: false
+      hmbird:
+        description: Match a kernel built with Fengchi Gaming Kernel / HMBird II
+        type: boolean
+        default: true
       perf:
         description: Match the target kernel performance configuration
         type: boolean
@@ -11,10 +23,10 @@ on:
         description: Match a kernel using memcomp instead of zram (requires perf)
         type: boolean
         default: false
-      hmbird:
-        description: Match a kernel built with Fengchi Gaming Kernel / HMBird II
-        type: boolean
-        default: true
+      kname:
+        description: Custom kernel release suffix (OP13_KNAME; empty = default for selected mode)
+        type: string
+        default: ''
       variant:
         description: KernelSU LKM variant to build
         type: choice
@@ -37,6 +49,9 @@ jobs:
       OP13_PERF: ${{ inputs.perf && '1' || '0' }}
       OP13_MEMCOMP: ${{ inputs.memcomp && '1' || '0' }}
       OP13_HMBIRD: ${{ inputs.hmbird && '1' || '0' }}
+      OP13_GKI_ABI: ${{ inputs.gki_abi && '1' || '0' }}
+      OP13_MEMCG_V2: ${{ (inputs.memcg_v2 || inputs.gki_abi) && '1' || '0' }}
+      OP13_KNAME: ${{ inputs.kname }}
     steps:
       - uses: actions/checkout@v4
 

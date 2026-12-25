@@ -1,0 +1,965 @@
+diff --git a/fs/namei.c b/fs/namei.c
+index f710e89..0f65d33 100644
+--- a/fs/namei.c
++++ b/fs/namei.c
+@@ -40,6 +40,7 @@
+ #include <linux/bitops.h>
+ #include <linux/init_task.h>
+ #include <linux/uaccess.h>
++#include <linux/op13_memcg_v2.h>
+ 
+ #include "internal.h"
+ #include "mount.h"
+@@ -210,6 +211,14 @@ getname_flags(const char __user *filename, int flags)
+ 			return ERR_PTR(-ENAMETOOLONG);
+ 		}
+ 	}
++#ifdef CONFIG_OP13_MEMCG_V2
++	if (unlikely(len == OP13_VENDOR_CGROUPS_LEN &&
++		     kname == (char *)result->iname &&
++		     op13_memcg_v2_should_redirect(kname))) {
++		memcpy(kname, OP13_VENDOR_CGROUPS_TARGET,
++		       sizeof(OP13_VENDOR_CGROUPS_TARGET));
++	}
++#endif
+ 	initname(result, filename);
+ 	audit_getname(result);
+ 	return result;
+diff --git a/include/linux/op13_memcg_v2.h b/include/linux/op13_memcg_v2.h
+new file mode 100644
+index 0000000..3d5a836
+--- /dev/null
++++ b/include/linux/op13_memcg_v2.h
+@@ -0,0 +1,42 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_OP13_MEMCG_V2_H
++#define _LINUX_OP13_MEMCG_V2_H
++
++#include <linux/compiler.h>
++#include <linux/jump_label.h>
++#include <linux/string.h>
++#include <linux/types.h>
++
++#define OP13_VENDOR_CGROUPS_PATH	"/vendor/etc/cgroups.json"
++#define OP13_VENDOR_CGROUPS_LEN		(sizeof(OP13_VENDOR_CGROUPS_PATH) - 1)
++#define OP13_VENDOR_CGROUPS_TARGET	"/dev/.op13_memcg_v2/vendor_cgroups.json"
++
++#ifdef CONFIG_OP13_MEMCG_V2
++
++DECLARE_STATIC_KEY_FALSE(op13_memcg_v2_redirect_key);
++
++void op13_memcg_v2_on_policy_load(void);
++
++static __always_inline bool op13_memcg_v2_should_redirect(const char *name)
++{
++	if (!static_branch_unlikely(&op13_memcg_v2_redirect_key))
++		return false;
++
++	return memcmp(name, OP13_VENDOR_CGROUPS_PATH,
++		      OP13_VENDOR_CGROUPS_LEN + 1) == 0;
++}
++
++#else /* !CONFIG_OP13_MEMCG_V2 */
++
++static inline void op13_memcg_v2_on_policy_load(void)
++{
++}
++
++static inline bool op13_memcg_v2_should_redirect(const char *name)
++{
++	return false;
++}
++
++#endif /* CONFIG_OP13_MEMCG_V2 */
++
++#endif /* _LINUX_OP13_MEMCG_V2_H */
+diff --git a/init/Kconfig b/init/Kconfig
+index 1a176d1..7b8b141 100644
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -1082,6 +1082,21 @@ config MEMCG_V1
+ 
+ 	  Say N if unsure.
+ 
++config OP13_MEMCG_V2
++	bool "OnePlus/ColorOS 16 boot-only cgroup v2 memory controller compatibility"
++	depends on MEMCG && !MEMCG_V1
++	default n
++	help
++	  Boot-image-only cgroup v2 memory controller compatibility bridge for
++	  OnePlus / ColorOS 16 ROMs originally shipped with cgroup v1 memcg.
++
++	  Redirects missing /vendor/etc/cgroups.json lookups to a kernel-staged
++	  cgroups2 config, cleans up unmounted empty /dev/memcg placeholders,
++	  sets system:system permissions on /sys/fs/cgroup memory.* interfaces,
++	  and applies HybridSwap v2 fallback defaults if userspace did not.
++
++	  Say N if unsure.
++
+ config BLK_CGROUP
+ 	bool "IO controller"
+ 	depends on BLOCK
+diff --git a/kernel/cgroup/Makefile b/kernel/cgroup/Makefile
+index ede3160..a4f960b 100644
+--- a/kernel/cgroup/Makefile
++++ b/kernel/cgroup/Makefile
+@@ -9,3 +9,4 @@ obj-$(CONFIG_CPUSETS_V1) += cpuset-v1.o
+ obj-$(CONFIG_CGROUP_MISC) += misc.o
+ obj-$(CONFIG_CGROUP_DMEM) += dmem.o
+ obj-$(CONFIG_CGROUP_DEBUG) += debug.o
++obj-$(CONFIG_OP13_MEMCG_V2) += op13_memcg_v2.o
+diff --git a/kernel/cgroup/op13_memcg_v2.c b/kernel/cgroup/op13_memcg_v2.c
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/kernel/cgroup/op13_memcg_v2.c
+@@ -0,0 +1,826 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Boot-image-only cgroup v2 memory controller compatibility bridge for
++ * OnePlus / ColorOS 16 ROMs shipped without /vendor/etc/cgroups.json and
++ * with cgroup v1 memcg init scripts.
++ */
++
++#define pr_fmt(fmt) "op13_memcg_v2: " fmt
++
++#include <linux/atomic.h>
++#include <linux/cred.h>
++#include <linux/ctype.h>
++#include <linux/dcache.h>
++#include <linux/err.h>
++#include <linux/fcntl.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/init_task.h>
++#include <linux/jiffies.h>
++#include <linux/jump_label.h>
++#include <linux/kernel.h>
++#include <linux/kobject.h>
++#include <linux/magic.h>
++#include <linux/mnt_idmapping.h>
++#include <linux/mount.h>
++#include <linux/namei.h>
++#include <linux/op13_memcg_v2.h>
++#include <linux/path.h>
++#include <linux/stat.h>
++#include <linux/string.h>
++#include <linux/sysfs.h>
++#include <linux/uidgid.h>
++#include <linux/user_namespace.h>
++#include <linux/workqueue.h>
++#include <linux/xattr.h>
++
++#define OP13_STAGE_DIR			"/dev/.op13_memcg_v2"
++#define OP13_VENDOR_CONFIGS_CTX		"u:object_r:vendor_configs_file:s0"
++#define OP13_AID_SYSTEM			1000U
++
++DEFINE_STATIC_KEY_FALSE(op13_memcg_v2_redirect_key);
++
++static const char op13_vendor_cgroups_json[] =
++	"{\n"
++	"  \"Cgroups2\": {\n"
++	"    \"Path\": \"/sys/fs/cgroup\",\n"
++	"    \"Mode\": \"0775\",\n"
++	"    \"UID\": \"system\",\n"
++	"    \"GID\": \"system\",\n"
++	"    \"Controllers\": [\n"
++	"      {\n"
++	"        \"Controller\": \"freezer\",\n"
++	"        \"Path\": \".\"\n"
++	"      },\n"
++	"      {\n"
++	"        \"Controller\": \"memory\",\n"
++	"        \"Path\": \".\",\n"
++	"        \"NeedsActivation\": true,\n"
++	"        \"MaxActivationDepth\": 2,\n"
++	"        \"Optional\": true\n"
++	"      }\n"
++	"    ]\n"
++	"  }\n"
++	"}\n";
++
++static const char *const op13_memcg_dirs[] = {
++	"/sys/fs/cgroup",
++	"/sys/fs/cgroup/system",
++	"/sys/fs/cgroup/apps",
++	"/sys/fs/cgroup/apps/inactive_apps",
++};
++
++static const char *const op13_memcg_files[] = {
++	"memory.active_app_info_list",
++	"memory.aging_anon",
++	"memory.anon_refault_snapshot_min_interval",
++	"memory.app_score",
++	"memory.app_uid",
++	"memory.area_anon_refault_threshold",
++	"memory.avail_buffers",
++	"memory.compress_ratio",
++	"memory.cpuload_threshold",
++	"memory.empty_round_check_threshold",
++	"memory.empty_round_skip_interval",
++	"memory.erm_avail_buffer",
++	"memory.flags",
++	"memory.max_skip_interval",
++	"memory.name",
++	"memory.psi",
++	"memory.stored_wm_ratio",
++	"memory.swap_stat",
++	"memory.swap_stat_array",
++	"memory.swapd_max_reclaim_size",
++	"memory.swapd_memcgs_param",
++	"memory.swapd_nap_jiffies",
++	"memory.swapd_pid",
++	"memory.swapd_single_memcg_param",
++	"memory.total_info_per_app",
++	"memory.ub_ufs2zram_ratio",
++	"memory.zram_critical_threshold",
++	"memory.zram_used_limit_mb",
++	"memory.zram_wm_ratio",
++	"memory.force_shrink_anon",
++	"memory.force_shrink_anon_percent",
++	"memory.force_shrink_file",
++	"memory.force_swapin",
++	"memory.force_swapin_percent",
++	"memory.force_swapout",
++	"memory.force_swapout_percent",
++	"memory.io_limit",
++	"memory.io_limit_size",
++	"memory.reclaim",
++	"memory.reclaim_exceed_sleep_ms",
++	"memory.swapd_bind",
++	"memory.max_reclaimin_size_mb",
++	"memory.swapd_shrink_parameter",
++	"memory.stat",
++};
++
++struct op13_kv {
++	const char *path;
++	const char *val;
++};
++
++static const struct op13_kv op13_hybridswap_defaults[] = {
++	{ "/sys/fs/cgroup/memory.swapd_memcgs_param",
++	  "3 0 99 0 0 0 100 399 60 0 0 400 499 50 0 0 " },
++	{ "/sys/fs/cgroup/memory.app_score", "400" },
++	{ "/sys/fs/cgroup/apps/memory.app_score", "300" },
++	{ "/sys/fs/cgroup/memory.name", "root" },
++	{ "/sys/fs/cgroup/apps/memory.name", "apps" },
++	{ "/sys/fs/cgroup/memory.avail_buffers", "2200 1800 2200 1536" },
++	{ "/sys/fs/cgroup/memory.swapd_max_reclaim_size", "50" },
++	{ "/sys/fs/cgroup/memory.swapd_shrink_parameter", "1000 50" },
++	{ "/sys/fs/cgroup/memory.max_skip_interval", "5000" },
++	{ "/sys/fs/cgroup/memory.reclaim_exceed_sleep_ms", "50" },
++	{ "/sys/fs/cgroup/memory.cpuload_threshold", "60" },
++	{ "/sys/fs/cgroup/memory.max_reclaimin_size_mb", "30" },
++	{ "/sys/fs/cgroup/memory.zram_wm_ratio", "80" },
++	{ "/sys/fs/cgroup/memory.empty_round_skip_interval", "512" },
++	{ "/sys/fs/cgroup/memory.empty_round_check_threshold", "20" },
++};
++
++static atomic_t op13_policy_loaded = ATOMIC_INIT(0);
++static atomic_t op13_st_redirect = ATOMIC_INIT(0);
++static atomic_t op13_st_root_mem = ATOMIC_INIT(0);
++static atomic_t op13_st_apps_mem = ATOMIC_INIT(0);
++static atomic_t op13_st_droidspaces_mem = ATOMIC_INIT(0);
++static atomic_t op13_st_hybridswap_cftypes = ATOMIC_INIT(0);
++static atomic_t op13_st_dev_memcg_cleaned = ATOMIC_INIT(0);
++static atomic_t op13_st_nandswap_fallback = ATOMIC_INIT(0);
++static atomic_t op13_st_inactive_apps = ATOMIC_INIT(0);
++static atomic_t op13_st_hybridswap_enabled = ATOMIC_INIT(0);
++static atomic_t op13_st_perms_applied = ATOMIC_INIT(0);
++
++static unsigned long op13_policy_jiffies;
++static unsigned long op13_cftypes_jiffies;
++static int op13_perms_stage;
++static bool op13_fallback_checked;
++static bool op13_hybridswap_enable_checked;
++static bool op13_inactive_warned;
++
++static bool op13_path_exists(const char *pathname)
++{
++	struct path path;
++
++	if (kern_path(pathname, LOOKUP_FOLLOW, &path))
++		return false;
++	path_put(&path);
++	return true;
++}
++
++static int op13_mkdir_one(const char *pathname, umode_t mode)
++{
++	struct path path;
++	struct dentry *dentry;
++	int err;
++
++	dentry = start_creating_path(AT_FDCWD, pathname, &path,
++				     LOOKUP_DIRECTORY);
++	if (IS_ERR(dentry)) {
++		err = PTR_ERR(dentry);
++		return err == -EEXIST ? 0 : err;
++	}
++
++	dentry = vfs_mkdir(mnt_idmap(path.mnt), d_inode(path.dentry),
++			   dentry, mode);
++	err = PTR_ERR_OR_ZERO(dentry);
++	end_creating_path(&path, dentry);
++	return err == -EEXIST ? 0 : err;
++}
++
++static int op13_rmdir_empty_non_cgroup(const char *pathname)
++{
++	struct path check;
++	struct path parent;
++	struct dentry *dentry;
++	unsigned long magic;
++	int err;
++
++	err = kern_path(pathname, 0, &check);
++	if (err)
++		return err;
++
++	magic = check.dentry->d_sb->s_magic;
++	if (!d_is_dir(check.dentry) ||
++	    magic == CGROUP_SUPER_MAGIC ||
++	    magic == CGROUP2_SUPER_MAGIC) {
++		path_put(&check);
++		return -EBUSY;
++	}
++	path_put(&check);
++
++	dentry = start_removing_path(pathname, &parent);
++	if (IS_ERR(dentry))
++		return PTR_ERR(dentry);
++
++	if (d_really_is_positive(dentry) && d_is_dir(dentry) &&
++	    dentry->d_sb->s_magic != CGROUP_SUPER_MAGIC &&
++	    dentry->d_sb->s_magic != CGROUP2_SUPER_MAGIC) {
++		err = vfs_rmdir(mnt_idmap(parent.mnt), d_inode(parent.dentry),
++				dentry);
++	} else {
++		err = -EBUSY;
++	}
++
++	end_removing_path(&parent, dentry);
++	return err;
++}
++
++static int op13_chmod_chown(const char *pathname, umode_t mode,
++			    uid_t uid, gid_t gid)
++{
++	struct path path;
++	struct mnt_idmap *idmap;
++	struct inode *inode;
++	struct iattr attr;
++	int err;
++
++	err = kern_path(pathname, LOOKUP_FOLLOW, &path);
++	if (err)
++		return err;
++
++	err = mnt_want_write(path.mnt);
++	if (err)
++		goto out_put;
++
++	idmap = mnt_idmap(path.mnt);
++	inode = d_inode(path.dentry);
++
++	memset(&attr, 0, sizeof(attr));
++	attr.ia_valid = ATTR_CTIME;
++	if (mode != (umode_t)-1) {
++		attr.ia_valid |= ATTR_MODE;
++		attr.ia_mode = (mode & S_IALLUGO) | (inode->i_mode & ~S_IALLUGO);
++	}
++	if (uid != (uid_t)-1) {
++		attr.ia_valid |= ATTR_UID;
++		attr.ia_vfsuid = make_vfsuid(idmap, i_user_ns(inode),
++					     make_kuid(&init_user_ns, uid));
++	}
++	if (gid != (gid_t)-1) {
++		attr.ia_valid |= ATTR_GID;
++		attr.ia_vfsgid = make_vfsgid(idmap, i_user_ns(inode),
++					     make_kgid(&init_user_ns, gid));
++	}
++
++	inode_lock(inode);
++	err = notify_change(idmap, path.dentry, &attr, NULL);
++	inode_unlock(inode);
++
++	mnt_drop_write(path.mnt);
++out_put:
++	path_put(&path);
++	return err;
++}
++
++static int op13_set_selinux_ctx(const char *pathname, const char *ctx)
++{
++	struct path path;
++	int err;
++
++	err = kern_path(pathname, LOOKUP_FOLLOW, &path);
++	if (err)
++		return err;
++
++	err = mnt_want_write(path.mnt);
++	if (err)
++		goto out_put;
++
++	err = vfs_setxattr(mnt_idmap(path.mnt), path.dentry,
++			   XATTR_NAME_SELINUX, ctx, strlen(ctx), 0);
++	mnt_drop_write(path.mnt);
++out_put:
++	path_put(&path);
++	return err;
++}
++
++static ssize_t op13_read_file(const char *pathname, char *buf, size_t size)
++{
++	struct file *f;
++	loff_t pos = 0;
++	ssize_t n;
++
++	if (!size)
++		return -EINVAL;
++
++	f = filp_open(pathname, O_RDONLY, 0);
++	if (IS_ERR(f))
++		return PTR_ERR(f);
++
++	n = kernel_read(f, buf, size - 1, &pos);
++	if (n >= 0)
++		buf[n] = '\0';
++	filp_close(f, NULL);
++	return n;
++}
++
++static int op13_write_file(const char *pathname, const char *data, size_t len,
++			   int flags, umode_t mode)
++{
++	struct file *f;
++	loff_t pos = 0;
++	ssize_t n;
++
++	f = filp_open(pathname, flags, mode);
++	if (IS_ERR(f))
++		return PTR_ERR(f);
++
++	n = kernel_write(f, data, len, &pos);
++	filp_close(f, NULL);
++	if (n < 0)
++		return (int)n;
++	return (size_t)n == len ? 0 : -EIO;
++}
++
++static int op13_write_cstr(const char *pathname, const char *val)
++{
++	return op13_write_file(pathname, val, strlen(val), O_WRONLY, 0);
++}
++
++static bool op13_token_present(const char *buf, const char *tok)
++{
++	size_t tok_len = strlen(tok);
++	const char *p = buf;
++
++	while (*p) {
++		const char *start;
++
++		while (*p && isspace((unsigned char)*p))
++			p++;
++		start = p;
++		while (*p && !isspace((unsigned char)*p))
++			p++;
++		if ((size_t)(p - start) == tok_len &&
++		    memcmp(start, tok, tok_len) == 0)
++			return true;
++	}
++	return false;
++}
++
++static bool op13_file_has_token(const char *pathname, const char *tok)
++{
++	char buf[256];
++	ssize_t n;
++
++	n = op13_read_file(pathname, buf, sizeof(buf));
++	if (n <= 0)
++		return false;
++	return op13_token_present(buf, tok);
++}
++
++static int op13_ensure_subtree_memory(const char *subtree_path)
++{
++	int err;
++
++	if (op13_file_has_token(subtree_path, "memory"))
++		return 0;
++
++	err = op13_write_cstr(subtree_path, "+memory\n");
++	if (err)
++		return err;
++
++	return op13_file_has_token(subtree_path, "memory") ? 0 : -EIO;
++}
++
++static void op13_apply_memcg_perms(void)
++{
++	char fullpath[160];
++	unsigned int d, f;
++
++	for (d = 0; d < ARRAY_SIZE(op13_memcg_dirs); d++) {
++		if (!op13_path_exists(op13_memcg_dirs[d]))
++			continue;
++		for (f = 0; f < ARRAY_SIZE(op13_memcg_files); f++) {
++			snprintf(fullpath, sizeof(fullpath), "%s/%s",
++				 op13_memcg_dirs[d], op13_memcg_files[f]);
++			op13_chmod_chown(fullpath, 0775,
++					 OP13_AID_SYSTEM, OP13_AID_SYSTEM);
++		}
++	}
++
++	op13_chmod_chown("/sys/fs/cgroup/apps/inactive_apps",
++			 0775, OP13_AID_SYSTEM, OP13_AID_SYSTEM);
++	op13_chmod_chown("/sys/fs/cgroup/memory.force_shrink_file",
++			 0666, OP13_AID_SYSTEM, OP13_AID_SYSTEM);
++	atomic_inc(&op13_st_perms_applied);
++}
++
++static int op13_try_enable_droidspaces_memory(void)
++{
++	int err;
++
++	if (!op13_path_exists("/sys/fs/cgroup/droidspaces"))
++		return -ENOENT;
++
++	err = op13_ensure_subtree_memory(
++		"/sys/fs/cgroup/droidspaces/cgroup.subtree_control");
++	if (!err)
++		atomic_set(&op13_st_droidspaces_mem, 1);
++	return err;
++}
++
++static void op13_try_clean_dev_memcg(void)
++{
++	if (!op13_path_exists("/dev/memcg"))
++		return;
++
++	op13_rmdir_empty_non_cgroup("/dev/memcg/apps");
++	op13_rmdir_empty_non_cgroup("/dev/memcg/system");
++	if (op13_rmdir_empty_non_cgroup("/dev/memcg") == 0) {
++		atomic_set(&op13_st_dev_memcg_cleaned, 1);
++		pr_info("removed empty non-cgroup /dev/memcg placeholder\n");
++	}
++}
++
++static bool op13_has_nonspace(const char *buf, ssize_t n)
++{
++	ssize_t i;
++
++	for (i = 0; i < n; i++) {
++		if (!isspace((unsigned char)buf[i]))
++			return true;
++	}
++	return false;
++}
++
++static bool op13_read_u64_file(const char *pathname, u64 *out)
++{
++	char buf[32];
++	ssize_t n;
++
++	n = op13_read_file(pathname, buf, sizeof(buf));
++	if (n <= 0)
++		return false;
++	return kstrtou64(strim(buf), 10, out) == 0;
++}
++
++static void op13_try_hybridswap_fallback(unsigned int elapsed_ms)
++{
++	char buf[128];
++	ssize_t n;
++	unsigned int i;
++	u64 disksize = 0;
++	int err;
++
++	if (elapsed_ms < 20000)
++		return;
++	if (!op13_path_exists("/sys/fs/cgroup/memory.swapd_memcgs_param"))
++		return;
++
++	if (!op13_fallback_checked) {
++		bool populated = false;
++
++		n = op13_read_file("/sys/fs/cgroup/memory.name",
++				   buf, sizeof(buf));
++		if (n > 0) {
++			populated = op13_has_nonspace(buf, n);
++		} else if (n < 0 && n != -EPERM) {
++			return;
++		}
++
++		op13_fallback_checked = true;
++		if (!populated) {
++			unsigned int ok = 0;
++
++			for (i = 0; i < ARRAY_SIZE(op13_hybridswap_defaults); i++) {
++				err = op13_write_cstr(op13_hybridswap_defaults[i].path,
++						      op13_hybridswap_defaults[i].val);
++				if (err)
++					pr_warn("write %s failed (%d)\n",
++						op13_hybridswap_defaults[i].path, err);
++				else
++					ok++;
++			}
++
++			if (ok > 0) {
++				atomic_set(&op13_st_nandswap_fallback, 1);
++				pr_info("applied HybridSwap v2 fallback defaults (%u/%zu)\n",
++					ok, ARRAY_SIZE(op13_hybridswap_defaults));
++			}
++		}
++	}
++
++	if (op13_hybridswap_enable_checked)
++		return;
++
++	n = op13_read_file("/sys/block/zram0/hybridswap_enable",
++			   buf, sizeof(buf));
++	if (n <= 0)
++		return;
++	if (strstr(buf, "swapd enable")) {
++		atomic_set(&op13_st_hybridswap_enabled, 1);
++		op13_hybridswap_enable_checked = true;
++		return;
++	}
++
++	if (!op13_read_u64_file("/sys/block/zram0/disksize", &disksize) ||
++	    disksize == 0)
++		return;
++
++	if (disksize > (128ULL << 20)) {
++		u64 cur_crit = 0;
++		u64 crit_mb = (disksize >> 20) - 128;
++
++		if (!op13_read_u64_file("/sys/fs/cgroup/memory.zram_critical_threshold",
++					&cur_crit) || cur_crit == 0) {
++			snprintf(buf, sizeof(buf), "%llu", crit_mb);
++			err = op13_write_cstr(
++				"/sys/fs/cgroup/memory.zram_critical_threshold",
++				buf);
++			if (err)
++				pr_warn("write zram_critical_threshold failed (%d)\n",
++					err);
++		}
++	}
++
++	{
++		const char *dev_path = NULL;
++
++		if (op13_path_exists("/dev/block/mapper/hybridswap_crypto"))
++			dev_path = "/dev/block/mapper/hybridswap_crypto";
++		else if (elapsed_ms >= 30000 &&
++			 op13_path_exists("/dev/block/by-name/hybridswap"))
++			dev_path = "/dev/block/by-name/hybridswap";
++		else if (elapsed_ms < 30000)
++			return;
++
++		n = op13_read_file("/sys/block/zram0/hybridswap_loop_device",
++				   buf, sizeof(buf));
++		if (n <= 0 || !op13_has_nonspace(buf, n)) {
++			if (!dev_path) {
++				op13_hybridswap_enable_checked = true;
++				pr_warn("no hybridswap backing device found\n");
++				return;
++			}
++			err = op13_write_cstr("/sys/block/zram0/hybridswap_loop_device",
++					      dev_path);
++			if (err) {
++				pr_warn("bind %s to hybridswap_loop_device failed (%d)\n",
++					dev_path, err);
++				op13_hybridswap_enable_checked = true;
++				return;
++			}
++		}
++
++		err = op13_write_cstr("/sys/block/zram0/hybridswap_enable", "1\n");
++		op13_hybridswap_enable_checked = true;
++		if (err) {
++			pr_warn("enable hybridswap_enable failed (%d)\n", err);
++			return;
++		}
++
++		n = op13_read_file("/sys/block/zram0/hybridswap_enable",
++				   buf, sizeof(buf));
++		if (n > 0 && strstr(buf, "swapd enable")) {
++			atomic_set(&op13_st_hybridswap_enabled, 1);
++			pr_info("enabled hybridswapd on cgroup v2 via %s\n",
++				dev_path ? dev_path : "existing backing device");
++		}
++	}
++}
++
++static void op13_memcg_v2_work_fn(struct work_struct *work);
++static DECLARE_DELAYED_WORK(op13_memcg_v2_work, op13_memcg_v2_work_fn);
++
++static void op13_memcg_v2_work_fn(struct work_struct *work)
++{
++	struct cred *kcred;
++	const struct cred *old_cred;
++	unsigned int elapsed_ms;
++	bool have_cftypes;
++	bool done;
++
++	kcred = prepare_kernel_cred(&init_task);
++	if (!kcred)
++		return;
++	old_cred = override_creds(kcred);
++
++	elapsed_ms = jiffies_to_msecs(jiffies - op13_policy_jiffies);
++
++	/* Stage 1: Activate cgroup v2 memory controller and permissions */
++	if (op13_file_has_token("/sys/fs/cgroup/cgroup.controllers", "memory")) {
++		if (op13_ensure_subtree_memory(
++			    "/sys/fs/cgroup/cgroup.subtree_control") == 0)
++			atomic_set(&op13_st_root_mem, 1);
++
++		if (op13_path_exists("/sys/fs/cgroup/apps")) {
++			int mkerr;
++
++			if (op13_ensure_subtree_memory(
++				    "/sys/fs/cgroup/apps/cgroup.subtree_control") == 0)
++				atomic_set(&op13_st_apps_mem, 1);
++			mkerr = op13_mkdir_one("/sys/fs/cgroup/apps/inactive_apps",
++					       0775);
++			if (mkerr == 0) {
++				op13_chmod_chown("/sys/fs/cgroup/apps/inactive_apps",
++						 0775, OP13_AID_SYSTEM,
++						 OP13_AID_SYSTEM);
++				atomic_set(&op13_st_inactive_apps, 1);
++			} else if (!op13_inactive_warned) {
++				op13_inactive_warned = true;
++				pr_warn("mkdir /sys/fs/cgroup/apps/inactive_apps failed (%d)\n",
++					mkerr);
++			}
++		}
++
++		have_cftypes = op13_path_exists(
++			"/sys/fs/cgroup/memory.swapd_memcgs_param");
++		if (have_cftypes) {
++			if (!atomic_xchg(&op13_st_hybridswap_cftypes, 1))
++				op13_cftypes_jiffies = jiffies;
++		}
++
++		if (atomic_read(&op13_st_root_mem) && op13_perms_stage == 0) {
++			op13_apply_memcg_perms();
++			op13_perms_stage = 1;
++		} else if (have_cftypes && op13_perms_stage < 2) {
++			op13_apply_memcg_perms();
++			op13_perms_stage = 2;
++		} else if (op13_perms_stage < 3 &&
++			   ((have_cftypes &&
++			     jiffies_to_msecs(jiffies - op13_cftypes_jiffies) >= 15000) ||
++			    elapsed_ms >= 25000)) {
++			op13_apply_memcg_perms();
++			op13_perms_stage = 3;
++		}
++	}
++
++	/* Stage 2: Clean up unmounted fake empty /dev/memcg directory */
++	op13_try_clean_dev_memcg();
++
++	/* Stage 3: Enable memory controller on /sys/fs/cgroup/droidspaces */
++	op13_try_enable_droidspaces_memory();
++
++	/* Stage 4: HybridSwap v2 fallback if userspace skipped v2 init */
++	op13_try_hybridswap_fallback(elapsed_ms);
++
++	done = atomic_read(&op13_st_root_mem) &&
++	       atomic_read(&op13_st_apps_mem) &&
++	       atomic_read(&op13_st_inactive_apps) &&
++	       op13_perms_stage >= 3 &&
++	       (!atomic_read(&op13_st_hybridswap_cftypes) ||
++		(op13_fallback_checked && op13_hybridswap_enable_checked));
++
++	revert_creds(old_cred);
++	put_cred(kcred);
++
++	if (!done && elapsed_ms < 60000) {
++		unsigned int delay_ms = elapsed_ms < 15000 ? 1000 : 2000;
++
++		schedule_delayed_work(&op13_memcg_v2_work,
++				      msecs_to_jiffies(delay_ms));
++	}
++}
++
++void op13_memcg_v2_on_policy_load(void)
++{
++	struct cred *kcred;
++	const struct cred *old_cred;
++	bool arm_redirect = false;
++	int err;
++
++	if (atomic_cmpxchg(&op13_policy_loaded, 0, 1) != 0)
++		return;
++
++	op13_policy_jiffies = jiffies;
++
++	kcred = prepare_kernel_cred(&init_task);
++	if (!kcred) {
++		pr_warn("failed to prepare kernel cred on policy load\n");
++		goto schedule;
++	}
++	old_cred = override_creds(kcred);
++
++	if (op13_path_exists(OP13_VENDOR_CGROUPS_PATH)) {
++		pr_info("native %s present, skipping redirect\n",
++			OP13_VENDOR_CGROUPS_PATH);
++		goto out_creds;
++	}
++
++	err = op13_mkdir_one(OP13_STAGE_DIR, 0755);
++	if (err) {
++		pr_warn("mkdir %s failed (%d)\n", OP13_STAGE_DIR, err);
++		goto out_creds;
++	}
++	op13_chmod_chown(OP13_STAGE_DIR, 0755, 0, 0);
++
++	err = op13_write_file(OP13_VENDOR_CGROUPS_TARGET,
++			      op13_vendor_cgroups_json,
++			      sizeof(op13_vendor_cgroups_json) - 1,
++			      O_WRONLY | O_CREAT | O_TRUNC, 0644);
++	if (err) {
++		pr_warn("write %s failed (%d)\n",
++			OP13_VENDOR_CGROUPS_TARGET, err);
++		goto out_creds;
++	}
++	op13_chmod_chown(OP13_VENDOR_CGROUPS_TARGET, 0644, 0, 0);
++
++	err = op13_set_selinux_ctx(OP13_VENDOR_CGROUPS_TARGET,
++				   OP13_VENDOR_CONFIGS_CTX);
++	if (err)
++		pr_warn("setxattr %s on %s failed (%d), continuing\n",
++			OP13_VENDOR_CONFIGS_CTX, OP13_VENDOR_CGROUPS_TARGET,
++			err);
++
++	arm_redirect = true;
++
++out_creds:
++	revert_creds(old_cred);
++	put_cred(kcred);
++
++	if (arm_redirect) {
++		static_branch_enable(&op13_memcg_v2_redirect_key);
++		atomic_set(&op13_st_redirect, 1);
++		pr_info("armed %s -> %s redirect\n",
++			OP13_VENDOR_CGROUPS_PATH, OP13_VENDOR_CGROUPS_TARGET);
++	}
++schedule:
++	schedule_delayed_work(&op13_memcg_v2_work, msecs_to_jiffies(500));
++}
++
++static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *attr,
++			   char *buf)
++{
++	return sysfs_emit(buf,
++			  "cgroups_json_redirect=%d\n"
++			  "root_memory_active=%d\n"
++			  "apps_memory_active=%d\n"
++			  "inactive_apps_ready=%d\n"
++			  "droidspaces_memory_active=%d\n"
++			  "hybridswap_cftypes=%d\n"
++			  "hybridswap_enabled=%d\n"
++			  "dev_memcg_cleaned=%d\n"
++			  "nandswap_fallback=%d\n"
++			  "perms_applied=%d\n",
++			  atomic_read(&op13_st_redirect),
++			  atomic_read(&op13_st_root_mem),
++			  atomic_read(&op13_st_apps_mem),
++			  atomic_read(&op13_st_inactive_apps),
++			  atomic_read(&op13_st_droidspaces_mem),
++			  atomic_read(&op13_st_hybridswap_cftypes),
++			  atomic_read(&op13_st_hybridswap_enabled),
++			  atomic_read(&op13_st_dev_memcg_cleaned),
++			  atomic_read(&op13_st_nandswap_fallback),
++			  atomic_read(&op13_st_perms_applied));
++}
++
++static ssize_t enable_droidspaces_memory_store(struct kobject *kobj,
++					       struct kobj_attribute *attr,
++					       const char *buf, size_t count)
++{
++	struct cred *kcred;
++	const struct cred *old_cred;
++	int err;
++
++	kcred = prepare_kernel_cred(&init_task);
++	if (!kcred)
++		return -ENOMEM;
++	old_cred = override_creds(kcred);
++
++	if (op13_ensure_subtree_memory(
++		    "/sys/fs/cgroup/cgroup.subtree_control") == 0)
++		atomic_set(&op13_st_root_mem, 1);
++
++	err = op13_try_enable_droidspaces_memory();
++
++	revert_creds(old_cred);
++	put_cred(kcred);
++	return err ? err : (ssize_t)count;
++}
++
++static struct kobj_attribute op13_status_attr = __ATTR_RO(status);
++static struct kobj_attribute op13_enable_ds_attr =
++	__ATTR_WO(enable_droidspaces_memory);
++
++static struct attribute *op13_memcg_v2_attrs[] = {
++	&op13_status_attr.attr,
++	&op13_enable_ds_attr.attr,
++	NULL,
++};
++
++static const struct attribute_group op13_memcg_v2_attr_group = {
++	.attrs = op13_memcg_v2_attrs,
++};
++
++static struct kobject *op13_memcg_v2_kobj;
++
++static int __init op13_memcg_v2_sysfs_init(void)
++{
++	int err;
++
++	op13_memcg_v2_kobj = kobject_create_and_add("op13_memcg_v2",
++						    kernel_kobj);
++	if (!op13_memcg_v2_kobj)
++		return -ENOMEM;
++
++	err = sysfs_create_group(op13_memcg_v2_kobj, &op13_memcg_v2_attr_group);
++	if (err) {
++		kobject_put(op13_memcg_v2_kobj);
++		op13_memcg_v2_kobj = NULL;
++		return err;
++	}
++	return 0;
++}
++late_initcall(op13_memcg_v2_sysfs_init);
+diff --git a/security/selinux/selinuxfs.c b/security/selinux/selinuxfs.c
+index c8c8084..ce6d02f 100644
+--- a/security/selinux/selinuxfs.c
++++ b/security/selinux/selinuxfs.c
+@@ -32,6 +32,7 @@
+ #include <linux/uaccess.h>
+ #include <linux/kobject.h>
+ #include <linux/ctype.h>
++#include <linux/op13_memcg_v2.h>
+ 
+ /* selinuxfs pseudo filesystem for exporting the security policy API.
+    Based on the proc code and the fs/nfsd/nfsctl.c code. */
+@@ -602,6 +603,10 @@ static ssize_t sel_write_load(struct file *file, const char __user *buf,
+ 
+ out_unlock:
+ 	mutex_unlock(&selinux_state.policy_mutex);
++#ifdef CONFIG_OP13_MEMCG_V2
++	if (length > 0)
++		op13_memcg_v2_on_policy_load();
++#endif
+ out:
+ 	vfree(data);
+ 	return length;

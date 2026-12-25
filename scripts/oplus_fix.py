@@ -1513,6 +1513,156 @@ HMBIRD_EDITS = [
      "\t/* valid CFS priority is MAX_RT_PRIO..MAX_PRIO-1 */\n"),
 ]
 
+# HybridSwap cgroup v2 migration (OP13_MEMCG_V2=1, CONFIG_MEMCG_V1=n):
+# - Register HybridSwap and swapd/ezreclaimd memory.* cftypes on the v2 default hierarchy
+#   (cgroup_add_dfl_cftypes) and remove them cleanly on init failure / module exit.
+# - Lazily allocate memcg_hybs_t on pre-existing v2 memcgs (root_mem_cgroup, /sys/fs/cgroup/apps)
+#   in ub_ufs2zram_ratio and swapd_single_memcg_param writers, guard concurrent lazy allocation in
+#   hybridswap_cache_alloc, and avoid NULL dereference when logging force_shrink_batch.
+# Matches both mods8750 (OnePlus 13) and mods8850 (OnePlus 15 fallback) trees.
+_SWAPD_SINGLE_MEMCG_PARAM_OLD = (
+    "\tmemcg_hybs_t *hybs = MEMCGRP_ITEM_DATA(memcg);\n\n"
+    "\tif (!hybs)\n"
+    "\t\treturn -EINVAL;\n\n"
+    "\tbuf = strstrip(buf);\n\n"
+    "\tif (sscanf(buf, \"%u %u %u\", &ub_mem2zram_ratio, &ub_zram2ufs_ratio,\n"
+    "\t\t\t\t&refault_threshold) != 3)\n"
+    "\t\treturn -EINVAL;\n\n"
+    "\tif (ub_mem2zram_ratio > MAX_RATIO || ub_zram2ufs_ratio > MAX_RATIO)\n"
+    "\t\treturn -EINVAL;\n"
+)
+_SWAPD_SINGLE_MEMCG_PARAM_NEW = (
+    "\tmemcg_hybs_t *hybs = MEMCGRP_ITEM_DATA(memcg);\n\n"
+    "\tbuf = strstrip(buf);\n\n"
+    "\tif (sscanf(buf, \"%u %u %u\", &ub_mem2zram_ratio, &ub_zram2ufs_ratio,\n"
+    "\t\t\t\t&refault_threshold) != 3)\n"
+    "\t\treturn -EINVAL;\n\n"
+    "\tif (ub_mem2zram_ratio > MAX_RATIO || ub_zram2ufs_ratio > MAX_RATIO)\n"
+    "\t\treturn -EINVAL;\n\n"
+    "\t/* op13: OP13_MEMCG_V2=1 (scripts/oplus_fix.py): pre-existing v2 memcg lazy alloc */\n"
+    "\tif (unlikely(!hybs)) {\n"
+    "\t\thybs = hybridswap_cache_alloc(memcg, false, false);\n"
+    "\t\tif (!hybs)\n"
+    "\t\t\treturn -EINVAL;\n"
+    "\t}\n"
+)
+
+MEMCG_V2_EDITS = [
+    ("hybridswap/hybridmain.c",
+     "\tret = cgroup_add_legacy_cftypes(&memory_cgrp_subsys,\n"
+     "\t\t\tmem_cgroup_hybridswap_legacy_files);\n",
+     "\t/* op13: OP13_MEMCG_V2=1 (scripts/oplus_fix.py) */\n"
+     "\tret = cgroup_add_dfl_cftypes(&memory_cgrp_subsys,\n"
+     "\t\t\tmem_cgroup_hybridswap_legacy_files);\n"),
+    ("hybridswap/hybridmain.c",
+     "\tret = cgroup_add_legacy_cftypes(&memory_cgrp_subsys,\n"
+     "\t\t\thybridswapd_ops->memcg_legacy_files);\n",
+     "\t/* op13: OP13_MEMCG_V2=1 (scripts/oplus_fix.py) */\n"
+     "\tret = cgroup_add_dfl_cftypes(&memory_cgrp_subsys,\n"
+     "\t\t\thybridswapd_ops->memcg_legacy_files);\n"),
+    ("hybridswap/hybridmain.c",
+     "fail_out:\n"
+     "#ifdef CONFIG_HYBRIDSWAP_SWAPD\n"
+     "\thybridswapd_ops->pre_deinit();\n"
+     "\tkfree(hybridswapd_ops);\n"
+     "#endif\n"
+     "error_out:\n"
+     "\tif (hybridswap_cache) {\n"
+     "\t\tkmem_cache_destroy(hybridswap_cache);\n"
+     "\t\thybridswap_cache = NULL;\n"
+     "\t}\n"
+     "\treturn ret;\n"
+     "}\n\n"
+     "void __exit hybridswap_exit(void)\n"
+     "{\n"
+     "\tunregister_all_hook();\n\n"
+     "#ifdef CONFIG_HYBRIDSWAP_SWAPD\n"
+     "\thybridswapd_ops->pre_deinit();\n"
+     "#endif\n\n"
+     "\tif (hybridswap_cache) {\n"
+     "\t\tkmem_cache_destroy(hybridswap_cache);\n"
+     "\t\thybridswap_cache = NULL;\n"
+     "\t}\n"
+     "}\n",
+     "fail_out:\n"
+     "#ifdef CONFIG_HYBRIDSWAP_SWAPD\n"
+     "\t/* op13: OP13_MEMCG_V2=1 (scripts/oplus_fix.py) */\n"
+     "\tcgroup_rm_cftypes(hybridswapd_ops->memcg_legacy_files);\n"
+     "\thybridswapd_ops->pre_deinit();\n"
+     "\tkfree(hybridswapd_ops);\n"
+     "#endif\n"
+     "error_out:\n"
+     "\tcgroup_rm_cftypes(mem_cgroup_hybridswap_legacy_files);\n"
+     "\tif (hybridswap_cache) {\n"
+     "\t\tkmem_cache_destroy(hybridswap_cache);\n"
+     "\t\thybridswap_cache = NULL;\n"
+     "\t}\n"
+     "\treturn ret;\n"
+     "}\n\n"
+     "void __exit hybridswap_exit(void)\n"
+     "{\n"
+     "\tunregister_all_hook();\n\n"
+     "#ifdef CONFIG_HYBRIDSWAP_SWAPD\n"
+     "\t/* op13: OP13_MEMCG_V2=1 (scripts/oplus_fix.py) */\n"
+     "\tif (hybridswapd_ops) {\n"
+     "\t\tcgroup_rm_cftypes(hybridswapd_ops->memcg_legacy_files);\n"
+     "\t\thybridswapd_ops->pre_deinit();\n"
+     "\t}\n"
+     "#endif\n"
+     "\tcgroup_rm_cftypes(mem_cgroup_hybridswap_legacy_files);\n\n"
+     "\tif (hybridswap_cache) {\n"
+     "\t\tkmem_cache_destroy(hybridswap_cache);\n"
+     "\t\thybridswap_cache = NULL;\n"
+     "\t}\n"
+     "}\n"),
+    ("hybridswap/hybridmain.c",
+     "\tif (memcg->android_oem_data1[0])\n"
+     "\t\tBUG();\n\n"
+     "\tif (atomic)\n",
+     "\t/* op13: OP13_MEMCG_V2=1 (scripts/oplus_fix.py): safe under concurrent lazy alloc */\n"
+     "\tif (memcg->android_oem_data1[0])\n"
+     "\t\treturn (memcg_hybs_t *)memcg->android_oem_data1[0];\n\n"
+     "\tif (atomic)\n"),
+    ("hybridswap/hybridmain.c",
+     "\tlog_warn(\"%s try to reclaim %lu pages and reclaim %lu pages option: %d\\n\",\n"
+     "\t\t MEMCGRP_ITEM(memcg, name), nr_need_reclaim, *nr_reclaimed, reclaim_options);\n",
+     "\t/* op13: OP13_MEMCG_V2=1 (scripts/oplus_fix.py): pre-existing v2 memcg may lack hybs */\n"
+     "\tlog_warn(\"%s try to reclaim %lu pages and reclaim %lu pages option: %d\\n\",\n"
+     "\t\t MEMCGRP_ITEM_DATA(memcg) ? MEMCGRP_ITEM(memcg, name) : \"null\",\n"
+     "\t\t nr_need_reclaim, *nr_reclaimed, reclaim_options);\n"),
+    ("hybridswap/hybridmain.c",
+     "static int mem_cgroup_ub_ufs2zram_ratio_write(struct cgroup_subsys_state *css,\n"
+     "\t\tstruct cftype *cft, s64 val)\n"
+     "{\n"
+     "\tstruct mem_cgroup *memcg = mem_cgroup_from_css(css);\n\n"
+     "\tif (!MEMCGRP_ITEM_DATA(memcg))\n"
+     "\t\treturn -EPERM;\n\n"
+     "\tif (val > MAX_RATIO || val < MIN_RATIO)\n"
+     "\t\treturn -EINVAL;\n\n"
+     "\tatomic64_set(&MEMCGRP_ITEM(memcg, ub_ufs2zram_ratio), val);\n\n"
+     "\treturn 0;\n"
+     "}\n",
+     "static int mem_cgroup_ub_ufs2zram_ratio_write(struct cgroup_subsys_state *css,\n"
+     "\t\tstruct cftype *cft, s64 val)\n"
+     "{\n"
+     "\tstruct mem_cgroup *memcg = mem_cgroup_from_css(css);\n"
+     "\tmemcg_hybs_t *hybs = MEMCGRP_ITEM_DATA(memcg);\n\n"
+     "\tif (val > MAX_RATIO || val < MIN_RATIO)\n"
+     "\t\treturn -EINVAL;\n\n"
+     "\t/* op13: OP13_MEMCG_V2=1 (scripts/oplus_fix.py): pre-existing v2 memcg lazy alloc */\n"
+     "\tif (unlikely(!hybs)) {\n"
+     "\t\thybs = hybridswap_cache_alloc(memcg, false, false);\n"
+     "\t\tif (!hybs)\n"
+     "\t\t\treturn -EINVAL;\n"
+     "\t}\n\n"
+     "\tatomic64_set(&hybs->ub_ufs2zram_ratio, val);\n\n"
+     "\treturn 0;\n"
+     "}\n"),
+    ("hybridswap/hybridswapd.c", _SWAPD_SINGLE_MEMCG_PARAM_OLD, _SWAPD_SINGLE_MEMCG_PARAM_NEW),
+    ("hybridswap/ezreclaimd.c", _SWAPD_SINGLE_MEMCG_PARAM_OLD, _SWAPD_SINGLE_MEMCG_PARAM_NEW),
+    ("hybridswap/hybrid_compat.h", _SWAPD_SINGLE_MEMCG_PARAM_OLD, _SWAPD_SINGLE_MEMCG_PARAM_NEW),
+]
+
 
 # Every source: the top-level /proc directories OnePlus' modules share (/proc/oplus_mem, and
 # /proc/task_info under the names task_sched, task_cpustats and task_load give it) through the
@@ -1550,6 +1700,8 @@ def main(argv):
     edits = list(EDITS)
     if os.environ.get("OP13_HMBIRD", "1") == "1":
         edits.extend(HMBIRD_EDITS)
+    if os.environ.get("OP13_MEMCG_V2", os.environ.get("OP13_GKI_ABI", "0")) == "1":
+        edits.extend(MEMCG_V2_EDITS)
     n = sweep(argv[1])
     for dp, _dn, fns in os.walk(argv[1]):
         for edit in edits:

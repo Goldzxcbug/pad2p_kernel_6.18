@@ -42,7 +42,7 @@ The kernel uses WALT's wakeup hook. No display server, app name or companion dae
 
 **Fair wakeup preemption** follows the vendor decision first. When the vendor leaves the decision open, an interactive wakeup can request an extra reschedule. By default, the kernel skips this request if the running task has higher effective priority or if the threads belong to the same process and have equal effective priority. This leaves normal fair preemption available. A parallel worker can have the same short sleep and run pattern as a renderer.
 
-**Memory reclaim** uses active container wakeups in mode 1. An interactive thread that spent at least 1/32 of its recent 16 ms burst window executing or waited at least 1 ms for CPU time—or a sustained compute thread—can mark its memory group for 800 ms. The task's memory group must be exactly `/droidspaces/<container>` and match its cgroup v2 container name. This supports the tablet's separate v1 memory hierarchy. The kernel keeps 64 slots keyed by memory group ID. A collision discards the old hint.
+**Memory reclaim** uses active container wakeups in mode 1. An interactive thread that spent at least 1/32 of its recent 16 ms burst window executing or waited at least 1 ms for CPU time—or a sustained compute thread—can mark its memory group for 800 ms. The task's memory group must match its container under either the v1 memory hierarchy (`/dev/memcg/droidspaces/<container>`) or the unified cgroup v2 hierarchy (`/sys/fs/cgroup/droidspaces/<container>`, including delegated sub-cgroups). The kernel keeps 64 slots keyed by memory group ID. A collision discards the old hint.
 
 During this window, global kswapd scans using MGLRU cap the group's local swappiness at `ds_sched_mem_swappiness` (default 80) after vendor tuning. The vendor setting on the test tablet was 160. Lower values stay intact. Both anonymous and file pages remain eligible. Scans below priority 6, direct reclaim, explicit group reclaim and proactive requests keep the original balance. The guard leaves system and cgroup settings unchanged. It can increase file cache misses and only affects future reclaim.
 
@@ -81,7 +81,7 @@ The controls live under `/proc/sys/kernel/ds_sched_*`.
 
 Keep `mode=1` and `pressure=0` to compare `preempt_guard=0` against the default of 1. Then hold the guard fixed and compare pressure modes separately. Use the same route, render distance and refresh rate. Record in-game frame times as the display can repeat frames. Separate wakeup-to-run delay from runnable time after a context switch when inspecting scheduler traces.
 
-For a memory comparison run `python3 tools/pad2p_check.py --container Ubuntu26 --duration 90 --interval 1 --label world` with `mem_guard=0` and again with `mem_guard=1`. Use comparable starting RSS, swap usage and host memory pressure. Check `ds_sched_mem_hits_delta` on the enabled run. If it is zero the guard was never applied. Compare anonymous and file refaults, major faults, host swap traffic and memory PSI alongside frame times. The hit counter covers all containers. The optional `--container` flag selects a single v1 memory group for RSS, swap usage, limit failures and fault data. Host swap counters count pages, while group RSS and swap usage are in bytes.
+For a memory comparison run `python3 tools/pad2p_check.py --container Ubuntu26 --duration 90 --interval 1 --label world` with `mem_guard=0` and again with `mem_guard=1`. Use comparable starting RSS, swap usage and host memory pressure. Check `ds_sched_mem_hits_delta` on the enabled run. If it is zero the guard was never applied. Compare anonymous and file refaults, major faults, host swap traffic and memory PSI alongside frame times. The hit counter covers all containers. The optional `--container` flag selects a single container memory group—v1 `/dev/memcg/droidspaces/<container>` or v2 `/sys/fs/cgroup/droidspaces/<container>` (including delegated sub-cgroups)—for RSS, swap usage, limit failures and fault data. Host swap counters count pages, while group RSS and swap usage are in bytes.
 
 Run `python3 tools/test_ds_sched.py` for host policy tests. On a rooted tablet, `python3 tools/pad2p_check.py --duration 90 --interval 1 --label desktop` records activity during a workload. Compare repeated runs in modes 0 and 1 with the same workload, power source and display settings. Try a terminal session, a desktop workload and a parallel build separately. The sample interval is too coarse to measure individual interactive windows.
 
@@ -124,18 +124,20 @@ The tablet's stock device tree (in `vendor_boot`) stays in use, so every driver 
 
 ### Performance and memory
 
-Both workflows enable performance tuning by default, including on pushes to main. The tablet keeps kCFI and modular Rust Binder. [The performance configuration](perf/gki.conf) enables module BTF for HMBird II and disables DAMON. The [20 backports](perf/backports) cover page management, filesystem operations, pipe wakeups, networking and block I/O.
+Both workflows are triggered manually (`workflow_dispatch`) with selectable build options (`gki_abi`, `memcg_v2`, `hmbird`, `perf`, `memcomp`, `kname`, `ksu_lkm`/`variant`, `logger`) and enable performance tuning by default. The tablet keeps kCFI and modular Rust Binder. [The performance configuration](perf/gki.conf) enables module BTF for HMBird II and disables DAMON. The [20 backports](perf/backports) cover page management, filesystem operations, pipe wakeups, networking and block I/O.
 
 The test-97 SLUB patch extends per-CPU sheaves to eligible kmalloc and general caches for objects up to 2 KiB. The tablet keeps SLAB freelist hardening and randomization. KASAN and KFENCE remain compiled in with KASAN disabled at boot and the KFENCE sampling interval set to zero.
 
 | Workflow options | Local environment | Build configuration |
 |---|---|---|
-| Default | `OP13_PERF=1 OP13_MEMCOMP=0 OP13_HMBIRD=1` | OnePlus hybridswap, zram and HMBird II |
+| Default | `OP13_PERF=1 OP13_MEMCOMP=0 OP13_HMBIRD=1 OP13_MEMCG_V2=0 OP13_GKI_ABI=0` | OnePlus hybridswap, zram, HMBird II and stable memcg v1 (`CONFIG_MEMCG_V1=y`) |
+| Enable `memcg_v2` | `OP13_MEMCG_V2=1` | Experimental Google GKI 6.18 memcg v2 (`CONFIG_MEMCG_V1=n`, HybridSwap v2, ColorOS 16 boot-only v2 compatibility) |
+| Enable `gki_abi` | `OP13_GKI_ABI=1` | Strict Google `android17-6.18-kg6` ABI alignment (`-android17-6-Gold_bug`, full GKI hardening/preemption, `memcg v2`, Droidspaces `SYSVIPC` in `task_struct` KABI slots, ABI-safe perf opts) so official prebuilt KernelSU/KowSU `.ko` modules load directly |
 | Enable `perf` and `memcomp` | `OP13_PERF=1 OP13_MEMCOMP=1 OP13_HMBIRD=1` | Experimental [memcomp](perf/memcomp) with LZ4, without zram |
 | Disable `hmbird` | `OP13_HMBIRD=0` | Pure WALT kernel without `CONFIG_SCHED_CLASS_EXT`, HMBird II patches/SELinux rules or `oplus_bsp_sched_ext.ko` |
 | Disable `perf` and `memcomp` | `OP13_PERF=0 OP13_MEMCOMP=0` | Untuned kernel with zram |
 
-Set these variables with `export` before building locally. Start with a clean ACK checkout when switching profiles or `OP13_HMBIRD` because the kernel patches change source files. Match the options (including `hmbird`) in the standalone LKM workflow to your boot image.
+Set these variables with `export` before building locally. Start with a clean ACK checkout (`src/common`) when switching profiles, `OP13_HMBIRD`, `OP13_MEMCG_V2` or `OP13_GKI_ABI` because the kernel patches change source files. Match the options (including `hmbird`, `memcg_v2` and `gki_abi`) in the standalone LKM workflow to your boot image; with `OP13_GKI_ABI=1`, official prebuilt `android17-6.18-kg6` KernelSU/KowSU `.ko` modules can also be used directly without rebuilding LKM.
 
 ### Upstream port history
 

@@ -28,6 +28,28 @@ echo "performance tuning: $([ "$PERF" = 1 ] && echo "on (OP13_PERF=1)" || echo "
 # are built into the kernel or modules.
 HMBIRD=${OP13_HMBIRD:-1}
 echo "hmbird: $([ "$HMBIRD" = 1 ] && echo "on (OP13_HMBIRD=1)" || echo "off (OP13_HMBIRD=0)")"
+# Strict Google Android 17 GKI 6.18 ABI alignment (OP13_GKI_ABI=1; default 0):
+# aligns KMI/hardening/preemption/memcg with android17-6.18-kg6 so official prebuilt KSU LKMs
+# load directly. Defaults OP13_MEMCG_V2 to 1 and requires OP13_MEMCG_V2=1 and OP13_HMBIRD=1.
+GKI_ABI=${OP13_GKI_ABI:-0}
+# Experimental GKI 6.18 cgroup v2 memory controller mode (OP13_MEMCG_V2=1; default 0 = v1):
+# boot-image-only /vendor/etc/cgroups.json redirect, /sys/fs/cgroup memory.* setup, HybridSwap v2
+# fallback, and SELinux cgroup -> cgroup_v2 policydb rule mirroring.
+if [ "$GKI_ABI" = 1 ]; then
+	MEMCG_V2=${OP13_MEMCG_V2:-1}
+	if [ "$MEMCG_V2" != 1 ]; then
+		echo "prep_common: OP13_GKI_ABI=1 requires OP13_MEMCG_V2=1 (Google GKI 6.18 has CONFIG_MEMCG_V1=n)" >&2
+		exit 1
+	fi
+	if [ "$HMBIRD" != 1 ]; then
+		echo "prep_common: OP13_GKI_ABI=1 requires OP13_HMBIRD=1 (Google GKI 6.18 has CONFIG_SCHED_CLASS_EXT=y)" >&2
+		exit 1
+	fi
+else
+	MEMCG_V2=${OP13_MEMCG_V2:-0}
+fi
+echo "gki abi: $([ "$GKI_ABI" = 1 ] && echo "on (OP13_GKI_ABI=1)" || echo "off (OP13_GKI_ABI=0)")"
+echo "memcg v2: $([ "$MEMCG_V2" = 1 ] && echo "on (OP13_MEMCG_V2=1)" || echo "off (OP13_MEMCG_V2=0)")"
 
 # Backport the IPC exports needed by the modular Rust binderfs.
 IPC_EXPORTS=$ROOT/tools/patches/ipc-export-binderfs.patch
@@ -41,13 +63,27 @@ git -C "$C" apply --reverse --check "$IPC_EXPORTS"
 # builds that already have the loader patch. The Erhai board fix disables
 # only the unused debug UART before the interconnect links are created.
 # The final patch provides the scheduler hooks used by WALT and cpufreq_bouncing.
-for patch in netd-bpf-array keep-bpf-default erhai-uart ds-sched-core; do
+for patch in netd-bpf-array keep-bpf-default erhai-uart ds-sched-core sysvipc-kabi; do
 	patch_file="$ROOT/tools/patches/$patch.patch"
 	if ! git -C "$C" apply --reverse --check "$patch_file" 2>/dev/null; then
 		git -C "$C" apply "$patch_file"
 	fi
 	git -C "$C" apply --reverse --check "$patch_file"
 done
+
+# Boot-image-only ColorOS 16 cgroup v2 memory controller compatibility bridge (OP13_MEMCG_V2=1).
+MEMCG_V2_PATCH=$ROOT/tools/patches/op13-memcg-v2.patch
+if [ "$MEMCG_V2" = 1 ]; then
+	if [ ! -f "$C/kernel/cgroup/op13_memcg_v2.c" ]; then
+		git -C "$C" apply --check "$MEMCG_V2_PATCH" || { echo "memcg v2: op13-memcg-v2.patch does not apply"; exit 1; }
+		git -C "$C" apply "$MEMCG_V2_PATCH"
+		echo "memcg v2: op13-memcg-v2.patch applied"
+	fi
+	git -C "$C" apply --reverse --check "$MEMCG_V2_PATCH"
+elif [ -f "$C/kernel/cgroup/op13_memcg_v2.c" ]; then
+	echo "prep_common: OP13_MEMCG_V2=0 but $C/kernel/cgroup/op13_memcg_v2.c exists; start from a clean src/common checkout" >&2
+	exit 1
+fi
 
 # Hide CONFIG_IP6_NF_NAT=y as 'n' in /proc/config.gz (config_data) so Android VINTF check does not
 # trigger the "There's an internal problem with your device" warning while keeping IPv6 NAT built in.
@@ -424,6 +460,234 @@ PY
 	echo "selinux: HMBird II policydb compatibility rules added"
 elif [ "$HMBIRD" != 1 ] && grep -q 'selinux_k618_patch_hmbird' $SS; then
 	echo "prep_common: OP13_HMBIRD=0 but $SS still contains HMBird SELinux rules; start from a clean src/common checkout" >&2
+	exit 1
+fi
+
+# Memcg v2 SELinux compatibility rules for 6.6-era ColorOS 16 sepolicy (OP13_MEMCG_V2=1):
+# Mirrors all AVTAB_ALLOWED cgroup -> cgroup_v2 dir/file rules so closed-source ColorOS services
+# (nandswap, osense, athena, lmkd, system_server, init, etc.) retain identical permissions on
+# /sys/fs/cgroup memory.* nodes, and grants kernel/early-boot access for /dev/.op13_memcg_v2
+# staging and cgroup_v2 setup. Independent of OP13_HMBIRD.
+if [ "$MEMCG_V2" = 1 ] && ! grep -q 'selinux_k618_patch_memcg_v2' $SS; then
+	python3 -I - "$SS" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+anchor = """int security_load_policy(void *data, size_t len,
+\t\t\t struct selinux_load_state *load_state)"""
+helper = """struct op13_avtab_mirror {
+\tu16 source_type;
+\tu16 target_class;
+\tu32 data;
+};
+
+static void selinux_k618_memcg_v2_allow(struct policydb *p, const char *src,
+\t\t\t\t\tconst char *tgt, const char *cls,
+\t\t\t\t\tconst char *const *perms)
+{
+\tstruct type_datum *st, *tt;
+\tstruct class_datum *cd;
+\tstruct perm_datum *pd;
+\tstruct avtab_key key;
+\tstruct avtab_datum datum;
+\tstruct avtab_node *node;
+\tu32 mask = 0;
+\tint i;
+
+\tst = symtab_search(&p->p_types, src);
+\ttt = symtab_search(&p->p_types, tgt);
+\tcd = symtab_search(&p->p_classes, cls);
+\tif (!st || !tt || !cd)
+\t\treturn;
+
+\tfor (i = 0; perms[i]; i++) {
+\t\tpd = symtab_search(&cd->permissions, perms[i]);
+\t\tif (!pd && cd->comdatum)
+\t\t\tpd = symtab_search(&cd->comdatum->permissions, perms[i]);
+\t\tif (pd && pd->value >= 1 && pd->value <= 32)
+\t\t\tmask |= 1U << (pd->value - 1);
+\t}
+\tif (!mask)
+\t\treturn;
+
+\tmemset(&key, 0, sizeof(key));
+\tkey.source_type = st->value;
+\tkey.target_type = tt->value;
+\tkey.target_class = cd->value;
+\tkey.specified = AVTAB_ALLOWED;
+
+\tnode = avtab_search_node(&p->te_avtab, &key);
+\tif (node) {
+\t\tnode->datum.u.data |= mask;
+\t} else {
+\t\tmemset(&datum, 0, sizeof(datum));
+\t\tdatum.u.data = mask;
+\t\tavtab_insert_nonunique(&p->te_avtab, &key, &datum);
+\t}
+}
+
+static void selinux_k618_patch_memcg_v2(struct policydb *p)
+{
+\tstatic const char *const cg2_kdir[] = {
+\t\t"search", "read", "write", "open", "getattr", "setattr",
+\t\t"add_name", "remove_name", "create", "rmdir", NULL,
+\t};
+\tstatic const char *const cg2_kfile[] = {
+\t\t"read", "write", "open", "getattr", "setattr", NULL,
+\t};
+\tstatic const char *const stage_kdir[] = {
+\t\t"search", "read", "write", "open", "getattr", "setattr",
+\t\t"add_name", "remove_name", "create", "rmdir", "relabelfrom", NULL,
+\t};
+\tstatic const char *const stage_kfile[] = {
+\t\t"create", "read", "write", "open", "getattr", "setattr",
+\t\t"unlink", "relabelfrom", NULL,
+\t};
+\tstatic const char *const vcfg_kdir[] = {
+\t\t"search", "read", "open", "getattr", "setattr", "relabelto", NULL,
+\t};
+\tstatic const char *const vcfg_kfile[] = {
+\t\t"read", "write", "open", "getattr", "setattr", "relabelto", NULL,
+\t};
+\tstatic const char *const vcfg_udir[] = {
+\t\t"search", "read", "open", "getattr", NULL,
+\t};
+\tstatic const char *const vcfg_ufile[] = {
+\t\t"read", "open", "getattr", "map", NULL,
+\t};
+\tstatic const char *const dev_udir[] = {
+\t\t"search", "getattr", NULL,
+\t};
+\tstatic const char *const kcap[] = {
+\t\t"dac_override", "dac_read_search", "chown", "fowner", "fsetid", NULL,
+\t};
+\tstatic const char *const sysfs_krw[] = {
+\t\t"read", "write", "open", "getattr", NULL,
+\t};
+\tstatic const char *const sysfs_kdir[] = {
+\t\t"search", "read", "open", "getattr", NULL,
+\t};
+\tstatic const char *const blk_klnk[] = {
+\t\t"read", "getattr", NULL,
+\t};
+\tstatic const char *const blk_kdev[] = {
+\t\t"read", "write", "open", "getattr", "ioctl", NULL,
+\t};
+\tstatic const char *const vcfg_readers[] = {
+\t\t"init", "vendor_init", "lmkd", "system_server", "zygote", NULL,
+\t};
+\tstruct type_datum *cgroup_t, *cgroup_v2_t;
+\tstruct class_datum *dir_c, *file_c;
+\tstruct avtab_node *cur, *node;
+\tstruct op13_avtab_mirror *rules;
+\tsize_t nrules = 0, idx = 0, mirrored = 0, j;
+\tu32 i;
+
+\tcgroup_t = symtab_search(&p->p_types, "cgroup");
+\tcgroup_v2_t = symtab_search(&p->p_types, "cgroup_v2");
+\tdir_c = symtab_search(&p->p_classes, "dir");
+\tfile_c = symtab_search(&p->p_classes, "file");
+
+\tif (p->te_avtab.htable && cgroup_t && cgroup_v2_t && dir_c && file_c) {
+\t\tfor (i = 0; i < p->te_avtab.nslot; i++) {
+\t\t\tfor (cur = p->te_avtab.htable[i]; cur; cur = cur->next) {
+\t\t\t\tif (cur->key.specified == AVTAB_ALLOWED &&
+\t\t\t\t    cur->key.target_type == cgroup_t->value &&
+\t\t\t\t    (cur->key.target_class == dir_c->value ||
+\t\t\t\t     cur->key.target_class == file_c->value))
+\t\t\t\t\tnrules++;
+\t\t\t}
+\t\t}
+
+\t\tif (nrules) {
+\t\t\trules = kvmalloc_array(nrules, sizeof(*rules), GFP_KERNEL);
+\t\t\tif (rules) {
+\t\t\t\tfor (i = 0; i < p->te_avtab.nslot; i++) {
+\t\t\t\t\tfor (cur = p->te_avtab.htable[i]; cur; cur = cur->next) {
+\t\t\t\t\t\tif (cur->key.specified == AVTAB_ALLOWED &&
+\t\t\t\t\t\t    cur->key.target_type == cgroup_t->value &&
+\t\t\t\t\t\t    (cur->key.target_class == dir_c->value ||
+\t\t\t\t\t\t     cur->key.target_class == file_c->value) &&
+\t\t\t\t\t\t    idx < nrules) {
+\t\t\t\t\t\t\trules[idx].source_type = cur->key.source_type;
+\t\t\t\t\t\t\trules[idx].target_class = cur->key.target_class;
+\t\t\t\t\t\t\trules[idx].data = cur->datum.u.data;
+\t\t\t\t\t\t\tidx++;
+\t\t\t\t\t\t}
+\t\t\t\t\t}
+\t\t\t\t}
+
+\t\t\t\tfor (j = 0; j < idx; j++) {
+\t\t\t\t\tstruct avtab_key key;
+\t\t\t\t\tstruct avtab_datum datum;
+
+\t\t\t\t\tmemset(&key, 0, sizeof(key));
+\t\t\t\t\tkey.source_type = rules[j].source_type;
+\t\t\t\t\tkey.target_type = cgroup_v2_t->value;
+\t\t\t\t\tkey.target_class = rules[j].target_class;
+\t\t\t\t\tkey.specified = AVTAB_ALLOWED;
+
+\t\t\t\t\tnode = avtab_search_node(&p->te_avtab, &key);
+\t\t\t\t\tif (node) {
+\t\t\t\t\t\tnode->datum.u.data |= rules[j].data;
+\t\t\t\t\t} else {
+\t\t\t\t\t\tmemset(&datum, 0, sizeof(datum));
+\t\t\t\t\t\tdatum.u.data = rules[j].data;
+\t\t\t\t\t\tavtab_insert_nonunique(&p->te_avtab, &key, &datum);
+\t\t\t\t\t}
+\t\t\t\t\tmirrored++;
+\t\t\t\t}
+\t\t\t\tkvfree(rules);
+\t\t\t}
+\t\t}
+\t}
+
+\tselinux_k618_memcg_v2_allow(p, "kernel", "kernel", "capability", kcap);
+\tselinux_k618_memcg_v2_allow(p, "kernel", "cgroup_v2", "dir", cg2_kdir);
+\tselinux_k618_memcg_v2_allow(p, "kernel", "cgroup_v2", "file", cg2_kfile);
+\tselinux_k618_memcg_v2_allow(p, "kernel", "sysfs_zram", "dir", sysfs_kdir);
+\tselinux_k618_memcg_v2_allow(p, "kernel", "sysfs_zram", "file", sysfs_krw);
+\tselinux_k618_memcg_v2_allow(p, "kernel", "sysfs", "dir", sysfs_kdir);
+\tselinux_k618_memcg_v2_allow(p, "kernel", "sysfs", "file", sysfs_krw);
+\tselinux_k618_memcg_v2_allow(p, "kernel", "block_device", "dir", sysfs_kdir);
+\tselinux_k618_memcg_v2_allow(p, "kernel", "block_device", "lnk_file", blk_klnk);
+\tselinux_k618_memcg_v2_allow(p, "kernel", "swap_block_device", "lnk_file", blk_klnk);
+\tselinux_k618_memcg_v2_allow(p, "kernel", "swap_block_device", "blk_file", blk_kdev);
+\tselinux_k618_memcg_v2_allow(p, "kernel", "device", "dir", stage_kdir);
+\tselinux_k618_memcg_v2_allow(p, "kernel", "device", "file", stage_kfile);
+\tselinux_k618_memcg_v2_allow(p, "kernel", "tmpfs", "dir", stage_kdir);
+\tselinux_k618_memcg_v2_allow(p, "kernel", "tmpfs", "file", stage_kfile);
+\tselinux_k618_memcg_v2_allow(p, "kernel", "vendor_configs_file", "dir", vcfg_kdir);
+\tselinux_k618_memcg_v2_allow(p, "kernel", "vendor_configs_file", "file", vcfg_kfile);
+
+\tfor (i = 0; vcfg_readers[i]; i++) {
+\t\tselinux_k618_memcg_v2_allow(p, vcfg_readers[i], "vendor_configs_file", "dir", vcfg_udir);
+\t\tselinux_k618_memcg_v2_allow(p, vcfg_readers[i], "vendor_configs_file", "file", vcfg_ufile);
+\t\tselinux_k618_memcg_v2_allow(p, vcfg_readers[i], "device", "dir", dev_udir);
+\t}
+
+\tpr_info("SELinux: k618 applied memcg v2 compatibility rules (mirrored %zu rules)\\n",
+\t\tmirrored);
+}
+
+""" + anchor
+call_old = """\trc = policydb_read(&newpolicy->policydb, fp);
+\tif (rc)
+\t\tgoto err_sidtab;"""
+call_new = """\trc = policydb_read(&newpolicy->policydb, fp);
+\tif (rc)
+\t\tgoto err_sidtab;
+
+\tselinux_k618_patch_memcg_v2(&newpolicy->policydb);"""
+assert t.count(anchor) == 1, "security_load_policy anchor"
+assert t.count(call_old) == 1, "policydb_read call anchor"
+t = t.replace(anchor, helper, 1).replace(call_old, call_new, 1)
+open(p, "w").write(t)
+PY
+	grep -q 'selinux_k618_patch_memcg_v2' $SS || { echo "selinux memcg v2 rules: edit failed"; exit 1; }
+	echo "selinux: memcg v2 policydb compatibility rules added"
+elif [ "$MEMCG_V2" != 1 ] && grep -q 'selinux_k618_patch_memcg_v2' $SS; then
+	echo "prep_common: OP13_MEMCG_V2=0 but $SS still contains memcg v2 SELinux rules; start from a clean src/common checkout" >&2
 	exit 1
 fi
 

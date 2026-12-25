@@ -22,6 +22,7 @@ REL=$(cat "$O/include/config/kernel.release")
 # the bring-up logger (tools/prep_common.sh): its command line with OP13_LOGGER=1 only
 LOGGER=${OP13_LOGGER:-0}
 HMBIRD=${OP13_HMBIRD:-1}
+MEMCG_V2=${OP13_MEMCG_V2:-${OP13_GKI_ABI:-0}}
 # Daily-driver boot options: an oops in a driver is not a panic (panic=5 reboots cleanly on a real
 # panic), the vendor's per-task area in task_struct (GKI sizes it at boot), no console on the debug
 # UART, proxy execution off, Qualcomm's CMA use. Bring-up ramoops/pstore logging and reboot hold
@@ -49,7 +50,7 @@ if [ "${OP13_PERF:-1}" = 1 ]; then BASE="$BASE kasan=off hardened_usercopy=off";
 FULL="op13_modload_tolerate=1 driver_async_probe=synaptics_tcm_spi,synaptics_tcm_hbp oplus_bsp_synaptics_tcm2.async_probe=1 msm_drm.k618_bl_level=1433 $BASE"
 [ "$LOGGER" = 1 ] && FULL="op13_deadline=60 op13_hold_reboot=1 $FULL panic=0"
 CMDLINE=${CMDLINE:-$FULL}
-echo "build_bootimg: logger $([ "$LOGGER" = 1 ] && echo on || echo off), hmbird $([ "$HMBIRD" = 1 ] && echo on || echo off)"
+echo "build_bootimg: logger $([ "$LOGGER" = 1 ] && echo on || echo off), hmbird $([ "$HMBIRD" = 1 ] && echo on || echo off), memcg $([ "$MEMCG_V2" = 1 ] && echo v2 || echo v1)"
 [ -f "$O/Module.symvers" ] || { echo "build_bootimg: build the kernel first"; exit 1; }
 # an image without the SoC modules cannot get past the first stage: none at all, rather than one
 # that only looks testable
@@ -211,6 +212,24 @@ else
 			exit 1
 		fi
 	done
+fi
+if [ "${OP13_MEMCOMP:-0}" != 1 ] && [ -f "$K/oplus_bsp_hybridswap_zram.ko" ]; then
+	hs_undef=$(llvm-nm -u "$K/oplus_bsp_hybridswap_zram.ko" | awk '{print $NF}')
+	if [ "$MEMCG_V2" = 1 ]; then
+		echo "$hs_undef" | grep -qx 'cgroup_add_dfl_cftypes' \
+			|| { echo "build_bootimg: OP13_MEMCG_V2=1 but oplus_bsp_hybridswap_zram.ko lacks cgroup_add_dfl_cftypes" >&2; exit 1; }
+		if echo "$hs_undef" | grep -qx 'cgroup_add_legacy_cftypes'; then
+			echo "build_bootimg: OP13_MEMCG_V2=1 but oplus_bsp_hybridswap_zram.ko still imports cgroup_add_legacy_cftypes" >&2
+			exit 1
+		fi
+	else
+		echo "$hs_undef" | grep -qx 'cgroup_add_legacy_cftypes' \
+			|| { echo "build_bootimg: OP13_MEMCG_V2=0 but oplus_bsp_hybridswap_zram.ko lacks cgroup_add_legacy_cftypes" >&2; exit 1; }
+		if echo "$hs_undef" | grep -qx 'cgroup_add_dfl_cftypes'; then
+			echo "build_bootimg: OP13_MEMCG_V2=0 but oplus_bsp_hybridswap_zram.ko still imports cgroup_add_dfl_cftypes" >&2
+			exit 1
+		fi
+	fi
 fi
 for src in "${BUILD_ID_SRCS[@]}"; do
 	mod=$(basename "$src")

@@ -92,7 +92,7 @@ diff --git a/kernel/sched/ds_sched.c b/kernel/sched/ds_sched.c
 new file mode 100644
 --- /dev/null
 +++ b/kernel/sched/ds_sched.c
-@@ -0,0 +1,1137 @@
+@@ -0,0 +1,1142 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Droidspaces scheduler hints for WALT. No changes to native task clamps,
@@ -419,8 +419,9 @@ new file mode 100644
 +
 +#define DS_MEM_NS (800 * NSEC_PER_MSEC)
 +
-+/* The memory controller can be on a separate v1 hierarchy. Store only the
-+ * full kernfs ID and a short deadline. A collision drops the previous hint.
++/* The memory controller can be on a separate v1 hierarchy (level 2) or on
++ * unified v2 (level 2 container or delegated sub-slices). Always key hints
++ * by the level-2 container ancestor's kernfs ID; collisions drop old hints.
 + */
 +struct ds_mem_hint {
 +	raw_spinlock_t lock;
@@ -447,8 +448,12 @@ new file mode 100644
 +	cset = task_css_set(p);
 +	cg = cset->dfl_cgrp;
 +	mem = cset->subsys[memory_cgrp_id]->cgroup;
-+	if (cgroup_id(cg) != s->cgid || cg->level < 2 || mem->level != 2 ||
-+	    strcmp(rcu_dereference(cgroup_parent(mem)->kn->name), "droidspaces") ||
++	if (cgroup_id(cg) != s->cgid || cg->level < 2 || mem->level < 2) {
++		rcu_read_unlock();
++		return;
++	}
++	mem = cgroup_ancestor(mem, 2);
++	if (strcmp(rcu_dereference(cgroup_parent(mem)->kn->name), "droidspaces") ||
 +	    strcmp(rcu_dereference(cgroup_ancestor(cg, 2)->kn->name),
 +		   rcu_dereference(mem->kn->name))) {
 +		rcu_read_unlock();
@@ -476,10 +481,10 @@ new file mode 100644
 +
 +	if (swappiness <= (int)target || !READ_ONCE(ds_sched_mem_guard) ||
 +	    READ_ONCE(ds_sched_mode) != 1 || !static_branch_likely(&ds_enabled) ||
-+	    scx_enabled() || cg->level != 2)
++	    scx_enabled() || cg->level < 2)
 +		return swappiness;
 +
-+	id = cgroup_id(cg);
++	id = cgroup_id(cgroup_ancestor(cg, 2));
 +	hint = &ds_mem[hash_64(id, DS_CACHE_BITS)];
 +	if (READ_ONCE(hint->id) != id)
 +		return swappiness;

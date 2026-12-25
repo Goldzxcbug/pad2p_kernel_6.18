@@ -152,8 +152,10 @@ static int num_sched_clusters=2;
 CASES = r"""
 static void group(struct cgroup *cg, struct cgroup *parent, const char *name, u64 id)
 {
-    static struct kernfs_node nodes[32];
+    static struct kernfs_node nodes[64];
     static int index;
+
+    assert(index < 64);
 
     if (parent) {
         *cg = *parent;
@@ -210,10 +212,14 @@ static void expect_no_pressure(struct task_struct *p, unsigned int ms,
     }
 }
 
-static void test_memory(struct task_struct *p, struct cgroup *app,
-                        struct cgroup *other, struct cgroup *ds)
+static void test_memory(struct task_struct *p, struct cgroup *root,
+                        struct cgroup *ds, struct cgroup *a, struct cgroup *b,
+                        struct cgroup *enter, struct cgroup *user,
+                        struct cgroup *app, struct cgroup *service,
+                        struct cgroup *other, struct cgroup *nested)
 {
     struct cgroup mem, sibling, outside, collision;
+    struct cgroup b_child, foreign_same, foreign_app;
     struct mem_cgroup m = {.online=true};
     struct lruvec lru = {&m};
     struct scan_control sc = {.priority=6, .may_swap=true};
@@ -223,8 +229,12 @@ static void test_memory(struct task_struct *p, struct cgroup *app,
     group(&sibling, ds, "second", 101);
     group(&outside, other, "arbitrary-name", 102);
     group(&collision, ds, "arbitrary-name", 164);
+    group(&b_child, b, "app.slice", 200);
+    group(&foreign_same, nested, "arbitrary-name", 201);
+    group(&foreign_app, &foreign_same, "app", 202);
     p->css=(struct css_set){app,{&m.css}};
     kswapd=mem_enabled=true;
+    /* (a) CGv1 flat level-2 hierarchy (/dev/memcg/droidspaces/<container>). */
     m.css.cgroup=&mem;
     assert(ds_scan_swappiness(&lru,&sc,160)==160);
     /* A real pulse from the classifier populates the memory hint. */
@@ -284,6 +294,90 @@ static void test_memory(struct task_struct *p, struct cgroup *app,
     assert(ds_scan_swappiness(&lru,&sc,50)==50);
     ds_sched_mem_swap=80;
     p->se.avg.util_avg=0;
+
+    /* (b) CGv2 container-only (level 2 unified hierarchy). */
+    ds_reset(NULL);
+    m.css.cgroup=a;
+    assert(ds_scan_swappiness(&lru,&sc,160)==160);
+    for (int i=0;i<3;i++) wake(p,8,1000,100,180);
+    assert(ds_scan_swappiness(&lru,&sc,160)==80);
+    m.css.cgroup=b;
+    assert(ds_scan_swappiness(&lru,&sc,160)==160);
+
+    /* (c) CGv2 delegated deep sub-slices: wakeup on app (level 4) records
+     * container hint at level-2 ancestor `a`, protecting all slices of `a`
+     * while leaving sibling container `b` and its sub-slices unprotected.
+     */
+    ds_reset(NULL);
+    m.css.cgroup=app;
+    assert(ds_scan_swappiness(&lru,&sc,160)==160);
+    for (int i=0;i<3;i++) wake(p,8,1000,100,180);
+    assert(ds_scan_swappiness(&lru,&sc,160)==80);
+    m.css.cgroup=user;
+    assert(ds_scan_swappiness(&lru,&sc,160)==80);
+    m.css.cgroup=enter;
+    assert(ds_scan_swappiness(&lru,&sc,160)==80);
+    m.css.cgroup=service;
+    assert(ds_scan_swappiness(&lru,&sc,160)==80);
+    m.css.cgroup=a;
+    assert(ds_scan_swappiness(&lru,&sc,160)==80);
+    m.css.cgroup=b;
+    assert(ds_scan_swappiness(&lru,&sc,160)==160);
+    m.css.cgroup=&b_child;
+    assert(ds_scan_swappiness(&lru,&sc,160)==160);
+    m.css.cgroup=app;
+    advance(799); assert(ds_scan_swappiness(&lru,&sc,160)==80);
+    advance(1); assert(ds_scan_swappiness(&lru,&sc,160)==160);
+
+    /* (d) Reject un-delegated CGv2 where +memory is not enabled on root
+     * (level 0) or /droidspaces (level 1).
+     */
+    ds_reset(NULL);
+    s.time=now_ns; s.epoch=atomic_read(&ds_epoch); s.pulse=true; s.cgid=cgroup_id(app);
+    m.css.cgroup=root;
+    ds_note_mem(p,&s);
+    assert(ds_scan_swappiness(&lru,&sc,160)==160);
+    m.css.cgroup=a;
+    assert(ds_scan_swappiness(&lru,&sc,160)==160);
+    m.css.cgroup=root;
+    for (int i=0;i<3;i++) wake(p,8,1000,100,180);
+    assert(ds_scan_swappiness(&lru,&sc,160)==160);
+
+    ds_reset(NULL);
+    s.time=now_ns; s.epoch=atomic_read(&ds_epoch);
+    m.css.cgroup=ds;
+    ds_note_mem(p,&s);
+    assert(ds_scan_swappiness(&lru,&sc,160)==160);
+    m.css.cgroup=a;
+    assert(ds_scan_swappiness(&lru,&sc,160)==160);
+    m.css.cgroup=ds;
+    for (int i=0;i<3;i++) wake(p,8,1000,100,180);
+    assert(ds_scan_swappiness(&lru,&sc,160)==160);
+
+    /* Even with a live container hint, kswapd scans of root or /droidspaces stay unprotected. */
+    m.css.cgroup=app;
+    s.time=now_ns; s.epoch=atomic_read(&ds_epoch);
+    ds_note_mem(p,&s);
+    assert(ds_scan_swappiness(&lru,&sc,160)==80);
+    m.css.cgroup=root; assert(ds_scan_swappiness(&lru,&sc,160)==160);
+    m.css.cgroup=ds; assert(ds_scan_swappiness(&lru,&sc,160)==160);
+
+    /* (e) Reject foreign deep hierarchy (/other/droidspaces/arbitrary-name/app, level 4). */
+    ds_reset(NULL);
+    s.time=now_ns; s.epoch=atomic_read(&ds_epoch); s.pulse=true; s.cgid=cgroup_id(app);
+    m.css.cgroup=&foreign_app;
+    ds_note_mem(p,&s);
+    assert(ds_scan_swappiness(&lru,&sc,160)==160);
+    m.css.cgroup=nested;
+    assert(ds_scan_swappiness(&lru,&sc,160)==160);
+    p->cg=&foreign_app;
+    p->css=(struct css_set){&foreign_app,{&m.css}};
+    m.css.cgroup=&foreign_app;
+    s.cgid=cgroup_id(&foreign_app);
+    ds_note_mem(p,&s);
+    assert(ds_scan_swappiness(&lru,&sc,160)==160);
+    p->cg=app;
+
     p->css=(struct css_set){};
     kswapd=mem_enabled=false;
 }
@@ -780,7 +874,7 @@ int main(void)
     mode(1);
     struct task_struct memtask={.pid=777, .mm=1, .start_boottime=456,
         .thread_pid=&sub, .cg=&app, .static_prio=DEFAULT_PRIO};
-    test_memory(&memtask,&app,&other,&ds);
+    test_memory(&memtask,&root,&ds,&a,&b,&enter,&user,&app,&service,&other,&nested);
 
     /* Run the actual WALT idle-prime search against two candidate CPUs. */
     struct find_best_target_env env={DS_SCHED_COMPUTE};

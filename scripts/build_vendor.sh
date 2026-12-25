@@ -540,6 +540,20 @@ else
 	! grep -qF -- 'task->sched_class == &ext_sched_class' "$sa_common" \
 		|| { echo "build_vendor: fix check: OP13_HMBIRD=0 but sa_common.h still has 'task->sched_class == &ext_sched_class'"; fixbad=1; }
 fi
+hybridmain=$P1/tree/vendor/oplus/kernel/mm/hybridswap_zram/hybridswap/hybridmain.c
+if [ ! -f "$hybridmain" ]; then
+	echo "build_vendor: fix check: no hybridmain.c in the OnePlus 13 tree"; fixbad=1
+elif [ "${OP13_MEMCG_V2:-${OP13_GKI_ABI:-0}}" = 1 ]; then
+	grep -qF -- 'cgroup_add_dfl_cftypes' "$hybridmain" \
+		|| { echo "build_vendor: fix check: OP13_MEMCG_V2=1 but hybridmain.c lacks 'cgroup_add_dfl_cftypes'"; fixbad=1; }
+	! grep -qF -- 'cgroup_add_legacy_cftypes' "$hybridmain" \
+		|| { echo "build_vendor: fix check: OP13_MEMCG_V2=1 but hybridmain.c still has 'cgroup_add_legacy_cftypes'"; fixbad=1; }
+else
+	grep -qF -- 'cgroup_add_legacy_cftypes' "$hybridmain" \
+		|| { echo "build_vendor: fix check: OP13_MEMCG_V2=0 but hybridmain.c lacks 'cgroup_add_legacy_cftypes'"; fixbad=1; }
+	! grep -qF -- 'cgroup_add_dfl_cftypes' "$hybridmain" \
+		|| { echo "build_vendor: fix check: OP13_MEMCG_V2=0 but hybridmain.c still has 'cgroup_add_dfl_cftypes'"; fixbad=1; }
+fi
 [ -z "$fixbad" ] || { echo "build_vendor: a OnePlus 13 driver fix did not land (above)"; exit 1; }
 echo "build_vendor: fix check: the OnePlus 13 tree has its driver fixes"
 if [ -d "$ROOT/src/touch-drivers" ]; then

@@ -1,24 +1,20 @@
 name: build
 
 on:
-  push:
-    branches: [main]
-    # files the build does not read: docs, repo settings and the phone-side helpers (a push that
-    # changes only these builds nothing; one that also changes anything else builds as usual)
-    paths-ignore:
-      - '**.md'
-      - 'LICENSE'
-      - '.gitignore'
-      - '.gitattributes'
-      - 'tools/heat.sh'
-      - 'tools/remote_payload.py'
-      - '.github/workflows/build-ksu-lkm.yml'
   workflow_dispatch:
     inputs:
-      logger:
-        description: Bring-up logger (RAM log, boot deadline, held restarts; tools/prep_common.sh)
+      gki_abi:
+        description: Strict Google Android 17 GKI 6.18 ABI alignment (android17-6.18-kg6; implies memcg_v2, keeps ABI-safe perf opts)
         type: boolean
         default: false
+      memcg_v2:
+        description: Google GKI 6.18 memcg v2 mode (CONFIG_MEMCG_V1=n, HybridSwap v2, ColorOS 16 boot-only v2 compat; experimental)
+        type: boolean
+        default: false
+      hmbird:
+        description: Fengchi Gaming Kernel / HMBird II (sched_ext driver, kernel hooks and SELinux rules)
+        type: boolean
+        default: true
       perf:
         description: Performance tuning (perf/, tools/perf_tune.py; from walunt236/op13_kernel_6.18)
         type: boolean
@@ -27,10 +23,24 @@ on:
         description: memcomp in place of zram (perf/memcomp, from walunt236; experimental, needs perf)
         type: boolean
         default: false
-      hmbird:
-        description: Fengchi Gaming Kernel / HMBird II (sched_ext driver, kernel hooks and SELinux rules)
+      kname:
+        description: Custom kernel release suffix (OP13_KNAME; empty = -Gold_bug, or -android17-6-Gold_bug with gki_abi)
+        type: string
+        default: ''
+      ksu_lkm:
+        description: KernelSU LKM variant to build alongside boot-full.img (choose none to skip)
+        type: choice
+        default: all
+        options:
+          - all
+          - kowsu
+          - kernelsu
+          - bakasu
+          - none
+      logger:
+        description: Bring-up logger (RAM log, boot deadline, held restarts; tools/prep_common.sh)
         type: boolean
-        default: true
+        default: false
 
 concurrency:
   group: build-${{ github.ref }}
@@ -45,9 +55,12 @@ jobs:
       CCACHE_MAXSIZE: 9G
       CCACHE_COMPRESS: 'true'
       OP13_LOGGER: ${{ inputs.logger && '1' || '0' }}
-      OP13_PERF: ${{ (github.event_name == 'push' || inputs.perf) && '1' || '0' }}
+      OP13_PERF: ${{ inputs.perf && '1' || '0' }}
       OP13_MEMCOMP: ${{ inputs.memcomp && '1' || '0' }}
-      OP13_HMBIRD: ${{ (github.event_name == 'push' || inputs.hmbird) && '1' || '0' }}
+      OP13_HMBIRD: ${{ inputs.hmbird && '1' || '0' }}
+      OP13_GKI_ABI: ${{ inputs.gki_abi && '1' || '0' }}
+      OP13_MEMCG_V2: ${{ (inputs.memcg_v2 || inputs.gki_abi) && '1' || '0' }}
+      OP13_KNAME: ${{ inputs.kname }}
     steps:
       - uses: actions/checkout@v4
 
@@ -188,8 +201,9 @@ jobs:
 
       - name: Build KernelSU LKMs (KowSU / Official / BakaSU)
         id: ksu_lkm
+        if: inputs.ksu_lkm != 'none'
         continue-on-error: true
-        run: bash scripts/build_ksu_lkm.sh all
+        run: bash scripts/build_ksu_lkm.sh "${{ inputs.ksu_lkm || 'all' }}"
 
       # the AnyKernel3 zip (scripts/build_ak3.sh: boot-full's kernel into the tablet's own boot, so its AVB
       # footer and patch level stay the ROM's), then flashed onto fake boot partitions with its own
@@ -284,13 +298,24 @@ jobs:
           for s in "SoC modules=${{ steps.soc.outcome }}" "techpack modules=${{ steps.tp.outcome }}" \
               "OnePlus boot modules=${{ steps.oplus.outcome }}" "OnePlus extra modules=${{ steps.extra.outcome }}" \
               "OnePlus drivers and WALT=${{ steps.vendor.outcome }}" "display driver=${{ steps.display.outcome }}" \
-              "boot image=${{ steps.bootimg.outcome }}" "AnyKernel3=${{ steps.ak3.outcome }}" "KernelSU LKM=${{ steps.ksu_lkm.outcome }}"; do
+              "boot image=${{ steps.bootimg.outcome }}" "AnyKernel3=${{ steps.ak3.outcome }}"; do
             [ "${s#*=}" = success ] || { echo "::error::${s%%=*}: ${s#*=}"; fail=1; }
           done
+          ksu_lkm="${{ inputs.ksu_lkm || 'all' }}"
+          if [ "$ksu_lkm" != none ]; then
+            [ "${{ steps.ksu_lkm.outcome }}" = success ] || { echo "::error::KernelSU LKM: ${{ steps.ksu_lkm.outcome }}"; fail=1; }
+          fi
           [ -f dist/boot-full.img ] || { echo "::error::no boot-full.img"; fail=1; }
           [ -s dist/AnyKernel3-pad2p.zip ] || { echo "::error::no AnyKernel3-pad2p.zip"; fail=1; }
           (cd dist && sha256sum -c full/SHA256SUMS && sha256sum -c SHA256SUMS) || fail=1
-          for ko in android17-6.18_kernelsu-kowsu.ko android17-6.18_kernelsu-official.ko android17-6.18_kernelsu-bakasu.ko; do
+          case "$ksu_lkm" in
+            all)      expected_kos="android17-6.18_kernelsu-kowsu.ko android17-6.18_kernelsu-official.ko android17-6.18_kernelsu-bakasu.ko" ;;
+            kowsu)    expected_kos="android17-6.18_kernelsu-kowsu.ko" ;;
+            kernelsu) expected_kos="android17-6.18_kernelsu-official.ko" ;;
+            bakasu)   expected_kos="android17-6.18_kernelsu-bakasu.ko" ;;
+            none)     expected_kos="" ;;
+          esac
+          for ko in $expected_kos; do
             [ -f "dist/$ko" ] || { echo "::error::no $ko"; fail=1; }
           done
           if [ "$OP13_HMBIRD" = 1 ]; then

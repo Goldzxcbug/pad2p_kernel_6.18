@@ -3,13 +3,36 @@
 set -e
 C=$(cd "$1" && pwd); O=$2; shift 2
 mkdir -p "$O"; O=$(cd "$O" && pwd)
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+PERF=${OP13_PERF:-1}
+HMBIRD=${OP13_HMBIRD:-1}
+GKI_ABI=${OP13_GKI_ABI:-0}
+if [ "$GKI_ABI" = 1 ]; then
+	MEMCG_V2=${OP13_MEMCG_V2:-1}
+	if [ "$MEMCG_V2" != 1 ]; then
+		echo "config_gki: OP13_GKI_ABI=1 requires OP13_MEMCG_V2=1 (Google GKI 6.18 has CONFIG_MEMCG_V1=n)" >&2
+		exit 1
+	fi
+	if [ "$HMBIRD" != 1 ]; then
+		echo "config_gki: OP13_GKI_ABI=1 requires OP13_HMBIRD=1 (Google GKI 6.18 has CONFIG_SCHED_CLASS_EXT=y)" >&2
+		exit 1
+	fi
+else
+	MEMCG_V2=${OP13_MEMCG_V2:-0}
+fi
 M="make -C $C O=$O ARCH=arm64 LLVM=1 LLVM_IAS=1 $*"
 $M gki_defconfig > "$O/../gki-config.log" 2>&1
 # kernel-own modules the stock second stage loads that gki_defconfig lacks (as the reference;
 # STM_PROTO_BASIC left out: it needs STM, which is a vendor module here)
-# the kernel's name: 6.18.<n>$KNAME (no "-4k", no git hash: scripts/env.sh passes LOCALVERSION= so
-# setlocalversion appends nothing)
-KNAME=-Gold_bug
+# the kernel's name: 6.18.<n>$KNAME (no git hash: scripts/env.sh passes LOCALVERSION= so
+# setlocalversion appends nothing). With OP13_GKI_ABI=1, match Google android17-6.18-kg<N>.
+if [ "$GKI_ABI" = 1 ]; then
+	KMI_GEN=$(awk -F= '/^KMI_GENERATION=/{gsub(/[^0-9]/, "", $2); print $2; exit}' "$C/build.config.constants" 2>/dev/null || true)
+	KMI_GEN=${KMI_GEN:-6}
+	KNAME=${OP13_KNAME:--android17-${KMI_GEN}-Gold_bug}
+else
+	KNAME=${OP13_KNAME:--Gold_bug}
+fi
 GKI_MODS="MTD MTD_BLKDEVS MTD_BLOCK MTD_OOPS MTD_BLOCK2MTD MTD_OF_PARTS QCOM_PMIC_GLINK
 	  UCSI_PMIC_GLINK USB_EHSET_TEST_FIXTURE IR_SPI IIO_BUFFER_CB
 	  TLS PTP_1588_CLOCK_KVM DRM_LONTIUM_LT9611UXC COMMON_CLK_SCMI"
@@ -41,8 +64,10 @@ args=""
 for c in $GKI_MODS; do args="$args -m $c"; done
 for c in $CONTAINER_OPTS; do args="$args -e $c"; done
 # STATIC_USERMODEHELPER off: the reference's batch module loader is a usermode helper.
-# MEMCG_V1: ColorOS mounts the v1 memory cgroup (test-45: "cgroup: Unknown subsys name 'memory'"),
-# as the stock 6.6 kernel offers it; 6.18 has it behind its own option, off in gki_defconfig.
+# MEMCG_V1: ColorOS mounts the v1 memory cgroup by default (OP13_MEMCG_V2=0, test-45:
+# "cgroup: Unknown subsys name 'memory'"), as the stock 6.6 kernel offers it; 6.18 has it behind
+# its own option, off in gki_defconfig. OP13_MEMCG_V2=1 disables MEMCG_V1 for Google GKI 6.18
+# memcg v2 mode.
 # Debug info and BTF as gki_defconfig and the stock kernel have them (DWARF5, zstd-compressed,
 # DEBUG_INFO_BTF): BPF programs and tools read the kernel's types from /sys/kernel/btf/vmlinux.
 # Symbol CRCs from DWARF (gendwarfksyms), as gki_defconfig has them: Rust needs it with MODVERSIONS
@@ -59,16 +84,13 @@ for c in $CONTAINER_OPTS; do args="$args -e $c"; done
 # builds hwmon.c). android17-6.18-lts' gki_defconfig builds HWMON in and the kernel's CoreSight as
 # modules: duplicate exports for the SoC's hwmon and two coresight.ko.
 $C/scripts/config --file "$O/.config" $args -d STATIC_USERMODEHELPER \
-	-e DEBUG_INFO_BTF -e MODULE_ALLOW_BTF_MISMATCH -e MEMCG_V1 -e RD_ZSTD -e BPF_UNPRIV_DEFAULT_OFF \
+	-e DEBUG_INFO_BTF -e MODULE_ALLOW_BTF_MISMATCH -e RD_ZSTD -e BPF_UNPRIV_DEFAULT_OFF \
 	-e RUST -e GENDWARFKSYMS -d MODULE_SIG_SHA1 -e MODULE_SIG_SHA256 --set-val LOG_BUF_SHIFT 18 \
 	--set-val IP_SET_MAX 65534 \
 	-d HWMON -d CORESIGHT -e PID_IN_CONTEXTIDR -e CMDLINE_EXTEND \
 	-e USB_CONFIGFS_RNDIS -e NOMOUNT -e FGETPRIORITY \
 	--set-str LOCALVERSION "$KNAME" -d LOCALVERSION_AUTO
 # The performance tuning's configuration (perf/gki.conf, OP13_PERF=1, the default)
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
-PERF=${OP13_PERF:-1}
-HMBIRD=${OP13_HMBIRD:-1}
 # Fengchi Gaming Kernel / HMBird II (OP13_HMBIRD=1, default): requires CONFIG_SCHED_CLASS_EXT.
 # When disabled (OP13_HMBIRD=0), compile out sched_ext completely so no HMBird/SCX support exists.
 if [ "$HMBIRD" = 1 ]; then
@@ -76,19 +98,40 @@ if [ "$HMBIRD" = 1 ]; then
 else
 	$C/scripts/config --file "$O/.config" -d SCHED_CLASS_EXT
 fi
-# memcomp (OP13_MEMCOMP=1, perf/memcomp): no zram, so perf/gki.conf's zram switches cannot take: set
-# and checked without them, and perf/memcomp/gki.conf after it
+# Memory cgroup mode: OP13_MEMCG_V2=0 (default) keeps stable v1 memcg; OP13_MEMCG_V2=1 aligns
+# with Google GKI 6.18 memcg v2 (CONFIG_MEMCG_V1=n, CONFIG_OP13_MEMCG_V2=y). Keep
+# BLK_CGROUP_IOCOST and the other GKI 6.18 cgroup controllers enabled in both modes.
+if [ "$MEMCG_V2" = 1 ]; then
+	$C/scripts/config --file "$O/.config" -d MEMCG_V1 -e OP13_MEMCG_V2 -e BLK_CGROUP_IOCOST
+else
+	$C/scripts/config --file "$O/.config" -e MEMCG_V1 -d OP13_MEMCG_V2 -e BLK_CGROUP_IOCOST
+fi
+# Filter perf/gki.conf when OP13_GKI_ABI=1 (strip ABI/hardening/scheduler-model switches that
+# diverge from Google gki_defconfig) and/or OP13_MEMCOMP=1 (no zram; append perf/memcomp/gki.conf).
 PCONF=$ROOT/perf/gki.conf
-if [ "${OP13_MEMCOMP:-0}" = 1 ]; then
-	[ "$PERF" = 1 ] || { echo "config_gki: memcomp comes with the performance tuning (OP13_PERF=1)"; exit 1; }
-	PCONF=$O/../perf-gki.memcomp.conf
-	{ grep -vE '^[[:space:]]*-[-a-z]+[[:space:]]+ZRAM_' "$ROOT/perf/gki.conf"; cat "$ROOT/perf/memcomp/gki.conf"; } > "$PCONF"
+if [ "${OP13_MEMCOMP:-0}" = 1 ] && [ "$PERF" != 1 ]; then
+	echo "config_gki: memcomp comes with the performance tuning (OP13_PERF=1)" >&2
+	exit 1
+fi
+if [ "$PERF" = 1 ] && { [ "$GKI_ABI" = 1 ] || [ "${OP13_MEMCOMP:-0}" = 1 ]; }; then
+	PCONF=$O/../perf-gki.filtered.conf
+	cp "$ROOT/perf/gki.conf" "$PCONF"
+	if [ "$GKI_ABI" = 1 ]; then
+		GKI_ABI_STRIP='UBSAN|STACKPROTECTOR_STRONG|STACKPROTECTOR|BUG_ON_DATA_CORRUPTION|FORTIFY_SOURCE|LIST_HARDENED|INIT_ON_ALLOC_DEFAULT_ON|SHUFFLE_PAGE_ALLOCATOR|SLAB_MERGE_DEFAULT|SHADOW_CALL_STACK|HARDENED_USERCOPY|DEBUG_MEMORY_INIT|RCU_TRACE|BLK_DEBUG_FS|F2FS_IOSTAT|PREEMPT|PREEMPT_LAZY|SCHED_SMT|SCHED_PROXY_EXEC|ARM64_SVE|ARM64_SME|ARM_SPE_PMU|ARM64_ERRATUM_4193714|KUNIT'
+		grep -vE "^[[:space:]]*-[-a-z]+[[:space:]]+($GKI_ABI_STRIP)([[:space:]]|$)" "$PCONF" > "$PCONF.tmp"
+		mv "$PCONF.tmp" "$PCONF"
+	fi
+	if [ "${OP13_MEMCOMP:-0}" = 1 ]; then
+		grep -vE '^[[:space:]]*-[-a-z]+[[:space:]]+ZRAM_' "$PCONF" > "$PCONF.tmp"
+		cat "$ROOT/perf/memcomp/gki.conf" >> "$PCONF.tmp"
+		mv "$PCONF.tmp" "$PCONF"
+	fi
 fi
 PERF_SW=
 [ "$PERF" = 1 ] && PERF_SW=$(grep -vE '^[[:space:]]*(#|$)' "$PCONF" | tr '\n' ' ')
 [ -n "$PERF_SW" ] && $C/scripts/config --file "$O/.config" $PERF_SW
 $M olddefconfig >> "$O/../gki-config.log" 2>&1
-CHECK="BPF_UNPRIV_DEFAULT_OFF MEMCG_V1 RD_ZSTD RUST ASHMEM MODVERSIONS GENDWARFKSYMS DEBUG_INFO_DWARF5 DEBUG_INFO_BTF MODULE_ALLOW_BTF_MISMATCH MODULE_SIG_SHA256 CMDLINE_EXTEND NOMOUNT FGETPRIORITY USB_CONFIGFS_RNDIS USB_F_RNDIS $CONTAINER_OPTS"
+CHECK="BPF_UNPRIV_DEFAULT_OFF MEMCG CPUSETS_V1 CGROUP_FREEZER CGROUP_CPUACCT BLK_CGROUP_IOCOST RD_ZSTD RUST ASHMEM MODVERSIONS GENDWARFKSYMS DEBUG_INFO_DWARF5 DEBUG_INFO_BTF MODULE_ALLOW_BTF_MISMATCH MODULE_SIG_SHA256 CMDLINE_EXTEND NOMOUNT FGETPRIORITY USB_CONFIGFS_RNDIS USB_F_RNDIS $CONTAINER_OPTS"
 for c in $CHECK; do
 	grep -q "^CONFIG_$c=y" "$O/.config" || { echo "config_gki: CONFIG_$c did not take"; exit 1; }
 done
@@ -123,4 +166,20 @@ else
 	grep -q '^# CONFIG_SCHED_CLASS_EXT is not set' "$O/.config" || { echo "config_gki: CONFIG_SCHED_CLASS_EXT still on with OP13_HMBIRD=0"; exit 1; }
 	! grep -q '^CONFIG_EXT_GROUP_SCHED=y' "$O/.config" || { echo "config_gki: CONFIG_EXT_GROUP_SCHED still on with OP13_HMBIRD=0"; exit 1; }
 fi
-echo "config_gki: ok ($(grep '^CONFIG_MODULE_SIG_HASH' "$O/.config")$([ "$PERF" = 1 ] && echo ", perf/gki.conf: $(grep -cvE '^[[:space:]]*(#|$)' "$ROOT/perf/gki.conf") switches")$([ "${OP13_MEMCOMP:-0}" = 1 ] && echo ", memcomp"), hmbird $([ "$HMBIRD" = 1 ] && echo on || echo off))"
+if [ "$MEMCG_V2" = 1 ]; then
+	grep -q '^# CONFIG_MEMCG_V1 is not set' "$O/.config" || { echo "config_gki: CONFIG_MEMCG_V1 still on with OP13_MEMCG_V2=1"; exit 1; }
+	grep -q '^CONFIG_OP13_MEMCG_V2=y' "$O/.config" || { echo "config_gki: CONFIG_OP13_MEMCG_V2 did not take"; exit 1; }
+else
+	grep -q '^CONFIG_MEMCG_V1=y' "$O/.config" || { echo "config_gki: CONFIG_MEMCG_V1 did not take"; exit 1; }
+	! grep -q '^CONFIG_OP13_MEMCG_V2=y' "$O/.config" || { echo "config_gki: CONFIG_OP13_MEMCG_V2 still on with OP13_MEMCG_V2=0"; exit 1; }
+fi
+if [ "$GKI_ABI" = 1 ]; then
+	GKI_ABI_ON="SHADOW_CALL_STACK CFI HARDENED_USERCOPY FORTIFY_SOURCE LIST_HARDENED UBSAN UBSAN_TRAP BUG_ON_DATA_CORRUPTION STACKPROTECTOR_STRONG INIT_ON_ALLOC_DEFAULT_ON PREEMPT SCHED_PROXY_EXEC SCHED_CLASS_EXT EXT_GROUP_SCHED SYSVIPC MEMCG BLK_CGROUP_IOCOST"
+	for c in $GKI_ABI_ON; do
+		grep -q "^CONFIG_$c=y" "$O/.config" || { echo "config_gki: OP13_GKI_ABI=1 requires CONFIG_$c=y"; exit 1; }
+	done
+	for c in MEMCG_V1 PREEMPT_LAZY; do
+		! grep -qE "^CONFIG_$c=[ym]" "$O/.config" || { echo "config_gki: OP13_GKI_ABI=1 requires CONFIG_$c=n"; exit 1; }
+	done
+fi
+echo "config_gki: ok ($(grep '^CONFIG_MODULE_SIG_HASH' "$O/.config")$([ "$PERF" = 1 ] && echo ", perf/gki.conf: $(grep -cvE '^[[:space:]]*(#|$)' "$PCONF") switches")$([ "${OP13_MEMCOMP:-0}" = 1 ] && echo ", memcomp"), hmbird $([ "$HMBIRD" = 1 ] && echo on || echo off), memcg $([ "$MEMCG_V2" = 1 ] && echo v2 || echo v1), gki_abi $([ "$GKI_ABI" = 1 ] && echo on || echo off))"

@@ -50,13 +50,40 @@ awk '/^(pswpin|pswpout|pgscan_kswapd|pgscan_direct) /{print "host_"$1"="$2}' /pr
 """
 
 MEMORY = r"""
-group=/dev/memcg/droidspaces/__CONTAINER__
-test -r "$group/memory.stat" || { echo 'No matching v1 memory group' >&2; exit 1; }
-echo memcg_inode=$(stat -c %i "$group")
-readval memcg_failcnt "$group/memory.failcnt"
-awk '/^(total_workingset_refault_anon|total_workingset_refault_file|total_pgmajfault|total_swap|total_rss) / {
-    print "memcg_"$1"="$2
-}' "$group/memory.stat"
+v2=/sys/fs/cgroup/droidspaces/__CONTAINER__
+v1=/dev/memcg/droidspaces/__CONTAINER__
+if [ -r "$v2/memory.current" ]; then
+    echo memcg_version=v2
+    echo memcg_inode=$(stat -c %i "$v2")
+    readval memcg_current "$v2/memory.current"
+    readval memcg_max "$v2/memory.max"
+    readval memcg_low "$v2/memory.low"
+    readval memcg_total_swap "$v2/memory.swap.current"
+    if [ -r "$v2/memory.events" ]; then
+        awk '$1=="max"{print "memcg_failcnt="$2}
+             $1=="low"||$1=="high"||$1=="oom"||$1=="oom_kill"{print "memcg_events_"$1"="$2}' \
+            "$v2/memory.events"
+    fi
+    if [ -r "$v2/memory.stat" ]; then
+        awk '$1=="anon"{print "memcg_total_rss="$2}
+             $1=="pgmajfault"||$1=="workingset_refault_anon"||$1=="workingset_refault_file"{
+                 print "memcg_total_"$1"="$2
+             }' "$v2/memory.stat"
+    fi
+elif [ -r "$v1/memory.stat" ]; then
+    echo memcg_version=v1
+    echo memcg_inode=$(stat -c %i "$v1")
+    readval memcg_current "$v1/memory.usage_in_bytes"
+    readval memcg_max "$v1/memory.limit_in_bytes"
+    readval memcg_low "$v1/memory.soft_limit_in_bytes"
+    readval memcg_failcnt "$v1/memory.failcnt"
+    awk '/^(total_workingset_refault_anon|total_workingset_refault_file|total_pgmajfault|total_swap|total_rss) / {
+        print "memcg_"$1"="$2
+    }' "$v1/memory.stat"
+else
+    echo 'No matching v2 or v1 memory group (check /sys/fs/cgroup/droidspaces/cgroup.subtree_control for +memory)' >&2
+    exit 1
+fi
 """
 
 HEALTH = r"""
@@ -76,6 +103,13 @@ echo modules=$(wc -l < /proc/modules)
 echo manager_pid=$(pidof oplusHmbirdBpfManager)
 echo amplifiers=$(ls /proc/audio_pa_i2c_aging | grep -c '^pa_')
 echo swaps=$(awk 'NR>1{print $1}' /proc/swaps)
+echo dev_memcg_mounted=$(grep -c ' /dev/memcg cgroup ' /proc/mounts || true)
+readval cgroup2_subtree_root /sys/fs/cgroup/cgroup.subtree_control
+readval cgroup2_subtree_apps /sys/fs/cgroup/apps/cgroup.subtree_control
+readval cgroup2_subtree_droidspaces /sys/fs/cgroup/droidspaces/cgroup.subtree_control
+if [ -r /sys/kernel/op13_memcg_v2/status ]; then
+    sed 's/^/op13_memcg_v2./' /sys/kernel/op13_memcg_v2/status
+fi
 echo pstore_mounted=$(grep -c ' /sys/fs/pstore pstore ' /proc/mounts)
 echo pstore_files=$(ls /sys/fs/pstore)
 uart=/proc/device-tree/soc/qcom,qupv3_1_geni_se@ac0000/qcom,qup_uart@a9c000
@@ -184,20 +218,24 @@ def summarize(rows):
               "ds_sched_mode", "ds_sched_active", "ds_sched_enqueue_us", "ds_sched_pressure",
               "ds_sched_preempt_guard", "ds_sched_mem_guard"):
         result[k] = dict(collections.Counter(r.get(k, "unknown") for r in rows))
+    if any("memcg_version" in r for r in rows):
+        result["memcg_version"] = dict(collections.Counter(r.get("memcg_version", "unknown") for r in rows))
     if any("memcg_inode" in r for r in rows):
         if not first.get("memcg_inode") or any(r.get("memcg_inode") != first["memcg_inode"] for r in rows):
             raise ValueError("Memory group disappeared or changed during sampling")
-        for k in ("memcg_total_swap", "memcg_total_rss"):
-            values = [int(r[k]) for r in rows]
-            result[k + "_bytes"] = dict(start=values[0], end=values[-1], peak=max(values))
+        for k in ("memcg_total_swap", "memcg_total_rss", "memcg_current"):
+            if all(r.get(k) for r in rows):
+                values = [int(r[k]) for r in rows]
+                result[k + "_bytes"] = dict(start=values[0], end=values[-1], peak=max(values))
     for k in ("success", "fail", "enable_seq", "nr_rejected", "psi_some_total", "psi_full_total",
               "ds_sched_wakeups", "ds_sched_interactive_hits", "ds_sched_compute_hits",
               "ds_sched_rt_hits", "ds_sched_enqueue_hints", "ds_sched_pressure_windows",
               "ds_sched_pressure_enqueues", "ds_sched_pressure_prime", "ds_sched_pressure_votes",
               "ds_sched_preempt_skips", "ds_sched_preempt_hints", "ds_sched_mem_hits",
               "host_pswpin", "host_pswpout", "host_pgscan_kswapd", "host_pgscan_direct",
-              "memcg_failcnt", "memcg_total_pgmajfault", "memcg_total_workingset_refault_anon",
-              "memcg_total_workingset_refault_file"):
+              "memcg_failcnt", "memcg_events_low", "memcg_events_high", "memcg_events_oom",
+              "memcg_events_oom_kill", "memcg_total_pgmajfault",
+              "memcg_total_workingset_refault_anon", "memcg_total_workingset_refault_file"):
         if first.get(k) and last.get(k):
             result[k + "_delta"] = int(last[k]) - int(first[k])
     if first.get("awake_ns") and last.get("awake_ns"):
@@ -224,6 +262,7 @@ def compare(paths):
         if not kernel:
             raise ValueError(f"Unknown kernel in {path}")
         key = (report["label"], kernel, report["duration"], report.get("container"),
+               tuple(sorted(work.get("memcg_version", {"unknown": 0}))),
                tuple(sorted(work.get("ds_sched_mem_guard", {"unknown": 0}))),
                tuple(sorted(work.get("ds_sched_mode", {"unknown": 0}))),
                tuple(sorted(work.get("ds_sched_preempt_guard", {"unknown": 0}))),
@@ -242,7 +281,9 @@ def compare(paths):
                        "ds_sched_preempt_skips_delta", "ds_sched_preempt_hints_delta",
                        "ds_sched_mem_hits_delta", "memcg_total_pgmajfault_delta",
                        "memcg_total_workingset_refault_anon_delta", "memcg_total_workingset_refault_file_delta",
-                       "memcg_failcnt_delta", "host_pswpin_delta", "host_pswpout_delta",
+                       "memcg_failcnt_delta", "memcg_events_high_delta",
+                       "memcg_events_oom_delta", "memcg_events_oom_kill_delta",
+                       "host_pswpin_delta", "host_pswpout_delta",
                        "host_pgscan_kswapd_delta", "host_pgscan_direct_delta"):
             values = [v for r in runs if (v := (r.get("battery_C", {}).get("peak")
                       if metric == "peak_battery_C" else r.get(metric))) is not None]
@@ -254,7 +295,7 @@ def compare(paths):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--serial")
-    ap.add_argument("--container", help="Droidspaces v1 memory group name, e.g. Ubuntu26")
+    ap.add_argument("--container", help="Droidspaces memory group name (CGv2 or CGv1), e.g. Ubuntu26")
     ap.add_argument("--duration", type=int, default=0, help="active workload seconds")
     ap.add_argument("--interval", type=int, default=5)
     ap.add_argument("--label", default="check")
