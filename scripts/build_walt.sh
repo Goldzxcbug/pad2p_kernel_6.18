@@ -24,7 +24,7 @@ LOG=$ROOT/out/walt-log
 # 由 build_vendor.sh 在二次重试之后调用，因其依赖 oplus_locking_strategy（g_opt_enable），而后者在
 # OnePlus 13 树中直到二次重试才构建完成（test-88 曾报符号未定义）
 MODE=${1:-}
-HMBIRD=${OP13_HMBIRD:-1}
+HMBIRD=${OP13_HMBIRD:-0}
 [ -f "$S/Module.symvers" ] || { echo "build_walt: build the SoC modules first"; exit 1; }
 CONF=$W/soc-autoconf.h
 if [ "$MODE" = hmbird ]; then

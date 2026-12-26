@@ -99,6 +99,100 @@ EDITS = [
      "\tboost_util = walt_cl_boost_util(wg_cpu->cpu, boost_util, wg_cpu->walt_load.ed_active);\n"
      "#endif\n\n"
      "\tif (boost_util && boost_util >= *cur_util) {\n"),
+    # Linux 6.18 Proxy Execution（CONFIG_SCHED_PROXY_EXEC）：
+    # 1) proxy_migrate_task() / move_queued_task_locked() / do_activate_blocked_waiter() 会通过
+    #    proxy_set_task_cpu() 把阻塞在锁上的 donor 任务迁移到锁持有者所在的 CPU（允许超出 donor
+    #    的 cpus_ptr 及 32-bit EL0 掩码，donor 仅贡献调度时间片，绝不会在该 CPU 上实际执行，
+    #    唤醒时由 proxy_needs_return() 迁回 wake_cpu / 亲和 CPU）。因此对 task_is_blocked(p)
+    #    跳过 cpus_ptr 与 32-bit CPU 的 WALT_BUG 断言；
+    # 2) do_activate_blocked_waiter()（core.c）在仅持有 p->pi_lock（未持有 src_rq->lock）、
+    #    p->on_rq == 0 且 p->__state != TASK_WAKING 的情况下调用 proxy_set_task_cpu()，其锁语义与
+    #    try_to_wake_up() 的 TASK_WAKING 路径完全一致：放行 !on_rq && task_is_blocked(p) 并在
+    #    migrate_busy_time_subtraction() 内对称加/解 src_rq->lock；
+    # 3) 对齐上游 fair.c:can_migrate_task()，禁止 WALT 负载均衡器与主动迁移器拉走 task_is_blocked(p)
+    #    的 proxy donor 任务（避免把它从锁持有者 CPU 拉走或触发 set_task_cpu 警告）。
+    ("walt.c",
+     "\tbool double_migrate = false;\n\n"
+     "\tif (!p->on_rq && READ_ONCE(p->__state) != TASK_WAKING) {\n"
+     "\t\tWALT_BUG(WALT_BUG_WALT, p,\n"
+     "\t\t\t\t\"CPU%d: %s task %s(%d)'s state=0x%x src_rq=%d p->on_rq=%d\",\n"
+     "\t\t\t\traw_smp_processor_id(), __func__, p->comm, p->pid,\n"
+     "\t\t\t\tREAD_ONCE(p->__state), src_rq->cpu, p->on_rq);\n\n"
+     "\t\treturn;\n"
+     "\t}\n\n"
+     "\tpstate = READ_ONCE(p->__state);\n\n"
+     "\tif (pstate == TASK_WAKING)\n"
+     "\t\traw_spin_rq_lock(src_rq);\n",
+     "\tbool double_migrate = false;\n"
+     "\tint on_rq = READ_ONCE(p->on_rq);\n"
+     "\tbool blocked_off_rq, lock_src_rq;\n\n"
+     "\tpstate = READ_ONCE(p->__state);\n"
+     "\tblocked_off_rq = !on_rq && task_is_blocked(p);\n\n"
+     "\tif (!on_rq && pstate != TASK_WAKING && !blocked_off_rq) {\n"
+     "\t\tWALT_BUG(WALT_BUG_WALT, p,\n"
+     "\t\t\t\t\"CPU%d: %s task %s(%d)'s state=0x%x src_rq=%d p->on_rq=%d\",\n"
+     "\t\t\t\traw_smp_processor_id(), __func__, p->comm, p->pid,\n"
+     "\t\t\t\tpstate, src_rq->cpu, on_rq);\n\n"
+     "\t\treturn;\n"
+     "\t}\n\n"
+     "\tlock_src_rq = (pstate == TASK_WAKING) || blocked_off_rq;\n"
+     "\tif (lock_src_rq)\n"
+     "\t\traw_spin_rq_lock(src_rq);\n"),
+    ("walt.c",
+     "\twts->prev_cpu = task_cpu(p);\n\n"
+     "\tif (pstate == TASK_WAKING)\n"
+     "\t\traw_spin_rq_unlock(src_rq);\n"
+     "}\n",
+     "\twts->prev_cpu = task_cpu(p);\n\n"
+     "\tif (lock_src_rq)\n"
+     "\t\traw_spin_rq_unlock(src_rq);\n"
+     "}\n"),
+    ("walt.c",
+     "\tmigrate_busy_time_subtraction(p, (int) new_cpu);\n\n"
+     "\tif (!cpumask_test_cpu(new_cpu, p->cpus_ptr))\n"
+     "\t\tWALT_BUG(WALT_BUG_WALT, p, \"selecting unaffined cpu=%d comm=%s(%d) affinity=0x%lx\",\n"
+     "\t\t\t new_cpu, p->comm, p->pid, (*(cpumask_bits(p->cpus_ptr))));\n\n"
+     "\tif (!cpumask_empty(system_32bit_el0_cpumask())) {\n"
+     "\t\tif (!p->in_execve &&\n"
+     "\t\t\tis_compat_thread(task_thread_info(p)) &&\n"
+     "\t\t\t!cpumask_test_cpu(new_cpu, system_32bit_el0_cpumask()))\n"
+     "\t\t\tWALT_BUG(WALT_BUG_WALT, p,\n"
+     "\t\t\t\t\"selecting non 32 bit cpu=%d comm=%s(%d) 32bit_cpus=0x%lx\",\n"
+     "\t\t\t\tnew_cpu, p->comm, p->pid, (*(cpumask_bits(system_32bit_el0_cpumask()))));\n"
+     "\t}\n",
+     "\tmigrate_busy_time_subtraction(p, (int) new_cpu);\n\n"
+     "\t/* op13: 6.18 proxy-exec migrates blocked donors to the lock owner's CPU (scripts/walt_fix.py) */\n"
+     "\tif (task_is_blocked(p))\n"
+     "\t\treturn;\n\n"
+     "\tif (!cpumask_test_cpu(new_cpu, p->cpus_ptr))\n"
+     "\t\tWALT_BUG(WALT_BUG_WALT, p, \"selecting unaffined cpu=%d comm=%s(%d) affinity=0x%lx\",\n"
+     "\t\t\t new_cpu, p->comm, p->pid, (*(cpumask_bits(p->cpus_ptr))));\n\n"
+     "\tif (!cpumask_empty(system_32bit_el0_cpumask())) {\n"
+     "\t\tif (!p->in_execve &&\n"
+     "\t\t\tis_compat_thread(task_thread_info(p)) &&\n"
+     "\t\t\t!cpumask_test_cpu(new_cpu, system_32bit_el0_cpumask()))\n"
+     "\t\t\tWALT_BUG(WALT_BUG_WALT, p,\n"
+     "\t\t\t\t\"selecting non 32 bit cpu=%d comm=%s(%d) 32bit_cpus=0x%lx\",\n"
+     "\t\t\t\tnew_cpu, p->comm, p->pid, (*(cpumask_bits(system_32bit_el0_cpumask()))));\n"
+     "\t}\n"),
+    ("walt_lb.c",
+     "\tif (p->se.sched_delayed)\n"
+     "\t\treturn false;\n",
+     "\tif (p->se.sched_delayed || task_is_blocked(p))\t/* op13: 6.18 proxy-exec (scripts/walt_fix.py) */\n"
+     "\t\treturn false;\n"),
+    ("walt_lb.c",
+     "\t\t\tif (cpumask_test_cpu(dst_cpu, p->cpus_ptr) &&\n"
+     "\t\t\t\t\t!p->se.sched_delayed &&\n"
+     "\t\t\t\t\tneed_active_lb(p, dst_cpu, src_cpu)) {\n",
+     "\t\t\tif (cpumask_test_cpu(dst_cpu, p->cpus_ptr) &&\n"
+     "\t\t\t\t\t!p->se.sched_delayed && !task_is_blocked(p) &&\n"
+     "\t\t\t\t\tneed_active_lb(p, dst_cpu, src_cpu)) {\n"),
+    ("walt_lb.c",
+     "\tif (task_on_rq_queued(push_task) &&\n"
+     "\t\t\tREAD_ONCE(push_task->__state) == TASK_RUNNING &&\n",
+     "\tif (task_on_rq_queued(push_task) &&\n"
+     "\t\t\tREAD_ONCE(push_task->__state) == TASK_RUNNING &&\n"
+     "\t\t\t!task_is_blocked(push_task) &&\n"),
     # 一加 core_ctl.c 在 apply_limits() 的 !CONFIG_OPLUS_FEATURE_SCHED_EXT 分支遗漏了 return 语句，
     # 导致 `if (!cluster->enable)` 意外吞掉了后续的 pipeline 检查。
     ("core_ctl.c",
@@ -183,7 +277,7 @@ HMBIRD_EDITS = [
 def main(argv):
     d = argv[1]
     edits = list(EDITS)
-    if os.environ.get("OP13_HMBIRD", "1") == "1":
+    if os.environ.get("OP13_HMBIRD", "0") == "1":
         edits.extend(HMBIRD_EDITS)
     n = bad = 0
     for name, old, new in edits:

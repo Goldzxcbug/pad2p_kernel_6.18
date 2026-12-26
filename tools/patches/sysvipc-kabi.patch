@@ -1,5 +1,5 @@
 diff --git a/include/linux/sched.h b/include/linux/sched.h
-index 200bbe06c..64c353bfb 100644
+index 200bbe06c..8a1f3d210 100644
 --- a/include/linux/sched.h
 +++ b/include/linux/sched.h
 @@ -1205,10 +1205,7 @@ struct task_struct {
@@ -10,17 +10,18 @@ index 200bbe06c..64c353bfb 100644
 -	struct sysv_sem			sysvsem;
 -	struct sysv_shm			sysvshm;
 -#endif
-+	/* sysvsem/sysvshm moved to ANDROID_KABI_RESERVE(1..3) below to preserve GKI ABI */
++	/* sysvsem/sysvshm moved to ANDROID_KABI_RESERVE(1..2) below to preserve GKI ABI & CRC */
  #ifdef CONFIG_DETECT_HUNG_TASK
  	unsigned long			last_switch_count;
  	unsigned long			last_switch_time;
-@@ -1695,9 +1692,14 @@ struct task_struct {
+@@ -1695,9 +1692,15 @@ struct task_struct {
  	 */
  	struct callback_head		l1d_flush_kill;
  #endif
 +#ifdef CONFIG_SYSVIPC
 +	ANDROID_KABI_USE(1, struct sysv_sem sysvsem);
-+	_ANDROID_KABI_REPLACE(ANDROID_KABI_RESERVE(2); ANDROID_KABI_RESERVE(3), struct sysv_shm sysvshm);
++	ANDROID_KABI_USE(2, struct sysv_shm *sysvshm);
++	ANDROID_KABI_RESERVE(3);
 +#else
  	ANDROID_KABI_RESERVE(1);
  	ANDROID_KABI_RESERVE(2);
@@ -29,3 +30,78 @@ index 200bbe06c..64c353bfb 100644
  	ANDROID_KABI_RESERVE(4);
  
  #ifdef CONFIG_RV
+diff --git a/include/linux/shm.h b/include/linux/shm.h
+index 55754f85a..3a25f1e7d 100644
+--- a/include/linux/shm.h
++++ b/include/linux/shm.h
+@@ -17,7 +17,7 @@ struct sysv_shm {
+ long do_shmat(int shmid, char __user *shmaddr, int shmflg, unsigned long *addr,
+ 	      unsigned long shmlba);
+ void exit_shm(struct task_struct *task);
+-#define shm_init_task(task) INIT_LIST_HEAD(&(task)->sysvshm.shm_clist)
++#define shm_init_task(task) ((task)->sysvshm = NULL)
+ #else
+ struct sysv_shm {
+ 	/* empty */
+diff --git a/ipc/shm.c b/ipc/shm.c
+index 1e542a7a1..7d2a840f3 100644
+--- a/ipc/shm.c
++++ b/ipc/shm.c
+@@ -445,17 +445,24 @@ void exit_shm(struct task_struct *task)
+ void exit_shm(struct task_struct *task)
+ {
++	if (!task->sysvshm)
++		return;
++
+ 	for (;;) {
+ 		struct shmid_kernel *shp;
+ 		struct ipc_namespace *ns;
+ 
+ 		task_lock(task);
+ 
+-		if (list_empty(&task->sysvshm.shm_clist)) {
++		if (list_empty(&task->sysvshm->shm_clist)) {
++			struct sysv_shm *shm = task->sysvshm;
++
++			task->sysvshm = NULL;
+ 			task_unlock(task);
++			kfree(shm);
+ 			break;
+ 		}
+ 
+-		shp = list_first_entry(&task->sysvshm.shm_clist, struct shmid_kernel,
++		shp = list_first_entry(&task->sysvshm->shm_clist, struct shmid_kernel,
+ 				shm_clist);
+ 
+ 		/*
+@@ -721,6 +728,21 @@ static int newseg(struct ipc_namespace *ns, struct ipc_params *params)
+ 			ns->shm_tot + numpages > ns->shm_ctlall)
+ 		return -ENOSPC;
+ 
++	if (unlikely(!current->sysvshm)) {
++		struct sysv_shm *shm = kmalloc(sizeof(*shm), GFP_KERNEL_ACCOUNT);
++
++		if (unlikely(!shm))
++			return -ENOMEM;
++		INIT_LIST_HEAD(&shm->shm_clist);
++		task_lock(current);
++		if (likely(!current->sysvshm)) {
++			current->sysvshm = shm;
++			shm = NULL;
++		}
++		task_unlock(current);
++		kfree(shm);
++	}
++
+ 	shp = kmalloc(sizeof(*shp), GFP_KERNEL_ACCOUNT);
+ 	if (unlikely(!shp))
+ 		return -ENOMEM;
+@@ -784,7 +806,7 @@ static int newseg(struct ipc_namespace *ns, struct ipc_params *params)
+ 	shp->ns = ns;
+ 
+ 	task_lock(current);
+-	list_add(&shp->shm_clist, &current->sysvshm.shm_clist);
++	list_add(&shp->shm_clist, &current->sysvshm->shm_clist);
+ 	task_unlock(current);
+ 
+ 	/*

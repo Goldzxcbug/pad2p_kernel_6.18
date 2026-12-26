@@ -14,18 +14,23 @@
 #   -h, --help              显示此帮助信息
 #
 # 环境变量开关（默认值）：
-#   OP13_HMBIRD=1           启用 HMBird II 补丁/SELinux/模块（0 = 纯 WALT，仍保持 GKI ABI）
-#   OP13_PERF=1             启用兼容 ABI 的性能调优（perf/gki.conf）
-#   OP13_MEMCOMP=0          使用 memcomp 替代 zram（需同时启用 OP13_PERF=1）
-#   OP13_KNAME=             自定义内核版本后缀（默认：-android17-6-Gold_bug）
+#   OP13_HMBIRD=0           启用风驰游戏内核 / HMBird II（0 = 默认纯 WALT，开/关均保持 GKI ABI）
+#   OP13_STRICT_GKI=1       对齐 Google KMI 基线（双层 10,113/10,113 KMI CRC、26 项结构体与默认硬化）
+#   OP13_MEMCOMP=0          使用 memcomp 替代 zram（与 OP13_STRICT_GKI=1 互斥）
+#   OP13_KNAME=             自定义内核版本后缀（默认：-android17-6.18-kg6-Gold_Bug）
 #   OP13_LOGGER=0           启用 bring-up 阶段 ramoops/deadline/hold-reboot 日志器（1 = 调试模式）
+#   OP13_BBR3=1             启用 BBRv3 拥塞控制与 fq 队列（严格 KMI 下自动使用零偏移兼容版）
+#   OP13_ADIOS=1            启用 ADIOS I/O 调度器（严格 KMI 下同时保留 BFQ/BLK_ICQ/BLK_WBT）
+#   OP13_AUTOFDO=1          启用编译器与代码生成优化（Oryon-1、Polly、AutoFDO、ARMv8 NEON LZ4）
+#   OP13_BACKPORTS=1        启用上游热路径回移与系统调优（MM/FS/SLUB Sheaves/BBML2/RCU）
+#   OP13_PERF=              兼容旧总开关（显式设为 0 时将 BBR3/ADIOS/AUTOFDO/BACKPORTS 默认置 0）
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 STAGES=(gki soc tp oplus extra vendor display bootimg ak3)
 
 usage() {
-	sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
+	sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 stage_index() {

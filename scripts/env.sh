@@ -7,13 +7,20 @@ REF=$ROOT/ref_8550/kernel-6.18	# 参考移植仓库的辅助脚本
 J=${JOBS:-$(nproc)}
 
 # 集中管理的构建开关（主线始终采用 Google GKI 6.18 ABI + memcg v2）。
-OP13_LOGGER=${OP13_LOGGER:-0}
-OP13_PERF=${OP13_PERF:-1}
+# 保留 OP13_PERF 作为旧总开关的向后兼容默认值；各项改进均可独立控制。
+OP13_HMBIRD=${OP13_HMBIRD:-0}
+OP13_STRICT_GKI=${OP13_STRICT_GKI:-1}
 OP13_MEMCOMP=${OP13_MEMCOMP:-0}
-OP13_HMBIRD=${OP13_HMBIRD:-1}
-export OP13_LOGGER OP13_PERF OP13_MEMCOMP OP13_HMBIRD
-if [ "$OP13_MEMCOMP" = 1 ] && [ "$OP13_PERF" != 1 ]; then
-	echo "env.sh: OP13_MEMCOMP=1 requires OP13_PERF=1" >&2
+OP13_LOGGER=${OP13_LOGGER:-0}
+_OP13_PERF_DEF=${OP13_PERF:-1}
+OP13_BBR3=${OP13_BBR3:-$_OP13_PERF_DEF}
+OP13_ADIOS=${OP13_ADIOS:-$_OP13_PERF_DEF}
+OP13_AUTOFDO=${OP13_AUTOFDO:-$_OP13_PERF_DEF}
+OP13_BACKPORTS=${OP13_BACKPORTS:-$_OP13_PERF_DEF}
+OP13_PERF=${OP13_PERF:-$([ "$OP13_BBR3$OP13_ADIOS$OP13_AUTOFDO$OP13_BACKPORTS" != "0000" ] && echo 1 || echo 0)}
+export OP13_HMBIRD OP13_STRICT_GKI OP13_MEMCOMP OP13_LOGGER OP13_BBR3 OP13_ADIOS OP13_AUTOFDO OP13_BACKPORTS OP13_PERF
+if [ "$OP13_STRICT_GKI" = 1 ] && [ "$OP13_MEMCOMP" = 1 ]; then
+	echo "env.sh: OP13_STRICT_GKI=1 cannot be combined with OP13_MEMCOMP=1" >&2
 	return 1 2>/dev/null || exit 1
 fi
 
@@ -53,12 +60,14 @@ export KBUILD_BUILD_TIMESTAMP="Sat Nov 21 00:00:00 UTC 2026"
 # KCPPFLAGS：Android 官方构建传给内核及所有 vendor 模块的统一宏定义（Kleaf 的 COMMON_KCFLAGS、
 # SoC 仓库的 build.config.common）：vendor 代码据此选择 Android 分支路径（如 qcacld 的 IOMMU 配置、
 # cnss 等；必须用 KCPPFLAGS 而非 KCFLAGS，因为后续脚本会覆写 KCFLAGS）
-KMAKE=(make -C "$C" O="$O" ARCH=arm64 LLVM=1 LLVM_IAS=1 LOCALVERSION= KCPPFLAGS=-D__ANDROID_COMMON_KERNEL__)
-# 性能调优使用的 AutoFDO 采样配置（perf/kernel.afdo，OP13_PERF=1；参见 tools/perf_tune.py）：
+# KBUILD_GENDWARFKSYMS_STABLE=1：启用 gendwarfksyms --stable 模式，使 ANDROID_KABI_USE /
+# ANDROID_KABI_IGNORE 规则在计算 KMI 符号 CRC 时生效，维持与 Google 官方预编译模块的一致性。
+KMAKE=(make -C "$C" O="$O" ARCH=arm64 LLVM=1 LLVM_IAS=1 LOCALVERSION= KBUILD_GENDWARFKSYMS_STABLE=1 KCPPFLAGS=-D__ANDROID_COMMON_KERNEL__)
+# 编译器优化使用的 AutoFDO 采样配置（perf/kernel.afdo，OP13_AUTOFDO=1；参见 tools/perf_tune.py）：
 # 仅用于内核主构建及其重链接阶段（build_gki.sh、build_bootimg.sh）——未采样到的函数会被视为冷路径，
 # 因此树外模块不启用 AutoFDO。重链接时也必须传入，否则所有目标文件会被无 AutoFDO 地重新编译
 AFDO=()
-if [ "${OP13_PERF:-1}" = 1 ]; then
+if [ "${OP13_AUTOFDO:-1}" = 1 ]; then
 	if [ "${OP13_AFDO:-}" = "none" ]; then
 		:
 	elif [ -n "${OP13_AFDO:-}" ]; then
@@ -77,13 +86,23 @@ mods_drop() {
 	printf '%s ' "${OP13_SKIP_WLAN_VARIANTS-qca_cld3_kiwi_v2 qca_cld3_peach}"
 	# 关闭 HMBird II（OP13_HMBIRD=0）时排除 oplus_bsp_sched_ext，确保既不构建也不打包
 	# HMBird II 或 OnePlus 13 的 /proc/hmbird_sched 占位模块。
-	[ "${OP13_HMBIRD:-1}" = 1 ] || printf '%s ' oplus_bsp_sched_ext
-	cat "${f[@]}" | grep -vE '^[[:space:]]*(#|$)' | tr '\n' ' '
+	[ "${OP13_HMBIRD:-0}" = 1 ] || printf '%s ' oplus_bsp_sched_ext
+	# OP13_STRICT_GKI=1 时关闭 CONFIG_TLS（维持 netns_mib=112B），从原厂期望列表中排除 tls；
+	# 同时从 device/op13/mods-drop.txt 中恢复 5 个提供官方 KMI 符号（共 72 项）的 GKI 模块
+	# （can_dev/can/6lowpan/ieee802154/mac802154，与原厂 system_dlkm.load 一致），
+	# 使最终镜像本身同样满足 10,113/10,113 全量 abi.stg KMI 符号。
+	if [ "${OP13_STRICT_GKI:-1}" = 1 ]; then
+		printf '%s ' tls
+		cat "${f[@]}" | grep -vE '^[[:space:]]*(#|$)' \
+			| grep -vxE 'can_dev|can|6lowpan|ieee802154|mac802154' | tr '\n' ' '
+	else
+		cat "${f[@]}" | grep -vE '^[[:space:]]*(#|$)' | tr '\n' ' '
+	fi
 }
 
 # oplus_features_config OUT：根据当前构建开关过滤 device/op13/oplus-features.config。
 oplus_features_config() {
-	if [ "${OP13_HMBIRD:-1}" = 1 ]; then
+	if [ "${OP13_HMBIRD:-0}" = 1 ]; then
 		cp "$ROOT/device/op13/oplus-features.config" "$1"
 	else
 		grep -vE '^CONFIG_OPLUS_FEATURE_SCHED_EXT=' "$ROOT/device/op13/oplus-features.config" > "$1"
@@ -113,7 +132,7 @@ soc_autoconf() {
 	# 在 modpost 阶段失败并拖垮整包构建（run 45427714881）。GPU 不应依赖可能未构建的内存统计模块。
 	local drop=" "
 	[ "$2" = techpacks ] && drop="$drop CONFIG_OPLUS_FEATURE_MM_OSVELTE "
-	[ "${OP13_HMBIRD:-1}" = 1 ] || drop="$drop CONFIG_OPLUS_FEATURE_SCHED_EXT "
+	[ "${OP13_HMBIRD:-0}" = 1 ] || drop="$drop CONFIG_OPLUS_FEATURE_SCHED_EXT "
 	awk -F= -v drop="$drop" '/^CONFIG_/ && !index(drop, " " $1 " ") { n = $1; if ($2 == "m") n = n "_MODULE"; printf "#ifndef %s\n#define %s 1\n#endif\n", n, n }' \
 		"$ROOT/device/op13/oplus-features.config" >> "$1"
 }

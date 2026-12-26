@@ -20,6 +20,26 @@ for cfg in CONFIG_SHADOW_CALL_STACK CONFIG_HARDENED_USERCOPY CONFIG_FORTIFY_SOUR
 done
 grep -q '^# CONFIG_MEMCG_V1 is not set' "$O/.config" \
 	|| { echo "build_gki: CONFIG_MEMCG_V1 must be disabled"; exit 1; }
+if [ "$OP13_STRICT_GKI" = 1 ]; then
+	for cfg in CONFIG_IOSCHED_BFQ CONFIG_BLK_ICQ CONFIG_BLK_WBT CONFIG_DAMON \
+		CONFIG_RCU_LAZY_DEFAULT_OFF CONFIG_MODULE_SIG_SHA1 CONFIG_ARM_ARCH_TIMER_OOL_WORKAROUND \
+		CONFIG_HWMON CONFIG_NVME_HWMON CONFIG_THERMAL_HWMON; do
+		grep -q "^${cfg}=y" "$O/.config" \
+			|| { echo "build_gki: strict GKI requires ${cfg}=y"; exit 1; }
+	done
+	for cfg in CONFIG_CORESIGHT CONFIG_CORESIGHT_SOURCE_ETM4X CONFIG_CORESIGHT_TRBE CONFIG_CORESIGHT_LINKS_AND_SINKS; do
+		grep -q "^${cfg}=m" "$O/.config" \
+			|| { echo "build_gki: strict GKI requires ${cfg}=m"; exit 1; }
+	done
+	for cfg in CONFIG_BPF_STREAM_PARSER CONFIG_TLS; do
+		! grep -qE "^${cfg}=[ym]" "$O/.config" \
+			|| { echo "build_gki: strict GKI requires ${cfg} disabled"; exit 1; }
+	done
+	python3 -I "$ROOT/tools/check_gki_abi.py" --check-stg --strict --symvers "$O/Module.symvers" --vmlinux-target "$O/vmlinux"
+	if [ "$OP13_BBR3" = 1 ]; then
+		python3 -I "$ROOT/tools/test_bbr3.py"
+	fi
+fi
 awk '$3 == "op13_memcg_v2_on_policy_load" { found = 1 } END { exit !found }' "$O/System.map" \
 	|| { echo "build_gki: vmlinux lacks op13_memcg_v2_on_policy_load"; exit 1; }
 grep -aFq "SELinux: k618 applied memcg v2 compatibility rules" "$O/arch/arm64/boot/Image" \
@@ -65,7 +85,7 @@ if [ -n "${OP13_KNAME:-}" ]; then
 	*) echo "build_gki: kernel release is $rel"; exit 1 ;;
 	esac
 else
-	grep -qE '^6\.18\.[0-9]+-android17-[0-9]+-Gold_bug$' "$O/include/config/kernel.release" \
+	grep -qE '^6\.18\.[0-9]+-android17-6\.18-kg[0-9]+-Gold_Bug$' "$O/include/config/kernel.release" \
 		|| { echo "build_gki: kernel release is $rel"; exit 1; }
 fi
 

@@ -6,7 +6,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
 # 路径 | 仓库 URL | 固定提交 [| 镜像地址：主 URL 无响应时尝试拉取相同提交]
-HMBIRD=${OP13_HMBIRD:-1}
+HMBIRD=${OP13_HMBIRD:-0}
 GKI_INPUTS=(
 	"src/fgetpriority|https://github.com/aerath-stuff/fgetpriority.git|a02e9b38495a9e6fddc6452e6ea7fc273e871c67"
 	# ACK android17-6.18-lts（6.18.70，test-99；此前为 6.18.68，32ad3c73f569）

@@ -21,6 +21,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 C = PERF = None
 changed = []
@@ -60,10 +62,57 @@ def clang_takes(*flags):
     return r.returncode == 0
 
 
+# 在 OP13_STRICT_GKI=1（--strict-gki）下跳过的会改动公开结构体/枚举/KMI CRC 的补丁
+STRICT_GKI_SKIP_PATCHES = {
+    "0002-bbr3.patch",
+    "0009-fs-pipe-epollet-selective-wakeup.patch",
+    "0010-net-tcp-accecn-7.0-completion-and-unlock.patch",
+}
+
+
 # ---- ADIOS 与 BBRv3（perf/patches）；新版内核热路径（perf/backports）；memcomp ----
-def patches(d):
+def strict_bbr3():
+    """只提取上游算法，独立编译，保留 ACK 的 bbr_* kfunc 和 GKI 头文件。"""
+    core = Path(PERF, "strict/bbr3-core.patch")
+    algo = Path(PERF, "strict/bbr3-algorithm.patch")
+    upstream = Path(PERF, "patches/0002-bbr3.patch")
+    src = "net/ipv4/tcp_bbr.c"
+    dst = "net/ipv4/tcp_bbr3.c"
+    git = ["git", "-C", C, "apply"]
+    applied = subprocess.run(git + ["--reverse", "--check", core], capture_output=True).returncode == 0
+    if not applied:
+        subprocess.run(git + ["--check", core], check=True)
+
+    # 在临时目录中只应用 tcp_bbr.c，避免公开结构体的补丁进入源码树。
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp, src)
+        work.parent.mkdir(parents=True)
+        shutil.copyfile(path(src), work)
+        apply = ["git", "apply", "--include=" + src]
+        if applied:
+            subprocess.run(apply + ["--reverse", core], cwd=tmp, check=True)
+        for patch in (upstream, algo):
+            subprocess.run(apply + [patch], cwd=tmp, check=True)
+        # 隔离 v3 私有类型与函数名，保留 info->bbr_* 的 UAPI 成员名。
+        code = re.sub(r"(?<!->)\bbbr_", "bbr3_", work.read_text())
+        code = re.sub(r"\bstruct bbr\b", "struct bbr3", code)
+        if "struct tcp_congestion_ops tcp_bbr3_cong_ops " not in code:
+            sys.exit("perf_tune: failed to generate strict BBRv3")
+    exists = Path(C, dst).exists()
+    if exists and read(dst) != code:
+        sys.exit(f"perf_tune: unexpected {dst}, refusing to overwrite")
+    if not applied:
+        subprocess.run(git + [core], check=True)
+        changed.append(core.name)
+    if not exists:
+        write(dst, code)
+
+
+def patches(d, skip=()):
     for p in sorted(os.listdir(os.path.join(PERF, d))):
         if not p.endswith(".patch"):
+            continue
+        if p in skip:
             continue
         pp = os.path.join(PERF, d, p)
         git = ["git", "-C", C, "apply"]
@@ -648,21 +697,54 @@ def binder_debug():
 
 def main(argv):
     global C, PERF
+    strict_gki = ("--strict-gki" in argv[3:]) or (os.environ.get("OP13_STRICT_GKI") == "1")
+    perf_def = os.environ.get("OP13_PERF", "1")
+    en_bbr3 = os.environ.get("OP13_BBR3", perf_def) == "1"
+    en_adios = os.environ.get("OP13_ADIOS", perf_def) == "1"
+    en_autofdo = os.environ.get("OP13_AUTOFDO", perf_def) == "1"
+    en_backports = os.environ.get("OP13_BACKPORTS", perf_def) == "1"
+    en_memcomp = os.environ.get("OP13_MEMCOMP", "0") == "1"
+
     C, PERF = os.path.abspath(argv[1]), os.path.abspath(argv[2])
-    patches("patches")
-    codegen()
-    autofdo()
-    lz4()
-    tunables()
-    fault_retry()
-    memcomp()
-    patches("backports")
-    sheaves()
-    bbml2()
-    bootloader_args()
-    hot_text()
-    binder_debug()
-    print(f"perf_tune: {len(changed)} changes" + (f" ({', '.join(sorted(set(changed)))})" if changed else ""))
+    skip = set(STRICT_GKI_SKIP_PATCHES) if strict_gki else set()
+    if not en_adios:
+        skip.add("0001-adios.patch")
+    if not en_bbr3:
+        skip.add("0002-bbr3.patch")
+        # 0010 AccECN 回移依赖 0002-bbr3.patch 的上下文
+        skip.add("0010-net-tcp-accecn-7.0-completion-and-unlock.patch")
+
+    if en_adios or (en_bbr3 and not strict_gki):
+        patches("patches", skip=skip)
+    if en_bbr3 and strict_gki:
+        strict_bbr3()
+    if en_autofdo:
+        codegen()
+        autofdo()
+        lz4()
+    if en_backports:
+        tunables()
+        if not strict_gki:
+            fault_retry()
+    if en_memcomp:
+        memcomp()
+    if en_backports:
+        patches("backports", skip=skip)
+        sheaves()
+        bbml2()
+        bootloader_args()
+    if en_autofdo:
+        hot_text()
+    if en_backports:
+        binder_debug()
+    flags = []
+    if strict_gki:
+        flags.append("strict-gki")
+    for k, on in (("bbr3", en_bbr3), ("adios", en_adios), ("autofdo", en_autofdo), ("backports", en_backports), ("memcomp", en_memcomp)):
+        if on:
+            flags.append(k)
+    mode = f" [{','.join(flags)}]" if flags else ""
+    print(f"perf_tune{mode}: {len(changed)} changes" + (f" ({', '.join(sorted(set(changed)))})" if changed else ""))
     return 0
 
 

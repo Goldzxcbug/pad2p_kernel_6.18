@@ -4,23 +4,23 @@ on:
   workflow_dispatch:
     inputs:
       hmbird:
-        description: 启用风驰游戏内核 / HMBird II（关闭后为纯 WALT，两者均保持 Google GKI 6.18 ABI 兼容）
+        description: 1. 启用风驰游戏内核 | HMBird II（默认关闭；关闭为纯 WALT，开/关均保持 Google GKI 6.18 ABI 兼容）
         type: boolean
-        default: true
-      perf:
-        description: 启用 ABI 安全性能调优（perf/gki.conf、BBRv3、ADIOS、AutoFDO 与上游回移补丁）
+        default: false
+      strict_gki:
+        description: 2. 对齐 Google KMI 基线（默认打开：双层 10,113/10,113 abi.stg KMI CRC + module_layout=0xee9c6aa0 + ACK 原生 CoreSight/HWMON + 官方默认硬化）
         type: boolean
         default: true
       memcomp:
-        description: 使用 memcomp 替代 zram（perf/memcomp；实验性，依赖 perf）
+        description: 3. 使用 memcomp 替代 zram（perf/memcomp；实验性，与对齐 Google KMI 基线互斥）
         type: boolean
         default: false
       kname:
-        description: 自定义内核版本后缀（OP13_KNAME；留空默认 -android17-6-Gold_bug）
+        description: 4. 自定义内核版本后缀（OP13_KNAME；默认 -android17-6.18-kg6-Gold_Bug）
         type: string
-        default: ''
+        default: '-android17-6.18-kg6-Gold_Bug'
       ksu_lkm:
-        description: 可选本地编译 KernelSU LKM（默认 none；官方 android17-6.18-kg6 .ko 可直接加载）
+        description: 5. 可选本地编译 KernelSU LKM（默认 none；官方 android17-6.18-kg6 .ko 可直接加载）
         type: choice
         default: none
         options:
@@ -30,9 +30,25 @@ on:
           - kernelsu
           - bakasu
       logger:
-        description: 启用启动排障日志（早期 ramoops、锁头日志、超时 dump、拦截自动重启；tools/prep_logger.sh）
+        description: 6. 启用启动排障日志（早期 ramoops、锁头日志、超时 dump、拦截自动重启；tools/prep_logger.sh）
         type: boolean
         default: false
+      bbr3:
+        description: 7. 启用 BBRv3 拥塞控制与 fq 队列（对齐 KMI 基线时使用零偏移兼容版 BBRv3 并保留 ACK bbr1）
+        type: boolean
+        default: true
+      adios:
+        description: 8. 启用 ADIOS I/O 调度器（对齐 KMI 基线时同时保留官方 BFQ/BLK_ICQ/BLK_WBT）
+        type: boolean
+        default: true
+      autofdo:
+        description: 9. 启用编译器与代码生成优化（Oryon-1、Polly、AutoFDO、16B 对齐、ARMv8 NEON LZ4 与硬件加密）
+        type: boolean
+        default: true
+      backports:
+        description: 10. 启用上游热路径回移与系统调优（MM/FS 回移、SLUB Sheaves、BBML2、RCU/F2FS/Binder；对齐 KMI 时自动过滤影响 ABI 项）
+        type: boolean
+        default: true
 
 concurrency:
   group: build-${{ github.ref }}
@@ -46,12 +62,16 @@ jobs:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 9G
       CCACHE_COMPRESS: 'true'
-      OP13_LOGGER: ${{ inputs.logger && '1' || '0' }}
       OP13_HMBIRD: ${{ inputs.hmbird && '1' || '0' }}
-      OP13_PERF: ${{ inputs.perf && '1' || '0' }}
+      OP13_STRICT_GKI: ${{ inputs.strict_gki && '1' || '0' }}
       OP13_MEMCOMP: ${{ inputs.memcomp && '1' || '0' }}
       OP13_KNAME: ${{ inputs.kname }}
       OP13_KSU_LKM: ${{ inputs.ksu_lkm || 'none' }}
+      OP13_LOGGER: ${{ inputs.logger && '1' || '0' }}
+      OP13_BBR3: ${{ inputs.bbr3 && '1' || '0' }}
+      OP13_ADIOS: ${{ inputs.adios && '1' || '0' }}
+      OP13_AUTOFDO: ${{ inputs.autofdo && '1' || '0' }}
+      OP13_BACKPORTS: ${{ inputs.backports && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -110,8 +130,18 @@ jobs:
       - name: 编译 GKI 6.18 内核
         run: bash scripts/build_gki.sh
 
-      - name: 校验 Google GKI 6.18 ABI 一致性
-        run: python3 tools/check_gki_abi.py --compare-configs
+      - name: 校验 Google GKI 6.18 ABI 与官方 abi.stg 一致性
+        run: |
+          if [ "$OP13_STRICT_GKI" = 1 ]; then
+            if [ "$OP13_BBR3" = 1 ]; then
+              python3 tools/test_bbr3.py
+            fi
+            python3 tools/check_gki_abi.py --compare-configs --strict
+            python3 tools/check_gki_abi.py --check-stg --strict --symvers out/gki/Module.symvers --vmlinux-target out/gki/vmlinux
+          else
+            python3 tools/check_gki_abi.py --compare-configs
+            python3 tools/check_gki_abi.py --check-stg --symvers out/gki/Module.symvers --vmlinux-target out/gki/vmlinux
+          fi
 
       - name: 上传 GKI 配置与符号表
         uses: actions/upload-artifact@v4

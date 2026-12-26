@@ -415,18 +415,27 @@ EDITS = [
     ("sched/sched_assist/sa_balance.c",
      "int can_migrate_task(struct task_struct *p, struct lb_env *env)\n{\n\t/*\n\t * del by oplus.\n\t * int can_migrate = 1;\n\t */\n\n\tlockdep_assert_rq_held(env->src_rq);\n",
      "int can_migrate_task(struct task_struct *p, struct lb_env *env)\n{\n\t/*\n\t * del by oplus.\n\t * int can_migrate = 1;\n\t */\n\n\tlockdep_assert_rq_held(env->src_rq);\n\n"
+     "\tif (p->se.sched_delayed || task_is_blocked(p))\t/* op13: 6.12+/6.18 proxy-exec */\n\t\treturn 0;\n",
+     "\tif (p->se.sched_delayed || task_is_blocked(p))"),
+    ("sched/sched_assist/sa_balance.c",
      "\tif (p->se.sched_delayed)\t/* op13: 6.12+ (OnePlus' 6.12 port) */\n\t\treturn 0;\n",
-     "\tif (p->se.sched_delayed)\n\t\treturn 0;\n"),
+     "\tif (p->se.sched_delayed || task_is_blocked(p))\t/* op13: 6.12+/6.18 proxy-exec */\n\t\treturn 0;\n"),
     ("sched/sched_assist/sa_balance.c",
      "\tif (READ_ONCE((tsk)->__state) != TASK_RUNNING)\n\t\treturn false;\n\n\treturn ((tsk->on_rq == TASK_ON_RQ_QUEUED) && !smp_load_acquire(&tsk->on_cpu));\n",
      "\tif (READ_ONCE((tsk)->__state) != TASK_RUNNING)\n\t\treturn false;\n\n"
-     "\tif (tsk->se.sched_delayed)\t/* op13: 6.12+ (OnePlus' 6.12 port) */\n\t\treturn false;\n\n"
+     "\tif (tsk->se.sched_delayed || task_is_blocked(tsk))\t/* op13: 6.12+/6.18 proxy-exec */\n\t\treturn false;\n\n"
      "\treturn ((tsk->on_rq == TASK_ON_RQ_QUEUED) && !smp_load_acquire(&tsk->on_cpu));\n"),
+    ("sched/sched_assist/sa_balance.c",
+     "\tif (tsk->se.sched_delayed)\t/* op13: 6.12+ (OnePlus' 6.12 port) */\n\t\treturn false;\n",
+     "\tif (tsk->se.sched_delayed || task_is_blocked(tsk))\t/* op13: 6.12+/6.18 proxy-exec */\n\t\treturn false;\n"),
     ("sched/sched_assist/sa_balance.c",
      "\t\tif (p == prime_pipeline_task)\n\t\t\tcontinue;\n\n\t\tpull_me = p;\n",
      "\t\tif (p == prime_pipeline_task)\n\t\t\tcontinue;\n\n"
-     "\t\tif (p->se.sched_delayed)\t/* op13: 6.12+ (OnePlus' 6.12 port) */\n\t\t\tcontinue;\n\n"
+     "\t\tif (p->se.sched_delayed || task_is_blocked(p))\t/* op13: 6.12+/6.18 proxy-exec */\n\t\t\tcontinue;\n\n"
      "\t\tpull_me = p;\n"),
+    ("sched/sched_assist/sa_balance.c",
+     "\t\tif (p->se.sched_delayed)\t/* op13: 6.12+ (OnePlus' 6.12 port) */\n\t\t\tcontinue;\n",
+     "\t\tif (p->se.sched_delayed || task_is_blocked(p))\t/* op13: 6.12+/6.18 proxy-exec */\n\t\t\tcontinue;\n"),
     ("sched/sched_assist/sa_ddl.c",
      "\t} else if (task->se.on_rq && !task_on_cpu(rq, task)) {\n",
      "\t} else if (task->se.on_rq && !task_on_cpu(rq, task) && !task->se.sched_delayed) {\t/* op13: 6.12+ */\n"),
@@ -1645,7 +1654,7 @@ def sweep(top):
 
 def main(argv):
     edits = list(EDITS) + list(MEMCG_V2_EDITS)
-    if os.environ.get("OP13_HMBIRD", "1") == "1":
+    if os.environ.get("OP13_HMBIRD", "0") == "1":
         edits.extend(HMBIRD_EDITS)
     n = sweep(argv[1])
     for dp, _dn, fns in os.walk(argv[1]):

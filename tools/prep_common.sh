@@ -8,22 +8,31 @@ C=$ROOT/src/common
 REF=$ROOT/ref_8550/kernel-6.18
 
 LOGGER=${OP13_LOGGER:-0}
-PERF=${OP13_PERF:-1}
+HMBIRD=${OP13_HMBIRD:-0}
+STRICT_GKI=${OP13_STRICT_GKI:-1}
 MEMCOMP=${OP13_MEMCOMP:-0}
-HMBIRD=${OP13_HMBIRD:-1}
-if [ "$MEMCOMP" = 1 ] && [ "$PERF" != 1 ]; then
-	echo "prep_common: OP13_MEMCOMP=1 requires OP13_PERF=1" >&2
+_PERF_DEF=${OP13_PERF:-1}
+BBR3=${OP13_BBR3:-$_PERF_DEF}
+ADIOS=${OP13_ADIOS:-$_PERF_DEF}
+AUTOFDO=${OP13_AUTOFDO:-$_PERF_DEF}
+BACKPORTS=${OP13_BACKPORTS:-$_PERF_DEF}
+export OP13_BBR3=$BBR3 OP13_ADIOS=$ADIOS OP13_AUTOFDO=$AUTOFDO OP13_BACKPORTS=$BACKPORTS OP13_MEMCOMP=$MEMCOMP OP13_STRICT_GKI=$STRICT_GKI
+if [ "$STRICT_GKI" = 1 ] && [ "$MEMCOMP" = 1 ]; then
+	echo "prep_common: OP13_STRICT_GKI=1 cannot be combined with OP13_MEMCOMP=1" >&2
 	exit 1
 fi
-echo "prep_common: logger=$LOGGER, perf=$PERF, memcomp=$MEMCOMP, hmbird=$HMBIRD, memcg=v2, gki-abi=on"
+echo "prep_common: logger=$LOGGER, hmbird=$HMBIRD, strict_gki=$STRICT_GKI, bbr3=$BBR3, adios=$ADIOS, autofdo=$AUTOFDO, backports=$BACKPORTS, memcomp=$MEMCOMP, memcg=v2, gki-abi=on"
 
 # 计算确定性准备印记：选项与补丁未变时跳过重复应用（避免非幂等补丁报错并保留头文件 mtime 以利 Kbuild 缓存）。
-STAMP=$(python3 -I - "$ROOT" "$C" "$LOGGER" "$PERF" "$MEMCOMP" "$HMBIRD" <<'PY'
+STAMP=$(python3 -I - "$ROOT" "$C" "$LOGGER" "$HMBIRD" "$STRICT_GKI" "$MEMCOMP" "$BBR3" "$ADIOS" "$AUTOFDO" "$BACKPORTS" <<'PY'
 import glob, hashlib, os, subprocess, sys
 
-root, cdir, logger, perf, memcomp, hmbird = sys.argv[1:7]
+root, cdir, logger, hmbird, strict_gki, memcomp, bbr3, adios, autofdo, backports = sys.argv[1:11]
 h = hashlib.sha256()
-h.update(f"logger={logger}\nperf={perf}\nmemcomp={memcomp}\nhmbird={hmbird}\n".encode())
+h.update(
+    f"logger={logger}\nhmbird={hmbird}\nstrict_gki={strict_gki}\nmemcomp={memcomp}\n"
+    f"bbr3={bbr3}\nadios={adios}\nautofdo={autofdo}\nbackports={backports}\n".encode()
+)
 
 def git_head(path):
     if not os.path.isdir(path):
@@ -37,7 +46,7 @@ if hmbird == "1":
     h.update(f"hmbird_repo={git_head(f'{root}/src/hmbird')}\n".encode())
 
 files = [f"{root}/tools/prep_common.sh", f"{root}/tools/prep_logger.sh", f"{root}/tools/perf_tune.py"]
-for pat in ("tools/patches/*.patch", "perf/patches/*.patch", "perf/backports/*.patch", "perf/memcomp/*.patch"):
+for pat in ("tools/patches/*.patch", "perf/patches/*.patch", "perf/strict/*.patch", "perf/backports/*.patch", "perf/memcomp/*.patch"):
     files.extend(sorted(glob.glob(f"{root}/{pat}")))
 for p in files:
     if os.path.isfile(p):
@@ -75,7 +84,7 @@ git -C "$C" apply --reverse --check "$IPC_EXPORTS"
 # - netd-bpf-array / keep-bpf-default：兼容 Android 16 NetBpfLoad/netd
 # - erhai-uart：在互联链路建立前禁用 OPD2413 未使用的调试 UART
 # - ds-sched-core：Droidspaces 调度器与 CGv2/CGv1 内存保护 hook
-# - sysvipc-kabi：将 CONFIG_SYSVIPC 字段放入 task_struct 的 ANDROID_KABI_RESERVE(1..3)
+# - sysvipc-kabi：将 CONFIG_SYSVIPC 字段放入 task_struct 的 ANDROID_KABI_RESERVE(1..2)（单槽指针，严格保持 KMI CRC）
 # - op13-memcg-v2：仅在 boot 镜像侧生效的 ColorOS 16 cgroup v2 内存控制器桥接
 for patch in netd-bpf-array keep-bpf-default erhai-uart ds-sched-core sysvipc-kabi op13-memcg-v2; do
 	patch_file="$ROOT/tools/patches/$patch.patch"
@@ -179,17 +188,19 @@ edit("ss/policydb.c", "\tif (p->allow_unknown)\n\t\tconfig |= ALLOW_UNKNOWN;\n",
      "\t\tconfig |= POLICYDB_CONFIG_ANDROID_NETLINK_ROUTE;\n"
      "\tif (p->android_netlink_getneigh)\n"
      "\t\tconfig |= POLICYDB_CONFIG_ANDROID_NETLINK_GETNEIGH;\n")
-# at the end: KernelSU reads status_page and status_lock, whose offsets stay
-edit("include/security.h", "\tstruct mutex policy_mutex;\n} __randomize_layout;\n",
-     "\tstruct mutex policy_mutex;\n"
-     "\tbool android_netlink_route;\t/* k618: Android's netlink flags (last: no offset moves) */\n"
-     "\tbool android_netlink_getneigh;\n} __randomize_layout;\n")
+# 放在独立全局变量而非 struct selinux_state 内部，确保 sizeof(struct selinux_state) 与 Google GKI 112B 完全一致
+edit("include/security.h", "extern struct selinux_state selinux_state;\n",
+     "extern struct selinux_state selinux_state;\n"
+     "extern bool selinux_android_netlink_route;\t/* k618: Android's netlink flags (outside selinux_state) */\n"
+     "extern bool selinux_android_netlink_getneigh;\n")
 edit("ss/services.c",
      '\t\t\tpr_info("SELinux:  unknown policy capability %u\\n",\n\t\t\t\ti);\n\t}\n}\n',
      '\t\t\tpr_info("SELinux:  unknown policy capability %u\\n",\n\t\t\t\ti);\n\t}\n\n'
      "\t/* k618: Android's netlink flags (nlmsgtab.c) */\n"
-     "\tWRITE_ONCE(selinux_state.android_netlink_route, p->android_netlink_route);\n"
-     "\tWRITE_ONCE(selinux_state.android_netlink_getneigh, p->android_netlink_getneigh);\n}\n")
+     "\tWRITE_ONCE(selinux_android_netlink_route, p->android_netlink_route);\n"
+     "\tWRITE_ONCE(selinux_android_netlink_getneigh, p->android_netlink_getneigh);\n}\n\n"
+     "bool selinux_android_netlink_route;\n"
+     "bool selinux_android_netlink_getneigh;\n")
 edit("nlmsgtab.c",
      "\t\treturn nlmsg_perm(nlmsg_type, perm, nlmsg_route_perms,\n\t\t\t\t  sizeof(nlmsg_route_perms));\n\t\tbreak;\n\tcase SECCLASS_NETLINK_TCPDIAG_SOCKET:\n",
      "\t\t{\t/* k618: Android netlink route permissions, as android15-6.6 */\n"
@@ -197,11 +208,11 @@ edit("nlmsgtab.c",
      "\t\t\t\t\t     sizeof(nlmsg_route_perms));\n"
      "\n"
      "\t\t\tif (!err && nlmsg_type == RTM_GETLINK &&\n"
-     "\t\t\t    READ_ONCE(selinux_state.android_netlink_route))\n"
+     "\t\t\t    READ_ONCE(selinux_android_netlink_route))\n"
      "\t\t\t\t*perm = NETLINK_ROUTE_SOCKET__NLMSG_READPRIV;\n"
      "\t\t\telse if (!err && (nlmsg_type == RTM_GETNEIGH ||\n"
      "\t\t\t\t\t  nlmsg_type == RTM_GETNEIGHTBL) &&\n"
-     "\t\t\t\t READ_ONCE(selinux_state.android_netlink_getneigh))\n"
+     "\t\t\t\t READ_ONCE(selinux_android_netlink_getneigh))\n"
      "\t\t\t\t*perm = NETLINK_ROUTE_SOCKET__NLMSG_GETNEIGH;\n"
      "\t\t\treturn err;\n"
      "\t\t}\n"
@@ -901,14 +912,25 @@ def edit(path, old, new):
 	t = open(path).read()
 	assert t.count(old) == 1, (path, old)
 	open(path, "w").write(t.replace(old, new, 1))
-edit(cr, "#include <linux/uidgid.h>\n", "#include <linux/uidgid.h>\n#include <trace/hooks/creds.h>\t/* op13 */\n")
+# 不在 kernel/cred.c 引入 <trace/hooks/creds.h>（否则会拉入额外完整类型定义并改变
+# commit_creds/prepare_creds 等 6 个导出符号的 gendwarfksyms CRC）；改由 vendor_hooks.c
+# 提供无头文件污染的转发函数 op13_trace_android_rvh_commit_creds()。
+edit(cr, "#include <linux/uidgid.h>\n",
+     "#include <linux/uidgid.h>\n"
+     "extern void op13_trace_android_rvh_commit_creds(const struct task_struct *task, const struct cred *new);\t/* op13 */\n")
 edit(cr, "\trcu_assign_pointer(task->cred, new);\n",
-     "\trcu_assign_pointer(task->cred, new);\n\ttrace_android_rvh_commit_creds(task, new);\t/* op13 */\n")
+     "\trcu_assign_pointer(task->cred, new);\n\top13_trace_android_rvh_commit_creds(task, new);\t/* op13 */\n")
 edit(vh, "#include <trace/hooks/user.h>\n", "#include <trace/hooks/user.h>\n#include <trace/hooks/creds.h>\t/* op13 */\n")
 edit(vh, "EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_free_user);\n",
-     "EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_free_user);\nEXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_commit_creds);\t/* op13 */\n")
+     "EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_free_user);\n"
+     "EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_commit_creds);\t/* op13 */\n"
+     "void op13_trace_android_rvh_commit_creds(const struct task_struct *task, const struct cred *new);\n"
+     "void op13_trace_android_rvh_commit_creds(const struct task_struct *task, const struct cred *new)\n"
+     "{\n"
+     "\ttrace_android_rvh_commit_creds(task, new);\n"
+     "}\n")
 PY
-	grep -q 'trace_android_rvh_commit_creds' $C/kernel/cred.c && grep -q 'android_rvh_commit_creds' $C/drivers/android/vendor_hooks.c \
+	grep -q 'op13_trace_android_rvh_commit_creds' $C/kernel/cred.c && grep -q 'android_rvh_commit_creds' $C/drivers/android/vendor_hooks.c \
 		|| { echo "creds hook: edit failed"; exit 1; }
 	echo "android_rvh_commit_creds added"
 fi
@@ -1337,11 +1359,103 @@ elif [ "$HMBIRD" != 1 ] && grep -q 'op13: 6.12 sched_ext kfunc aliases' "$SCX_EX
 	exit 1
 fi
 
+# 为 ACK 原生 coresight-funnel.c / coresight-replicator.c 适配 SM8750：
+# 1. 移除 probe 阶段的 MMIO 写操作（coresight_clear_self_claim_tag / replicator_reset）：
+#    SM8750 的 sun-coresight.dtsi 包含 qcom,duplicate-funnel 与 CPU 集群电源域/XPU 保护节点，
+#    probe 阶段直接写 CS_UNLOCK / CORESIGHT_CLAIMCLR 会立刻触发硬件 XPU/NoC 异常掉入 900E。
+# 2. 保留 .prepare 回调：防止 6.18 PM 核心将仅注册 runtime 回调的设备视为 no_pm_callbacks，
+#    避免 GPU CoreSight 消费者否决 direct-complete 时引起 smart suspend 时钟状态错位。
+# 全部改动仅涉及驱动内部 static/probe 路径，不导出 KMI 符号，零 ABI 影响。
+CF=$C/drivers/hwtracing/coresight/coresight-funnel.c
+if ! grep -q 'op13: skip boot-time MMIO claim clear' "$CF"; then
+	python3 -I - "$CF" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+claim_old = "\t\tcoresight_clear_self_claim_tag(&desc.access);\n"
+claim_new = "\t\t/* op13: skip boot-time MMIO claim clear on SM8750 (prevents 900E XPU fault) */\n"
+assert t.count(claim_old) == 1, "coresight-funnel.c: clear_self_claim_tag anchor"
+t = t.replace(claim_old, claim_new, 1)
+if "funnel_prepare" not in t:
+    pm_old = "static const struct dev_pm_ops funnel_dev_pm_ops = {\n"
+    pm_new = (
+        "#ifdef CONFIG_PM_SLEEP\n"
+        "static int funnel_prepare(struct device *dev)\n"
+        "{\n"
+        "\t/* Allow direct-complete, but preserve the runtime state if a\n"
+        "\t * consumer needs system resume. Only runtime PM gates the clocks.\n"
+        "\t */\n"
+        "\treturn pm_runtime_suspended(dev);\n"
+        "}\n"
+        "#endif\n\n"
+        "static const struct dev_pm_ops funnel_dev_pm_ops = {\n"
+        "#ifdef CONFIG_PM_SLEEP\n"
+        "\t.prepare = funnel_prepare,\n"
+        "#endif\n"
+    )
+    assert t.count(pm_old) == 1, "coresight-funnel.c: funnel_dev_pm_ops anchor"
+    t = t.replace(pm_old, pm_new, 1)
+open(p, "w").write(t)
+PY
+	echo "coresight-funnel: SM8750 probe MMIO guard + PM prepare callback applied"
+fi
+
+CR=$C/drivers/hwtracing/coresight/coresight-replicator.c
+if ! grep -q 'op13: skip boot-time MMIO claim clear' "$CR"; then
+	python3 -I - "$CR" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+for old, new, label in (
+    (
+        "static void replicator_reset(struct replicator_drvdata *drvdata)\n",
+        "static __maybe_unused void replicator_reset(struct replicator_drvdata *drvdata)\n",
+        "replicator_reset decl",
+    ),
+    (
+        "\t\tcoresight_clear_self_claim_tag(&desc.access);\n",
+        "\t\t/* op13: skip boot-time MMIO claim clear on SM8750 (prevents 900E XPU fault) */\n",
+        "clear_self_claim_tag",
+    ),
+    (
+        "\treplicator_reset(drvdata);\n",
+        "\t/* op13: skip boot-time MMIO reset on SM8750 cluster-PD replicators */\n",
+        "replicator_reset call",
+    ),
+    (
+        "static const struct dev_pm_ops replicator_dev_pm_ops = {\n",
+        "#ifdef CONFIG_PM_SLEEP\n"
+        "static int replicator_prepare(struct device *dev)\n"
+        "{\n"
+        "\treturn pm_runtime_suspended(dev);\n"
+        "}\n"
+        "#endif\n\n"
+        "static const struct dev_pm_ops replicator_dev_pm_ops = {\n"
+        "#ifdef CONFIG_PM_SLEEP\n"
+        "\t.prepare = replicator_prepare,\n"
+        "#endif\n",
+        "replicator_dev_pm_ops",
+    ),
+):
+    assert t.count(old) == 1, f"coresight-replicator.c: {label} anchor"
+    t = t.replace(old, new, 1)
+open(p, "w").write(t)
+PY
+	echo "coresight-replicator: SM8750 probe MMIO guard + PM prepare callback applied"
+fi
+
 # 可选的 bring-up 日志器（仅当 OP13_LOGGER=1 时启用，实现见 tools/prep_logger.sh）
 [ "$LOGGER" = 1 ] && bash "$ROOT/tools/prep_logger.sh" "$C"
 
-# 性能调优补丁与参数（OP13_PERF=1）
-[ "$PERF" = 1 ] && python3 -I "$ROOT/tools/perf_tune.py" "$C" "$ROOT/perf"
+# 按独立开关应用性能调优补丁与参数（OP13_BBR3/ADIOS/AUTOFDO/BACKPORTS/MEMCOMP；
+# OP13_STRICT_GKI=1 时自动使用零偏移兼容版 BBRv3 并跳过改变网络/管道 ABI 的补丁）
+if [ "$BBR3$ADIOS$AUTOFDO$BACKPORTS$MEMCOMP" != "00000" ]; then
+	if [ "$STRICT_GKI" = 1 ]; then
+		python3 -I "$ROOT/tools/perf_tune.py" "$C" "$ROOT/perf" --strict-gki
+	else
+		python3 -I "$ROOT/tools/perf_tune.py" "$C" "$ROOT/perf"
+	fi
+fi
 
 # 内置 initramfs（6.18 模块层）在 bootloader 传入的 ramdisk 之后解压，确保覆盖原厂模块
 python3 -I - "$REF" "$C" <<'PY'

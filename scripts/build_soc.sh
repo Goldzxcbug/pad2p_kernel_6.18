@@ -62,14 +62,24 @@ for try in $(seq 1 40); do
 		|| { tail -20 "$ROOT/out/soc-kconfig.log"; exit 1; }
 done
 [ -n "$ok" ] || { echo "build_soc: kconfig still failing after $try tries"; exit 1; }
+# OP13_STRICT_GKI=1 时由 ACK 原生接管 HWMON 与 CoreSight：派生一份仅供 SoC 模块筛选与
+# k618_soc_kbuild 使用的配置副本，过滤厂商的 CONFIG_HWMON / CONFIG_CORESIGHT* 赋值。
+# 这样无需改动 ref_8550，可彻底避免 k618_soc_kbuild 通过 qti_amoled_ecm 依赖链把厂商
+# hwmon.ko 递归拉回，同时完全保留 qti_amoled_ecm 与其他全部 SoC 驱动。
+SOC_CFG=$KC/.config.soc
+if [ "$OP13_STRICT_GKI" = 1 ]; then
+	grep -vE '^CONFIG_(HWMON|CORESIGHT([A-Z0-9_]*))=[ym]$' "$KC/.config" > "$SOC_CFG"
+else
+	cp "$KC/.config" "$SOC_CFG"
+fi
 DROP=$ROOT/out/soc-dropped.txt
 : > "$DROP"
 for round in $(seq 1 10); do
-	python3 -I "$ROOT/scripts/soc_select.py" select "$S" "$KC/.config" "$O/.config" "$ROOT/device/op13/stock" \
+	python3 -I "$ROOT/scripts/soc_select.py" select "$S" "$SOC_CFG" "$O/.config" "$ROOT/device/op13/stock" \
 		"$ROOT/out/gki-staging" "$DROP" > "$ROOT/out/soc-selected.txt"
 	# shellcheck disable=SC2046
-	python3 -I "$REF/k618_soc_kbuild.py" kbuild "$S" "$KC/.config" "$O/.config" $(cat "$ROOT/out/soc-selected.txt")
-	find "$S" -name '*.ko' -delete
+	python3 -I "$REF/k618_soc_kbuild.py" kbuild "$S" "$SOC_CFG" "$O/.config" $(cat "$ROOT/out/soc-selected.txt")
+	find "$S" \( -name '*.ko' -o -name '*.mod.o' -o -name '*.mod.c' -o -name '.*.mod.o.cmd' -o -name '.*.ko.cmd' \) -delete
 	start=$(date +%s)
 	set +e
 	"${KMAKE[@]}" M="$S" -k -j"$J" modules > "$LOG" 2>&1
@@ -93,11 +103,11 @@ cut -f2 "$ROOT/out/soc-forced-mods.txt" > "$ROOT/out/soc-forced.txt"
 if [ $rc -ne 0 ] && [ -s "$ROOT/out/soc-forced-mods.txt" ]; then
 	echo "build_soc: still failing; once more without the modules beyond sun_perf"
 	cut -f1 "$ROOT/out/soc-forced-mods.txt" >> "$DROP"
-	python3 -I "$ROOT/scripts/soc_select.py" select "$S" "$KC/.config" "$O/.config" "$ROOT/device/op13/stock" \
+	python3 -I "$ROOT/scripts/soc_select.py" select "$S" "$SOC_CFG" "$O/.config" "$ROOT/device/op13/stock" \
 		"$ROOT/out/gki-staging" "$DROP" > "$ROOT/out/soc-selected.txt"
 	# shellcheck disable=SC2046
-	python3 -I "$REF/k618_soc_kbuild.py" kbuild "$S" "$KC/.config" "$O/.config" $(cat "$ROOT/out/soc-selected.txt")
-	find "$S" -name '*.ko' -delete
+	python3 -I "$REF/k618_soc_kbuild.py" kbuild "$S" "$SOC_CFG" "$O/.config" $(cat "$ROOT/out/soc-selected.txt")
+	find "$S" \( -name '*.ko' -o -name '*.mod.o' -o -name '*.mod.c' -o -name '.*.mod.o.cmd' -o -name '.*.ko.cmd' \) -delete
 	set +e
 	"${KMAKE[@]}" M="$S" -k -j"$J" modules > "$LOG" 2>&1
 	rc=$?

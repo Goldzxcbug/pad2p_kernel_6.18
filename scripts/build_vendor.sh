@@ -502,7 +502,7 @@ FIXES
 sa_common=$P1/tree/vendor/oplus/kernel/cpu/sched/sched_assist/sa_common.h
 if [ ! -f "$sa_common" ]; then
 	echo "build_vendor: fix check: no sa_common.h in the OnePlus 13 tree"; fixbad=1
-elif [ "${OP13_HMBIRD:-1}" = 1 ]; then
+elif [ "${OP13_HMBIRD:-0}" = 1 ]; then
 	grep -qF -- 'task->sched_class == &ext_sched_class' "$sa_common" \
 		|| { echo "build_vendor: fix check: sa_common.h lacks 'task->sched_class == &ext_sched_class'"; fixbad=1; }
 else
@@ -658,7 +658,9 @@ $(ls "$ROOT"/out/tp-log/*.symvers 2>/dev/null | tr '\n' ' ') $WSYMS"
 		grep -qx "$k.ko" "$W/wanted-late.txt" || continue
 		MO=$ROOT/out/soc-late/$k
 		rm -rf "$MO" && mkdir -p "$MO"
-		python3 -I "$REF/k618_soc_kbuild.py" kbuild "$S" "$ROOT/out/soc-kconfig/.config" "$O/.config" "$m" \
+		SOC_CFG=$ROOT/out/soc-kconfig/.config.soc
+		[ -f "$SOC_CFG" ] || SOC_CFG=$ROOT/out/soc-kconfig/.config
+		python3 -I "$REF/k618_soc_kbuild.py" kbuild "$S" "$SOC_CFG" "$O/.config" "$m" \
 			> "$LOG/soc-late-$k.log" 2>&1 || continue
 		# SoC 树默认未启用 WALT（走 walt.h 桩定义）；待 WALT 构建后为读取 WALT 任务数据的模块开启对应宏
 		kc=

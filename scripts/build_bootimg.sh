@@ -14,16 +14,29 @@ ST=$ROOT/device/op13/stock
 REL=$(cat "$O/include/config/kernel.release")
 
 RAMOOPS="printk.devkmsg=on log_buf_len=16M op13_ramoops=0x240000@0x880000000 ramoops.mem_address=0x880000000 ramoops.mem_size=0x240000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x200000 ramoops.record_size=0 ramoops.ftrace_size=0 ramoops.mem_type=0 ramoops.ecc=0 loglevel=7 ramoops.console_pin=98304"
-BASE="sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0 fw_devlink=on"
-if [ "$OP13_PERF" = 1 ]; then
-	BASE="$BASE kasan=off hardened_usercopy=off"
+if [ "$OP13_STRICT_GKI" = 1 ]; then
+	# OP13_STRICT_GKI=1：恢复 Google 官方默认硬化与调度启动参数（Hardened Usercopy、Panic on Oops、
+	# Proxy Execution 默认启用、KFENCE=500ms、DAMON、全部 CPU 勘误与 abi.stg 100% KMI CRC）。
+	# 仅保留纯 boot 镜像移植必需的 op13_modload_tolerate=1（防止二阶段加载原厂 6.6 /vendor_dlkm 返回 -ENOEXEC 阻塞启动），
+	# 可通过 OP13_PROXY_EXEC=0 / OP13_MODLOAD_TOLERATE=0 覆盖。
+	BASE="panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0 fw_devlink=on"
+	[ "${OP13_PROXY_EXEC:-1}" = 0 ] && BASE="$BASE sched_proxy_exec=0"
+	[ "$OP13_LOGGER" = 1 ] && BASE="$BASE $RAMOOPS"
+	FULL="driver_async_probe=synaptics_tcm_spi,synaptics_tcm_hbp oplus_bsp_synaptics_tcm2.async_probe=1 msm_drm.k618_bl_level=1433 $BASE"
+	[ "${OP13_MODLOAD_TOLERATE:-1}" = 0 ] || FULL="op13_modload_tolerate=1 $FULL"
+else
+	BASE="sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0 fw_devlink=on"
+	[ "${OP13_PROXY_EXEC:-1}" = 0 ] && BASE="$BASE sched_proxy_exec=0"
+	if [ "$OP13_BACKPORTS" = 1 ]; then
+		BASE="$BASE kasan=off hardened_usercopy=off"
+	fi
+	[ "$OP13_LOGGER" = 1 ] && BASE="$BASE $RAMOOPS"
+	FULL="op13_modload_tolerate=1 driver_async_probe=synaptics_tcm_spi,synaptics_tcm_hbp oplus_bsp_synaptics_tcm2.async_probe=1 msm_drm.k618_bl_level=1433 $BASE"
 fi
-[ "$OP13_LOGGER" = 1 ] && BASE="$BASE $RAMOOPS"
-FULL="op13_modload_tolerate=1 driver_async_probe=synaptics_tcm_spi,synaptics_tcm_hbp oplus_bsp_synaptics_tcm2.async_probe=1 msm_drm.k618_bl_level=1433 $BASE"
 [ "$OP13_LOGGER" = 1 ] && FULL="op13_deadline=60 op13_hold_reboot=1 $FULL panic=0"
 CMDLINE=${CMDLINE:-$FULL}
 
-echo "build_bootimg: rel=$REL, logger=$([ "$OP13_LOGGER" = 1 ] && echo on || echo off), hmbird=$([ "$OP13_HMBIRD" = 1 ] && echo on || echo off), perf=$OP13_PERF, memcomp=$OP13_MEMCOMP"
+echo "build_bootimg: rel=$REL, strict_gki=$([ "$OP13_STRICT_GKI" = 1 ] && echo on || echo off), logger=$([ "$OP13_LOGGER" = 1 ] && echo on || echo off), hmbird=$([ "$OP13_HMBIRD" = 1 ] && echo on || echo off), bbr3=$OP13_BBR3, adios=$OP13_ADIOS, autofdo=$OP13_AUTOFDO, backports=$OP13_BACKPORTS, memcomp=$OP13_MEMCOMP"
 [ -f "$O/Module.symvers" ] || { echo "build_bootimg: build the kernel first"; exit 1; }
 [ -f "$S/Module.symvers" ] && [ "$(find "$S" -name '*.ko' | wc -l)" -ge 50 ] \
 	|| { echo "build_bootimg: the SoC modules are missing (see the SoC build): no image"; exit 1; }
@@ -41,9 +54,11 @@ clang --target=aarch64-linux-gnu -O2 -nostdlib -static -ffreestanding -fno-stack
 	-fuse-ld=lld -Wl,--build-id=none -s -o "$T/rd/k618_umh" "$ROOT/modules/k618_umh.c"
 chmod 755 "$T/rd/k618_umh"
 
-# 裁剪调试信息并使用本次内核构建生成的临时签名密钥为 vendor 模块签名。
+# 裁剪调试信息并使用本次内核构建生成的临时签名密钥为 vendor 模块签名（自动匹配 CONFIG_MODULE_SIG_HASH）。
 K=$T/mods/lib/modules/$REL/kernel
-SIGN() { "$O/scripts/sign-file" sha256 "$O/certs/signing_key.pem" "$O/certs/signing_key.x509" "$1"; }
+SIG_HASH=$(awk -F'"' '/^CONFIG_MODULE_SIG_HASH=/{print $2; exit}' "$O/.config")
+SIG_HASH=${SIG_HASH:-sha256}
+SIGN() { "$O/scripts/sign-file" "$SIG_HASH" "$O/certs/signing_key.pem" "$O/certs/signing_key.x509" "$1"; }
 for f in $(find "$S" -name '*.ko') "$ROOT"/out/tpmods/*.ko "$ROOT"/out/oplusmods/*.ko "$ROOT"/out/extramods/*.ko "$ROOT"/out/vendormods/*.ko "$ROOT"/out/waltmods/*.ko "$B"/helpers/*.ko; do
 	[ -f "$f" ] || continue
 	llvm-strip --strip-debug -o "$K/$(basename "$f")" "$f"
@@ -117,8 +132,15 @@ done
 
 # 校验 HMBird II 契约（与 CONFIG_SCHED_CLASS_EXT 解耦，后者为保持 GKI ABI 始终为 y）。
 build_id() { llvm-readelf -n "$1" | awk '/Build ID:/ {print $3}'; }
+if [ "$OP13_STRICT_GKI" = 1 ]; then
+	FUNNEL_SRC=$(find "$ROOT/out/gki-staging" -name 'coresight-funnel.ko' | head -n1)
+	[ -n "$FUNNEL_SRC" ] && [ -f "$FUNNEL_SRC" ] \
+		|| { echo "build_bootimg: strict GKI requires ACK coresight-funnel.ko in out/gki-staging" >&2; exit 1; }
+else
+	FUNNEL_SRC="$S/coresight-funnel.ko"
+fi
 BUILD_ID_SRCS=(
-	"$S/coresight-funnel.ko"
+	"$FUNNEL_SRC"
 	"$ROOT/out/vendormods/"{oplus_chg_v2,ufcs_class,qca_cld3_peach_v2,oplus_bsp_pogo_keyboard,oplus_bsp_mm_osvelte,oplus_audio_aw882xx}.ko
 )
 if [ "$OP13_HMBIRD" = 1 ]; then
@@ -217,6 +239,13 @@ grep -qxF "CONFIG_CMDLINE=\"$GKI_CMDLINE $CMDLINE\"" "$O/.config" \
 "${KMAKE[@]}" "${AFDO[@]}" -j"$J" Image > "$B/relink.log" 2>&1 || { tail -30 "$B/relink.log"; exit 1; }
 cmp -s <(awk -F'\t' '$3 == "vmlinux"' "$B/Module.symvers.before" | sort) <(sort "$O/vmlinux.symvers") \
 	|| { echo "build_bootimg: the relinked kernel's exports differ from the modules' build"; exit 1; }
+# 打包层 KMI 校验（OP13_STRICT_GKI=1）：在最终 Image 重链接并生成最新 vmlinux.symvers 之后，
+# 校验最终 vmlinux.symvers + 实际入包 .ko 导出的 __crc_* 符号对照 Google 官方 abi.stg，
+# 确保最终 boot-full.img 本身完整提供全部 10,113 项 KMI 符号（0 缺失、0 不一致、0 冲突）。
+if [ "$OP13_STRICT_GKI" = 1 ]; then
+	python3 -I "$ROOT/tools/check_gki_abi.py" --check-stg --strict \
+		--vmlinux-symvers "$O/vmlinux.symvers" --modules-dir "$T/rd/lib/modules"
+fi
 python3 "$ROOT/src/mkbootimg/mkbootimg.py" --header_version 4 --kernel "$O/arch/arm64/boot/Image" \
 	--cmdline "$CMDLINE" -o "$B/boot-full.img"
 grep -q '^CONFIG_INITRAMFS_COMPRESSION_ZSTD=y' "$O/.config" \

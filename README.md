@@ -5,11 +5,11 @@
 ## 平板适配特性
 
 - 完整支持磁吸键盘与触控板（Pogo Pin）、SuperVOOC 闪充、USB RNDIS 共享网络及 OPD2413 关机/重启修复。
-- 完整支持 **Droidspaces** 与 **Anland** 容器（Namespaces、Rust Binder、NTSYNC、IPv6 NAT、`tmpfs` 扩展属性与 POSIX ACL），`CONFIG_SYSVIPC` 字段置于 `task_struct` 的 `ANDROID_KABI_RESERVE(1..3)`，**零字节 ABI 偏移**。
+- 完整支持 **Droidspaces** 与 **Anland** 容器（Namespaces、Rust Binder、NTSYNC、IPv6 NAT、`tmpfs` 扩展属性与 POSIX ACL），`CONFIG_SYSVIPC` 字段置于 `task_struct` 的 `ANDROID_KABI_RESERVE(1..2)`（单槽 KABI 指针），**零字节 ABI 偏移且保持 `gendwarfksyms --stable` KMI CRC**。
 - SM8750 Wi-Fi 栈使用 `qca_cld3_peach_v2`，排除无关 SM8850 `qcacld` 变体。
 - `mm_osvelte` 低内存与进程统计路径跳过 Rust ashmem 对象，避免崩溃。
 - WALT 与 **风驰游戏内核（HMBird II）** 内核驱动协同构建。ColorOS 原厂闭源 BPF 程序（OPD2413 16.0.7.200 上为 `libhmbird_v1.so` 与 `libhmbird_v2.so`）由系统自带，本仓库不分发闭源二进制。
-- 内置 **NoMount** 与 **fgetpriority**。内核本体保持纯净不含内置 KernelSU；由于严格对齐 Google `android17-6.18-kg6` ABI，**官方预编译的 KernelSU / KowSU `.ko` 可直接加载**（同时保留 `scripts/build_ksu_lkm.sh` 作为本地应急备用）。
+- 内置 **NoMount** 与 **fgetpriority**。内核本体保持纯净不含内置 KernelSU；核心结构体与 `android17-6.18-kg6` ABI 对齐，**官方预编译 `android17-6.18-kg6` KernelSU / KowSU `.ko` 可直接加载**；开启 `OP13_STRICT_GKI=1` 后更可进一步与官方 `abi.stg`（含 `module_layout = 0xee9c6aa0` 及全量 KMI 符号 CRC）完全对齐，兼容标准带 `__versions` 的 Google GKI 预编译 `.ko`（同时保留 `scripts/build_ksu_lkm.sh` 作为本地应急备用）。
 
 ## HMBird II 风驰游戏调度
 
@@ -96,22 +96,35 @@ adb shell "su -c 'cat /sys/fs/pstore/console-ramoops*'" > log.txt
 4. **一加厂商驱动与 WALT**（[`scripts/build_vendor.sh`](scripts/build_vendor.sh)、[`scripts/build_walt.sh`](scripts/build_walt.sh)、[`scripts/build_display.sh`](scripts/build_display.sh)）：直接解析一加 Bazel 定义，优先编译一加 13（SM8750）源码，含 HybridSwap v2、充电、Wi-Fi、Pogo 键盘、一加显示扩展与 WALT/HMBird II。
 5. **打包镜像**（[`scripts/build_bootimg.sh`](scripts/build_bootimg.sh)）：将 6.18 驱动层与模块列表压成 zstd 内置 initramfs，在 Bootloader 的 `vendor_boot`/`init_boot` 之后解压覆盖（`initramfs_last`），因此只需刷 `boot` 分区即可完整启动，不改原厂 `vendor_boot`、`init_boot`、`vendor_dlkm` 和设备树。
 
-### GKI 6.18 ABI、memcg v2 与构建开关
+### GKI 6.18 ABI、完全对齐开关（`OP13_STRICT_GKI`）、memcg v2 与构建选项
 
-所有构建默认面向 **Google Android 17 GKI 6.18（`android17-6.18-kg6`）ABI** 与 **cgroup v2 内存控制器**（`CONFIG_MEMCG_V1=n`、HybridSwap v2、ColorOS 16 纯 boot v2 兼容），并将 Droidspaces 所需 `CONFIG_SYSVIPC` 放入 `task_struct` 的 `ANDROID_KABI_RESERVE(1..3)`。无论开启或关闭风驰（`OP13_HMBIRD=1/0`），内核均保留 `CONFIG_SCHED_CLASS_EXT=y`，**两者都能直接加载官方预编译的 `android17-6.18-kg6` KernelSU / KowSU `.ko`**。
+所有构建默认面向 **Google Android 17 GKI 6.18（`android17-6.18-kg6`）ABI** 与 **cgroup v2 内存控制器**（`CONFIG_MEMCG_V1=n`、HybridSwap v2、ColorOS 16 纯 boot v2 兼容），构建全程启用 `KBUILD_GENDWARFKSYMS_STABLE=1`，并将 Droidspaces 所需 `CONFIG_SYSVIPC` 放入 `task_struct` 的 `ANDROID_KABI_RESERVE(1..2)`（单槽指针，不改变 `task_struct` KMI CRC），`selinux_state` 保持官方 112 字节。无论开启或关闭风驰（`OP13_HMBIRD=1/0`），内核均保留 `CONFIG_SCHED_CLASS_EXT=y`。
 
-[构建工作流](.github/workflows/build.yml) 采用**纯手动触发（`workflow_dispatch`）**，所有构建选项如下。[perf/gki.conf](perf/gki.conf) 仅保留严格 ABI 安全的调优项（BBRv3、ADIOS、LZ4、AutoFDO、RCU、ARMv8 硬件加解密、关闭 DAMON、裁剪非 Oryon 勘误），完整保留 Google GKI 全部硬化与抢占配置。
+- **默认模式（`OP13_STRICT_GKI=1`，推荐）**：完整对齐 Google 官方 `abi.stg` 与默认硬化/调度策略——恢复 `BFQ`/`BLK_ICQ`/`BLK_WBT`（保留 ADIOS 默认调度）、恢复 ACK 原生 `HWMON`（含 `NVME_HWMON`/`THERMAL_HWMON`）与 `CORESIGHT`（含 `ETM4X`/`TRBE`、`coresight-funnel` GPU `.prepare` 修复及全部 9 项 TRBE 勘误，共恢复全部 71 项 CPU 勘误/workaround 与 `timer_unstable_counter_workaround`）、恢复 `KFENCE=500ms`/`DAMON`/`RCU_LAZY_DEFAULT_OFF`/`MODULE_SIG_SHA1`/`USB4`/`NET_VENDOR_*`、保留 5 个 KMI 模块（`can-dev`/`can`/`6lowpan`/`ieee802154`/`mac802154`，对齐原厂 `system_dlkm.load`）、默认启用 `sched_proxy_exec` 及官方硬化启动参数（保留 Hardened Usercopy、Panic on Oops；仅保留纯 boot 移植必需的 `op13_modload_tolerate=1` 与 `STATIC_USERMODEHELPER=n`），关闭 `TLS`/`BPF_STREAM_PARSER`，使用兼容版 BBRv3，跳过 pipe/AccECN/fault_retry 补丁。编译阶段（`Module.symvers`）与打包阶段（`vmlinux.symvers` + 最终入包 `.ko`）双重强制校验，实现 `module_layout == 0xee9c6aa0` 与官方 `abi.stg` **10,113 / 10,113 全量 KMI 符号 0 缺失、0 不一致**，官方预编译 `android17-6.18-kg6` KernelSU / KowSU `.ko` 可直接加载。
+- **性能激进模式（`OP13_STRICT_GKI=0`，手动可选）**：保持核心 18 结构体零偏移；开启 BBRv3、TLS、BPF_STREAM_PARSER、ADIOS、LZ4、AutoFDO、非 Oryon 勘误裁剪、高通厂商 CoreSight/HWMON、关闭 BFQ/BLK_WBT/DAMON 以及性能启动参数（`kasan=off hardened_usercopy=off`）；同样默认启用 WALT + `sched_assist` 的 Linux 6.18 Proxy Execution（`sched_proxy_exec`）支持（注意该模式 `module_layout` 与官方不同，加载外部预编译模块请使用默认 `OP13_STRICT_GKI=1`）。
 
-| 工作流选项 | 本地环境变量 | 默认值 | 说明 |
-|---|---|---|---|
-| `hmbird` | `OP13_HMBIRD` | `1` | 启用风驰游戏内核 / HMBird II 钩子、SELinux 规则与 `oplus_bsp_sched_ext.ko`（`0` = 纯 WALT，仍保持 `android17-6.18-kg6` ABI 兼容） |
-| `perf` | `OP13_PERF` | `1` | 启用 ABI 安全性能调优（[perf/gki.conf](perf/gki.conf)、上游回移补丁、AutoFDO） |
-| `memcomp` | `OP13_MEMCOMP` | `0` | 使用实验性 [memcomp](perf/memcomp) 替代 zram（依赖 `OP13_PERF=1`） |
-| `kname` | `OP13_KNAME` | `-android17-6-Gold_bug` | 自定义内核版本后缀（生成 `6.18.<n>$OP13_KNAME`） |
-| `ksu_lkm` | `OP13_KSU_LKM` | `none` | 可选本地编译 KernelSU LKM（`none` / `all` / `kowsu` / `kernelsu` / `bakasu`） |
-| `logger` | `OP13_LOGGER` | `0` | 可选启动排障日志（[tools/prep_logger.sh](tools/prep_logger.sh)：早期 ramoops、锁头日志、超时 dump、拦截自动重启） |
+[构建工作流](.github/workflows/build.yml) 采用**纯手动触发（`workflow_dispatch`）**，所有构建选项按界面顺序列出如下：
 
-`tools/prep_common.sh` 会写入 `src/common/.op13_prep_stamp` 印记：相同选项/补丁重复构建时直接跳过重打，保留 Kbuild 增量缓存；切换 `OP13_HMBIRD`/`OP13_PERF`/`OP13_MEMCOMP`/`OP13_LOGGER` 时给 `scripts/build.sh` 传入 `--reset-common` 即可自动重置 `src/common`。
+| 序号 | 工作流选项 | 本地环境变量 | 默认值 | 说明 |
+|---:|---|---|---|---|
+| 1 | `hmbird` | `OP13_HMBIRD` | `0` | 启用风驰游戏内核 \| HMBird II 钩子、SELinux 规则与 `oplus_bsp_sched_ext.ko`（默认关闭 = 纯 WALT，开/关均保持 `android17-6.18-kg6` ABI 兼容） |
+| 2 | `strict_gki` | `OP13_STRICT_GKI` | `1` | **对齐 Google KMI 基线（默认打开）**：双层校验 `abi.stg` 全量 10,113/10,113 KMI CRC（`module_layout=0xee9c6aa0`）、26 项关键结构体、ACK 原生 CoreSight/HWMON 与官方默认硬化参数（与 `OP13_MEMCOMP=1` 互斥） |
+| 3 | `memcomp` | `OP13_MEMCOMP` | `0` | 使用实验性 [memcomp](perf/memcomp) 替代 zram（与 `OP13_STRICT_GKI=1` 互斥） |
+| 4 | `kname` | `OP13_KNAME` | `-android17-6.18-kg6-Gold_Bug` | 自定义内核版本后缀（生成 `6.18.<n>$OP13_KNAME`） |
+| 5 | `ksu_lkm` | `OP13_KSU_LKM` | `none` | 可选本地编译 KernelSU LKM（`none` / `all` / `kowsu` / `kernelsu` / `bakasu`） |
+| 6 | `logger` | `OP13_LOGGER` | `0` | 可选启动排障日志（[tools/prep_logger.sh](tools/prep_logger.sh)：早期 ramoops、锁头日志、超时 dump、拦截自动重启） |
+| 7 | `bbr3` | `OP13_BBR3` | `1` | 启用 BBRv3 拥塞控制与 `fq` 队列（对齐 KMI 基线时自动使用零偏移兼容版 BBRv3 并保留 ACK `bbr1`） |
+| 8 | `adios` | `OP13_ADIOS` | `1` | 启用 ADIOS I/O 调度器（对齐 KMI 基线时同时保留官方 BFQ/BLK_ICQ/BLK_WBT） |
+| 9 | `autofdo` | `OP13_AUTOFDO` | `1` | 启用编译器与代码生成优化（Oryon-1、Polly、AutoFDO、16B 对齐、ARMv8 NEON LZ4 与硬件加密） |
+| 10 | `backports` | `OP13_BACKPORTS` | `1` | 启用上游热路径回移与系统调优（MM/FS 回移、SLUB Sheaves、BBML2、RCU/F2FS/Binder；对齐 KMI 时自动过滤影响 ABI 项） |
+
+`tools/prep_common.sh` 会写入 `src/common/.op13_prep_stamp` 印记：相同选项/补丁重复构建时直接跳过重打，保留 Kbuild 增量缓存；切换任意开关时给 `scripts/build.sh` 传入 `--reset-common` 即可自动重置 `src/common`（旧总开关 `OP13_PERF=0` 仍向下兼容，可将第 7–10 项默认统一关闭）。
+
+### 严格模式下的 BBRv3
+
+默认 `OP13_STRICT_GKI=1 OP13_BBR3=1` 构建将 BBRv3 注册为 `bbr`，保留 ACK 的 BBRv1 为 `bbr1` 和原有 BPF kfunc。默认队列为 `fq`。Android 可在启动后覆盖这些设置。可在设备上用 `cat /proc/sys/net/ipv4/tcp_available_congestion_control` 查看可用算法，用 `cat /proc/sys/net/ipv4/tcp_congestion_control` 查看当前默认值。有相应权限时，执行 `sysctl -w net.ipv4.tcp_congestion_control=bbr1` 可让后续新连接默认使用 v1，改回 `bbr` 即恢复 v3。
+
+[构建脚本](tools/perf_tune.py) 只提取 [0002](perf/patches/0002-bbr3.patch) 中的算法源码，再应用 [严格模式适配](perf/strict)。主状态占用原有 104 字节，额外状态使用 `sock` 的 KABI 槽 1–5（避开厂商 `oplus_network_linkpower_module` 读取的槽 7），ACK 暂存用 `tcp_sock` 槽 1，发送快照用 `sk_buff` 槽 2（重传下发 clone 时自动清零，避免触发 Wi-Fi 驱动 WMM 加速误判）。更新 ACK 时须复核这些槽是否仍空闲。保留 64 位时间戳、原有回调表与 20 字节 `TCP_CC_INFO`，不提供 v3 扩展诊断字段、低延迟 ECN 路由选项和 0010 AccECN 回移。普通 ECN 仍由 ACK 处理。
 
 ### 上游移植修复记录
 
@@ -146,7 +159,9 @@ bash scripts/fetch.sh                       # 拉取固定版本内核与驱动�
 bash scripts/build.sh                       # 完整构建 -> out/boot/boot-full.img 与 AnyKernel3-pad2p.zip
 
 # 常用组合示例：
-OP13_HMBIRD=0 bash scripts/build.sh --reset-common          # 纯 WALT，同样保持 Google GKI 6.18 ABI 兼容
+OP13_HMBIRD=1 bash scripts/build.sh --reset-common          # 开启风驰游戏内核 / HMBird II（默认关闭为纯 WALT）
+OP13_STRICT_GKI=0 bash scripts/build.sh --reset-common      # 可选：非严格性能模式（原版 BBRv3 补丁 / 勘误裁剪 / 高通 CoreSight）
+OP13_BBR3=0 OP13_ADIOS=0 bash scripts/build.sh --reset-common  # 独立关闭 BBRv3 或 ADIOS 等单项改进
 bash scripts/build.sh --from vendor                         # 从 vendor 阶段续编（vendor -> display -> bootimg -> ak3）
 OP13_KSU_LKM=kowsu bash scripts/fetch.sh --lkm-only kowsu   # 可选：拉取本地应急 LKM 源码
 bash scripts/build_ksu_lkm.sh kowsu                         # 可选：本地应急编译 LKM
@@ -155,10 +170,12 @@ bash scripts/build_ksu_lkm.sh kowsu                         # 可选：本地应
 修改配置或补丁后可运行全套主机回归与 ABI 校验：
 
 ```bash
-python3 tools/test_gki_abi.py               # pahole 18 结构体零偏移校验（同时覆盖 HMBIRD=1 与 HMBIRD=0）
+python3 tools/test_gki_abi.py               # pahole 结构体零偏移 + OP13_STRICT_GKI=1 实测 module_layout=0xee9c6aa0
+python3 tools/check_gki_abi.py --check-stg  # 对照官方 abi.stg 检查 10,113 个 KMI 符号 CRC 与结构体大小
 python3 tools/test_memcg_v2.py
 python3 tools/test_ds_sched.py
 python3 tools/test_pad2p_bpf.py
+python3 tools/test_bbr3.py                  # 默认严格性能构建后，对比原补丁与兼容版的模拟 ACK 序列
 python3 tools/test_erhai_uart.py
 python3 tools/test_hmbird_auto.py
 python3 tools/test_hmbird_detach.py

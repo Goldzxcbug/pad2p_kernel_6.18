@@ -1,0 +1,309 @@
+--- a/net/ipv4/Makefile
++++ b/net/ipv4/Makefile
+@@ -45,6 +45,10 @@
+ obj-$(CONFIG_INET_UDP_DIAG) += udp_diag.o
+ obj-$(CONFIG_INET_RAW_DIAG) += raw_diag.o
+ obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o
++ifeq ($(CONFIG_TCP_CONG_BBR),y)
++obj-y += tcp_bbr3.o
++CFLAGS_tcp_bbr3.o += -O3 -mno-global-merge
++endif
+ obj-$(CONFIG_TCP_CONG_BIC) += tcp_bic.o
+ obj-$(CONFIG_TCP_CONG_CDG) += tcp_cdg.o
+ obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o
+--- a/net/ipv4/tcp_bbr.c
++++ b/net/ipv4/tcp_bbr.c
+@@ -1142,7 +1142,11 @@
+ 
+ static struct tcp_congestion_ops tcp_bbr_cong_ops __read_mostly = {
+ 	.flags		= TCP_CONG_NON_RESTRICTED,
++#ifdef CONFIG_TCP_CONG_BBR
++	.name		= "bbr1",
++#else
+ 	.name		= "bbr",
++#endif
+ 	.owner		= THIS_MODULE,
+ 	.init		= bbr_init,
+ 	.cong_control	= bbr_main,
+--- /dev/null
++++ b/net/ipv4/tcp_bbr3.h
+@@ -0,0 +1,100 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _TCP_BBR3_H
++#define _TCP_BBR3_H
++
++#include <net/tcp.h>
++
++/* Private to built-in TCP. No new tcp_congestion_ops slots or BPF kfuncs. */
++extern struct tcp_congestion_ops tcp_bbr3_cong_ops;
++void bbr3_skb_marked_lost(struct sock *sk, const struct sk_buff *skb);
++void bbr3_run_loss_probe_recovery(struct sock *sk);
++u32 bbr3_tso_segs(struct sock *sk, unsigned int mss_now);
++
++static inline bool tcp_is_bbr3(const struct sock *sk)
++{
++	return IS_BUILTIN(CONFIG_TCP_CONG_BBR) &&
++	       inet_csk(sk)->icsk_ca_ops == &tcp_bbr3_cong_ops;
++}
++
++/* Keep full 64-bit TCP timestamps. Snapshot every transmission, including
++ * retransmits and packets sent before a live switch to BBRv3. This slot is
++ * in sk_buff.headers, not the shared data of a clone.
++ */
++struct bbr3_tx {
++	u32 lost;
++	u32 in_flight;
++};
++
++static inline struct bbr3_tx *bbr3_tx(struct sk_buff *skb)
++{
++	BUILD_BUG_ON(sizeof(struct bbr3_tx) != sizeof(skb->__kabi_reserved2));
++	return (void *)&skb->__kabi_reserved2;
++}
++
++static inline const struct bbr3_tx *bbr3_tx_read(const struct sk_buff *skb)
++{
++	return (const void *)&skb->__kabi_reserved2;
++}
++
++static inline void bbr3_tx_clear(struct sk_buff *skb)
++{
++	skb->__kabi_reserved2 = 0;
++}
++
++static inline void bbr3_snapshot(struct tcp_sock *tp, struct sk_buff *skb)
++{
++	struct bbr3_tx *tx = bbr3_tx(skb);
++
++	tx->lost = tp->lost;
++	tx->in_flight = tcp_packets_in_flight(tp) + tcp_skb_pcount(skb);
++}
++
++static inline void bbr3_split(struct sk_buff *skb, struct sk_buff *buff,
++			      u32 old_count)
++{
++	struct bbr3_tx *tx = bbr3_tx(skb);
++	struct bbr3_tx *tail = bbr3_tx(buff);
++
++	/* A failed retransmit can increase pcount without another snapshot. */
++	tx->in_flight = max(tx->in_flight, old_count) - old_count +
++			tcp_skb_pcount(skb);
++	tail->in_flight = tx->in_flight + tcp_skb_pcount(buff);
++	tail->lost = tx->lost;
++}
++
++static inline void bbr3_shift(struct sk_buff *prev, struct sk_buff *skb, u32 n)
++{
++	struct bbr3_tx *tx = bbr3_tx(skb);
++
++	tx->in_flight -= min(tx->in_flight, n);
++	bbr3_tx(prev)->in_flight += n;
++}
++
++/* Socket-locked scratch for the current ACK. The TLP origin bit survives
++ * across ACKs until a new probe or congestion control initialization.
++ */
++struct bbr3_ack {
++	u32 prior_lost;
++	u32 tx_in_flight:29,
++	    is_acking_tlp_retrans_seq:1,
++	    is_ece:1,
++	    tlp_orig_data_app_limited:1;
++};
++
++static inline struct bbr3_ack *bbr3_ack(struct tcp_sock *tp)
++{
++	BUILD_BUG_ON(sizeof(struct bbr3_ack) != sizeof(tp->__kabi_reserved1));
++	return (void *)&tp->__kabi_reserved1;
++}
++
++static inline void bbr3_ack_begin(struct tcp_sock *tp)
++{
++	struct bbr3_ack *ack = bbr3_ack(tp);
++
++	ack->prior_lost = 0;
++	ack->tx_in_flight = 0;
++	ack->is_acking_tlp_retrans_seq = 0;
++	ack->is_ece = 0;
++}
++
++#endif
+--- a/net/ipv4/tcp_input.c
++++ b/net/ipv4/tcp_input.c
+@@ -73,6 +73,7 @@
+ #include <linux/bitops.h>
+ #include <net/dst.h>
+ #include <net/tcp.h>
++#include "tcp_bbr3.h"
+ #include <net/tcp_ecn.h>
+ #include <net/proto_memory.h>
+ #include <net/inet_common.h>
+@@ -1306,6 +1307,8 @@
+ static void tcp_notify_skb_loss_event(struct tcp_sock *tp, const struct sk_buff *skb)
+ {
+ 	tp->lost += tcp_skb_pcount(skb);
++	if (tcp_is_bbr3((struct sock *)tp))
++		bbr3_skb_marked_lost((struct sock *)tp, skb);
+ }
+ 
+ void tcp_mark_skb_lost(struct sock *sk, struct sk_buff *skb)
+@@ -1669,6 +1672,7 @@
+ 	tcp_skb_pcount_add(prev, pcount);
+ 	WARN_ON_ONCE(tcp_skb_pcount(skb) < pcount);
+ 	tcp_skb_pcount_add(skb, -pcount);
++	bbr3_shift(prev, skb, pcount);
+ 
+ 	/* When we're adding to gso_segs == 1, gso_size will be zero,
+ 	 * in theory this shouldn't be necessary but as long as DSACK
+@@ -3956,6 +3960,8 @@
+ 		/* ACK advances: there was a loss, so reduce cwnd. Reset
+ 		 * tlp_high_seq in tcp_init_cwnd_reduction()
+ 		 */
++		if (tcp_is_bbr3(sk))
++			bbr3_run_loss_probe_recovery(sk);
+ 		tcp_init_cwnd_reduction(sk);
+ 		tcp_set_ca_state(sk, TCP_CA_CWR);
+ 		tcp_end_cwnd_reduction(sk);
+@@ -3966,6 +3972,8 @@
+ 			     FLAG_NOT_DUP | FLAG_DATA_SACKED))) {
+ 		/* Pure dupack: original and TLP probe arrived; no loss */
+ 		tp->tlp_high_seq = 0;
++	} else if (tcp_is_bbr3(sk)) {
++		bbr3_ack(tp)->is_acking_tlp_retrans_seq = 1;
+ 	}
+ }
+ 
+@@ -4096,6 +4104,10 @@
+ 
+ 	prior_fack = tcp_is_sack(tp) ? tcp_highest_sack_seq(tp) : tp->snd_una;
+ 	rs.prior_in_flight = tcp_packets_in_flight(tp);
++	if (tcp_is_bbr3(sk)) {
++		bbr3_ack_begin(tp);
++		tcp_rate_check_app_limited(sk);
++	}
+ 
+ 	/* ts_recent update must be made after we are sure that the packet
+ 	 * is in window.
+@@ -4192,6 +4204,8 @@
+ 
+ 	lost = tp->lost - lost;			/* freshly marked lost */
+ 	rs.is_ack_delayed = !!(flag & FLAG_ACK_MAYBE_DELAYED);
++	if (tcp_is_bbr3(sk))
++		bbr3_ack(tp)->is_ece = !!(flag & FLAG_ECE);
+ 	tcp_rate_gen(sk, delivered, lost, is_sack_reneg, sack_state.rate);
+ 	tcp_cong_control(sk, ack, delivered, flag, sack_state.rate);
+ 	tcp_xmit_recovery(sk, rexmit);
+@@ -5964,7 +5978,8 @@
+ 	      * If application uses SO_RCVLOWAT, we want send ack now if
+ 	      * we have not received enough bytes to satisfy the condition.
+ 	      */
+-	    (tp->rcv_nxt - tp->copied_seq < sk->sk_rcvlowat ||
++	    ((tcp_is_bbr3(sk) && inet_csk(sk)->icsk_ca_initialized) ||
++	     tp->rcv_nxt - tp->copied_seq < sk->sk_rcvlowat ||
+ 	     __tcp_select_window(sk) >= tp->rcv_wnd)) ||
+ 	    /* We ACK each frame or... */
+ 	    tcp_in_quickack_mode(sk) ||
+--- a/net/ipv4/tcp_output.c
++++ b/net/ipv4/tcp_output.c
+@@ -38,6 +38,7 @@
+ #define pr_fmt(fmt) "TCP: " fmt
+ 
+ #include <net/tcp.h>
++#include "tcp_bbr3.h"
+ #include <net/tcp_ecn.h>
+ #include <net/mptcp.h>
+ #include <net/proto_memory.h>
+@@ -1488,6 +1489,11 @@
+ 		/* retransmit skbs might have a non zero value in skb->dev
+ 		 * because skb->dev is aliased with skb->rbnode.rb_left
+ 		 */
+ 		skb->dev = NULL;
++		/* Clear private BBRv3 tx snapshot on the cloned skb sent down
++		 * to lower layers so vendor Wi-Fi WMM (TX_STREAM_ACCELERATE_FLAG
++		 * on skb->__kabi_reserved2) never misclassifies retransmits.
++		 */
++		bbr3_tx_clear(skb);
+ 	}
+ 
+@@ -1845,6 +1851,7 @@
+ 
+ 		if (diff)
+ 			tcp_adjust_pcount(sk, skb, diff);
++		bbr3_split(skb, buff, old_factor);
+ 	}
+ 
+ 	/* Link BUFF into the send queue. */
+@@ -2202,6 +2209,9 @@
+ {
+ 	const struct tcp_congestion_ops *ca_ops = inet_csk(sk)->icsk_ca_ops;
+ 	u32 min_tso, tso_segs;
++
++	if (tcp_is_bbr3(sk))
++		return min_t(u32, bbr3_tso_segs(sk, mss_now), sk->sk_gso_max_segs);
+ 
+ 	min_tso = ca_ops->min_tso_segs ?
+ 			ca_ops->min_tso_segs(sk) :
+@@ -2949,6 +2959,7 @@
+ 			skb_set_delivery_time(skb, tp->tcp_wstamp_ns, SKB_CLOCK_MONOTONIC);
+ 			list_move_tail(&skb->tcp_tsorted_anchor, &tp->tsorted_sent_queue);
+ 			tcp_init_tso_segs(skb, mss_now);
++			bbr3_snapshot(tp, skb);
+ 			goto repair; /* Skip network transmission */
+ 		}
+ 
+@@ -3161,6 +3172,8 @@
+ 	if (WARN_ON(!skb || !tcp_skb_pcount(skb)))
+ 		goto rearm_timer;
+ 
++	if (tcp_is_bbr3(sk))
++		bbr3_ack(tp)->tlp_orig_data_app_limited = TCP_SKB_CB(skb)->tx.is_app_limited;
+ 	if (__tcp_retransmit_skb(sk, skb, 1))
+ 		goto rearm_timer;
+ 
+--- a/net/ipv4/tcp_rate.c
++++ b/net/ipv4/tcp_rate.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #include <net/tcp.h>
++#include "tcp_bbr3.h"
+ 
+ /* The bandwidth estimator estimates the rate at which the network
+  * can currently deliver outbound data packets for this flow. At a high
+@@ -67,6 +68,7 @@
+ 	TCP_SKB_CB(skb)->tx.delivered		= tp->delivered;
+ 	TCP_SKB_CB(skb)->tx.delivered_ce	= tp->delivered_ce;
+ 	TCP_SKB_CB(skb)->tx.is_app_limited	= tp->app_limited ? 1 : 0;
++	bbr3_snapshot(tp, skb);
+ }
+ 
+ /* When an skb is sacked or acked, we fill in the rate sample with the (prior)
+@@ -97,6 +99,10 @@
+ 		rs->is_app_limited   = scb->tx.is_app_limited;
+ 		rs->is_retrans	     = scb->sacked & TCPCB_RETRANS;
+ 		rs->last_end_seq     = scb->end_seq;
++		if (tcp_is_bbr3(sk)) {
++			bbr3_ack(tp)->prior_lost = bbr3_tx(skb)->lost;
++			bbr3_ack(tp)->tx_in_flight = bbr3_tx(skb)->in_flight;
++		}
+ 
+ 		/* Record send time of most recently ACKed packet: */
+ 		tp->first_tx_mstamp  = tx_tstamp;
+--- a/net/ipv4/tcp_timer.c
++++ b/net/ipv4/tcp_timer.c
+@@ -22,6 +22,7 @@
+ #include <linux/module.h>
+ #include <linux/gfp.h>
+ #include <net/tcp.h>
++#include "tcp_bbr3.h"
+ #include <net/tcp_ecn.h>
+ #include <net/rstreason.h>
+ #include <trace/hooks/net.h>
+@@ -718,6 +719,8 @@
+ 			       tcp_timeout_expires(sk));
+ 		return;
+ 	}
++	if (tcp_is_bbr3(sk))
++		tcp_rate_check_app_limited(sk);
+ 	tcp_mstamp_refresh(tcp_sk(sk));
+ 	event = icsk->icsk_pending;
+ 

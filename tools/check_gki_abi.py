@@ -25,6 +25,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,9 @@ from typing import Dict, List, Optional, Sequence, Tuple
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_COMMON = ROOT / "src/common"
 DEFAULT_CONFIG_SCRIPT = ROOT / "tools/config_gki.sh"
+DEFAULT_ABI_STG = DEFAULT_COMMON / "gki/aarch64/abi.stg"
+DEFAULT_SYMVERS = ROOT / "out/gki/Module.symvers"
+EXPECTED_GOOGLE_MODULE_LAYOUT_CRC = 0xEE9C6AA0
 
 CRITICAL_STRUCTS: Tuple[str, ...] = (
     "thread_info",
@@ -56,6 +60,20 @@ CRITICAL_STRUCTS: Tuple[str, ...] = (
     "pt_regs",
     "selinux_state",
 )
+
+# OP13_STRICT_GKI=1（--strict）额外校验的块层/网络/管道关键结构体（直接对照 abi.stg）
+STRICT_EXTRA_STRUCTS: Tuple[str, ...] = (
+    "io_context",
+    "request",
+    "inet_connection_sock",
+    "sk_psock",
+    "netns_mib",
+    "rate_sample",
+    "tcp_bbr_info",
+    "pipe_inode_info",
+)
+
+ALL_STRICT_STRUCTS: Tuple[str, ...] = CRITICAL_STRUCTS + STRICT_EXTRA_STRUCTS
 
 REQUIRED_ABI_CONFIGS: Tuple[str, ...] = (
     "CONFIG_SHADOW_CALL_STACK",
@@ -80,6 +98,76 @@ REQUIRED_ABI_CONFIGS: Tuple[str, ...] = (
     "CONFIG_FS_POSIX_ACL",
 )
 
+# OP13_STRICT_GKI=1 额外要求与 Google 官方 gki_defconfig 完全一致的配置项
+STRICT_ABI_CONFIGS: Tuple[str, ...] = (
+    "CONFIG_IOSCHED_BFQ",
+    "CONFIG_BLK_ICQ",
+    "CONFIG_BLK_WBT",
+    "CONFIG_BPF_STREAM_PARSER",
+    "CONFIG_TLS",
+    "CONFIG_DAMON",
+    "CONFIG_RCU_LAZY_DEFAULT_OFF",
+    "CONFIG_KFENCE_SAMPLE_INTERVAL",
+    "CONFIG_MODULE_SIG_SHA1",
+    "CONFIG_MODULE_SIG_HASH",
+    "CONFIG_USB4",
+    "CONFIG_ARM_ARCH_TIMER_OOL_WORKAROUND",
+    "CONFIG_HWMON",
+    "CONFIG_NVME_HWMON",
+    "CONFIG_THERMAL_HWMON",
+    "CONFIG_CORESIGHT",
+    "CONFIG_CORESIGHT_SOURCE_ETM4X",
+    "CONFIG_CORESIGHT_TRBE",
+    "CONFIG_CORESIGHT_LINKS_AND_SINKS",
+    "CONFIG_ARM64_ERRATUM_1902691",
+    "CONFIG_ARM64_ERRATUM_2038923",
+    "CONFIG_ARM64_ERRATUM_2064142",
+    "CONFIG_ARM64_ERRATUM_2119858",
+    "CONFIG_ARM64_ERRATUM_2139208",
+    "CONFIG_ARM64_ERRATUM_2224489",
+    "CONFIG_ARM64_ERRATUM_2253138",
+    "CONFIG_ARM64_WORKAROUND_TRBE_OVERWRITE_FILL_MODE",
+    "CONFIG_ARM64_WORKAROUND_TRBE_WRITE_OUT_OF_RANGE",
+    "CONFIG_NET_VENDOR_CAVIUM",
+    "CONFIG_NET_VENDOR_HISILICON",
+    "CONFIG_NET_VENDOR_SOCIONEXT",
+)
+
+# 仅用于非严格模式（OP13_STRICT_GKI=0）下的诊断白名单：该模式下关闭 CONFIG_HWMON / CONFIG_CORESIGHT
+# 由高通厂商 hwmon.ko 与 coresight*.ko 接管；严格模式（--strict / OP13_STRICT_GKI=1）要求白名单为空、
+# 全部 10,113 项 abi.stg 符号 0 缺失且 0 不一致。
+SOC_DELEGATED_MISSING_ALLOWLIST = frozenset(
+    {
+        "coresight_alloc_device_name",
+        "coresight_barrier_pkt",
+        "coresight_claim_device",
+        "coresight_claim_device_unlocked",
+        "coresight_clear_self_claim_tag",
+        "coresight_disable_sysfs",
+        "coresight_disclaim_device",
+        "coresight_disclaim_device_unlocked",
+        "coresight_enable_sysfs",
+        "coresight_find_input_type",
+        "coresight_find_output_type",
+        "coresight_get_enable_clocks",
+        "coresight_get_platform_data",
+        "coresight_get_static_trace_id",
+        "coresight_init_driver",
+        "coresight_register",
+        "coresight_remove_driver",
+        "coresight_simple_show32",
+        "coresight_simple_show_pair",
+        "coresight_timeout",
+        "coresight_trace_id_get_static_system_id",
+        "coresight_trace_id_get_system_id",
+        "coresight_trace_id_put_system_id",
+        "coresight_unregister",
+        "devm_hwmon_device_register_with_groups",
+        "devm_hwmon_device_register_with_info",
+        "devm_thermal_add_hwmon_sysfs",
+    }
+)
+
 # 官方 ksud KMI 正则（KernelSU userspace/ksud）
 KSUD_KMI_RE = re.compile(r"(\d+\.\d+)(?:\S+)?(android\d+)(?:-(\d+))?")
 
@@ -98,6 +186,14 @@ ABI_PROBE_C = r"""// SPDX-License-Identifier: GPL-2.0
 #include <linux/memcontrol.h>
 #include <linux/seccomp.h>
 #include <linux/binfmts.h>
+#include <linux/iocontext.h>
+#include <linux/blk-mq.h>
+#include <linux/skmsg.h>
+#include <linux/pipe_fs_i.h>
+#include <net/inet_connection_sock.h>
+#include <net/netns/mib.h>
+#include <net/tcp.h>
+#include <uapi/linux/inet_diag.h>
 #include <asm/ptrace.h>
 #include "security.h"
 
@@ -120,6 +216,14 @@ struct gki_abi_probe_anchor {
 	struct linux_binprm *f_linux_binprm;
 	struct pt_regs *f_pt_regs;
 	struct selinux_state *f_selinux_state;
+	struct io_context *f_io_context;
+	struct request *f_request;
+	struct inet_connection_sock *f_inet_connection_sock;
+	struct sk_psock *f_sk_psock;
+	struct netns_mib *f_netns_mib;
+	struct rate_sample *f_rate_sample;
+	struct tcp_bbr_info *f_tcp_bbr_info;
+	struct pipe_inode_info *f_pipe_inode_info;
 };
 
 volatile struct gki_abi_probe_anchor *gki_abi_probe_keep;
@@ -425,10 +529,16 @@ def run_pahole(
     structs: Sequence[str],
     env: Optional[Dict[str, str]] = None,
 ) -> Dict[str, StructLayout]:
-    """对 ELF 目标文件或 vmlinux 运行 pahole 并解析目标结构体。"""
+    """对 ELF 目标文件或 vmlinux 运行 pahole 并解析目标结构体。
+
+    对 vmlinux 优先使用 BTF（毫秒级且不受 Rust DWARF variant_part 报错截断影响）；
+    对普通 .o 目标文件优先使用 DWARF。若首个格式未覆盖全部目标结构体，自动用另一格式补齐。
+    """
     class_arg = ",".join(structs)
+    fmts = ("btf", "dwarf") if elf_path.suffix != ".o" else ("dwarf", "btf")
+    merged: Dict[str, StructLayout] = {}
     last_err = ""
-    for fmt in ("dwarf", "btf"):
+    for fmt in fmts:
         cmd = ["pahole", "-F", fmt, "-M", "-C", class_arg, str(elf_path)]
         proc = subprocess.run(
             cmd,
@@ -439,9 +549,13 @@ def run_pahole(
         )
         if proc.stdout.strip():
             parsed = parse_pahole_output(proc.stdout)
-            if parsed:
-                return parsed
+            for k, v in parsed.items():
+                merged.setdefault(k, v)
+            if all(s in merged for s in structs):
+                return merged
         last_err = proc.stderr.strip() or f"exit code {proc.returncode}"
+    if merged:
+        return merged
     raise RuntimeError(f"pahole failed on {elf_path}: {last_err}")
 
 
@@ -548,17 +662,25 @@ def _compare_task_struct(
                 f"ref __kabi_reserved1({rk1.format_loc()})"
             )
 
-    # 检查 KABI 槽位 2..3 -> sysvshm
+    # 检查 KABI 槽位 2（单槽指针，推荐且保持 gendwarfksyms --stable CRC）或旧双槽 2..3 -> sysvshm
     if "sysvshm" in tgt_map and "sysvshm" not in ref_map:
         tf = tgt_map["sysvshm"]
         rk2 = ref_map.get("__kabi_reserved2")
         rk3 = ref_map.get("__kabi_reserved3")
-        if rk2 is None or rk3 is None:
+        if rk2 is None:
             errors.append(
-                f"target has 'sysvshm' ({tf.format_loc()}) but ref lacks __kabi_reserved2..3"
+                f"target has 'sysvshm' ({tf.format_loc()}) but ref lacks __kabi_reserved2"
+            )
+        elif tf.offset == rk2.offset and tf.size <= rk2.size and tf.bit_offset is None:
+            allowed_extra.add("sysvshm")
+            allowed_replaced_kabi.add("__kabi_reserved2")
+            notes.append(
+                f"KABI slot 2 (__kabi_reserved2 @ {rk2.offset}, {rk2.size}B) -> "
+                f"sysvshm @ {tf.offset} ({tf.size}B); __kabi_reserved3 preserved"
             )
         elif (
-            rk3.offset == rk2.offset + rk2.size
+            rk3 is not None
+            and rk3.offset == rk2.offset + rk2.size
             and tf.offset == rk2.offset
             and tf.size <= rk2.size + rk3.size
             and tf.bit_offset is None
@@ -571,8 +693,8 @@ def _compare_task_struct(
             )
         else:
             errors.append(
-                f"sysvshm NOT in KABI slots 2..3: target({tf.format_loc()}) vs "
-                f"ref __kabi_reserved2({rk2.format_loc()}), __kabi_reserved3({rk3.format_loc()})"
+                f"sysvshm NOT in KABI slot 2 (or 2..3): target({tf.format_loc()}) vs "
+                f"ref __kabi_reserved2({rk2.format_loc()})"
             )
 
     # 验证所有 ref 字段（含 __kabi_reserved4）偏移量与大小完全一致
@@ -772,6 +894,84 @@ def _run_checked(
         raise RuntimeError(f"{label} failed (rc={proc.returncode}):\n{tail}")
 
 
+def parse_abi_stg_symbols(stg_path: Path) -> Dict[str, int]:
+    """从 Google 官方 abi.stg 解析所有带 CRC 的导出 KMI 符号 -> {name: crc_int}。"""
+    text = stg_path.read_text(encoding="utf-8", errors="replace")
+    syms: Dict[str, int] = {}
+    for m in re.finditer(r"elf_symbol\s*\{([^}]*)\}", text):
+        blk = m.group(1)
+        nm = re.search(r'name:\s*"([^"]+)"', blk)
+        crc = re.search(r"crc:\s*(0x[0-9a-fA-F]+)", blk)
+        if nm and crc:
+            syms[nm.group(1)] = int(crc.group(1), 16)
+    return syms
+
+
+def parse_abi_stg_struct_sizes(stg_path: Path, names: Sequence[str]) -> Dict[str, int]:
+    """从 Google 官方 abi.stg 提取指定结构体/联合体的权威字节大小。"""
+    text = stg_path.read_text(encoding="utf-8", errors="replace")
+    wanted = set(names)
+    sizes: Dict[str, int] = {}
+    pat = re.compile(
+        r'struct_union\s*\{\s*id:\s*0x[0-9a-fA-F]+\s*kind:\s*(?:STRUCT|UNION)\s*'
+        r'name:\s*"([^"]+)"\s*definition\s*\{\s*bytesize:\s*(\d+)'
+    )
+    for m in pat.finditer(text):
+        nm = m.group(1)
+        if nm in wanted and nm not in sizes:
+            sizes[nm] = int(m.group(2))
+    return sizes
+
+
+def parse_module_symvers(symvers_path: Path) -> Dict[str, int]:
+    """解析内核构建产物 Module.symvers -> {symbol: crc_int}。"""
+    ours: Dict[str, int] = {}
+    for line in symvers_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = line.strip().split("\t")
+        if len(parts) >= 2:
+            try:
+                ours[parts[1]] = int(parts[0], 16)
+            except ValueError:
+                continue
+    return ours
+
+
+def _probe_module_layout_crc(
+    out_dir: Path,
+    make_base: Sequence[str],
+    env: Dict[str, str],
+    jobs: int,
+    role: str,
+) -> Optional[int]:
+    """编译 kernel/module/version.o 与 gendwarfksyms，并以 --stable 提取 module_layout CRC。"""
+    _run_checked(
+        list(make_base)
+        + [
+            "KBUILD_GENDWARFKSYMS_STABLE=1",
+            "KCPPFLAGS=-D__ANDROID_COMMON_KERNEL__",
+            f"-j{jobs}",
+            "scripts/gendwarfksyms/gendwarfksyms",
+            "kernel/module/version.o",
+        ],
+        env=env,
+        label=f"{role} version.o + gendwarfksyms",
+    )
+    tool = out_dir / "scripts/gendwarfksyms/gendwarfksyms"
+    obj = out_dir / "kernel/module/version.o"
+    proc = subprocess.run(
+        [str(tool), "--stable", str(obj)],
+        input="module_layout\n",
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"{role} gendwarfksyms failed: {proc.stderr.strip()}")
+    m = re.search(r"#SYMVER\s+module_layout\s+(0x[0-9a-fA-F]+)", proc.stdout)
+    return int(m.group(1), 16) if m else None
+
+
 def _build_probe(
     role: str,
     common_dir: Path,
@@ -780,8 +980,9 @@ def _build_probe(
     env: Dict[str, str],
     jobs: int,
     config_script: Optional[Path] = None,
-) -> Tuple[Path, Path, str]:
-    """为 ref 或 target 完成配置、执行 prepare0 并编译 abi_probe.o。"""
+    check_module_layout: bool = False,
+) -> Tuple[Path, Path, str, Optional[int]]:
+    """为 ref 或 target 完成配置、执行 prepare0 并编译 abi_probe.o（可选提取 module_layout CRC）。"""
     out_dir.mkdir(parents=True, exist_ok=True)
     _write_probe_dir(probe_dir)
 
@@ -794,6 +995,7 @@ def _build_probe(
         "LLVM=1",
         "LLVM_IAS=1",
         "LOCALVERSION=",
+        "KBUILD_GENDWARFKSYMS_STABLE=1",
     ]
 
     if role == "ref":
@@ -831,9 +1033,13 @@ def _build_probe(
     if not probe_obj.is_file():
         raise RuntimeError(f"{role}: expected {probe_obj} was not produced")
 
+    ml_crc: Optional[int] = None
+    if check_module_layout:
+        ml_crc = _probe_module_layout_crc(out_dir, make_base, env, jobs, role)
+
     krel_path = out_dir / "include/config/kernel.release"
     krel = krel_path.read_text(encoding="utf-8").strip() if krel_path.is_file() else ""
-    return probe_obj, out_dir / ".config", krel
+    return probe_obj, out_dir / ".config", krel, ml_crc
 
 
 def run_compare_configs(
@@ -843,12 +1049,16 @@ def run_compare_configs(
     jobs: int,
     keep_temp: bool = False,
     extra_env: Optional[Dict[str, str]] = None,
+    strict: bool = False,
+    abi_stg: Optional[Path] = None,
 ) -> Dict[str, object]:
     """运行快速的头文件探针 ABI 一致性校验（gki_defconfig vs config_gki.sh）。"""
     t0 = time.monotonic()
     env = build_toolchain_env(ROOT)
     if extra_env:
         env.update(extra_env)
+    if strict and "OP13_STRICT_GKI" not in (extra_env or {}):
+        env["OP13_STRICT_GKI"] = "1"
 
     tmp_ctx = tempfile.TemporaryDirectory(prefix="op13_gki_abi_")
     td = Path(tmp_ctx.name)
@@ -869,6 +1079,7 @@ def run_compare_configs(
                 env,
                 per_jobs,
                 None,
+                strict,
             )
             f_tgt = pool.submit(
                 _build_probe,
@@ -879,9 +1090,10 @@ def run_compare_configs(
                 env,
                 per_jobs,
                 config_script,
+                strict,
             )
-            ref_obj, ref_cfg_path, ref_krel = f_ref.result()
-            tgt_obj, tgt_cfg_path, tgt_krel = f_tgt.result()
+            ref_obj, ref_cfg_path, ref_krel, ref_ml_crc = f_ref.result()
+            tgt_obj, tgt_cfg_path, tgt_krel, tgt_ml_crc = f_tgt.result()
 
         ref_layouts = run_pahole(ref_obj, structs, env=env)
         tgt_layouts = run_pahole(tgt_obj, structs, env=env)
@@ -891,27 +1103,68 @@ def run_compare_configs(
             for s in structs
         ]
 
+        # strict 模式下同时对照 Google 官方 abi.stg 结构体字节大小，防止同源码树自对比盲区
+        stg_struct_diffs: List[Dict[str, object]] = []
+        stg_path = abi_stg or (common_dir / "gki/aarch64/abi.stg")
+        if strict and stg_path.is_file():
+            stg_sizes = parse_abi_stg_struct_sizes(stg_path, structs)
+            for s in structs:
+                if s not in stg_sizes:
+                    continue
+                tl = tgt_layouts.get(s)
+                tgt_sz = tl.size if tl is not None else -1
+                stg_sz = stg_sizes[s]
+                stg_struct_diffs.append(
+                    {
+                        "name": s,
+                        "stg_size": stg_sz,
+                        "target_size": tgt_sz,
+                        "ok": tgt_sz == stg_sz,
+                    }
+                )
+
         ref_cfg = parse_dot_config(ref_cfg_path)
         tgt_cfg = parse_dot_config(tgt_cfg_path)
-        config_diffs = compare_abi_configs(ref_cfg, tgt_cfg)
+        cfg_opts = REQUIRED_ABI_CONFIGS + (STRICT_ABI_CONFIGS if strict else ())
+        config_diffs = compare_abi_configs(ref_cfg, tgt_cfg, options=cfg_opts)
 
         branch, kmi_gen = read_build_constants(common_dir)
         krel_ok, krel_msg = check_kernel_release(tgt_krel, branch, kmi_gen)
+
+        ml_check: Optional[Dict[str, object]] = None
+        ml_ok = True
+        if strict:
+            ml_ok = (
+                ref_ml_crc is not None
+                and tgt_ml_crc is not None
+                and tgt_ml_crc == ref_ml_crc
+                and tgt_ml_crc == EXPECTED_GOOGLE_MODULE_LAYOUT_CRC
+            )
+            ml_check = {
+                "ok": ml_ok,
+                "expected": f"0x{EXPECTED_GOOGLE_MODULE_LAYOUT_CRC:08x}",
+                "ref": f"0x{ref_ml_crc:08x}" if ref_ml_crc is not None else "missing",
+                "target": f"0x{tgt_ml_crc:08x}" if tgt_ml_crc is not None else "missing",
+            }
 
         elapsed = time.monotonic() - t0
         all_ok = (
             all(d.ok for d in struct_diffs)
             and all(c.ok for c in config_diffs)
+            and all(d["ok"] for d in stg_struct_diffs)
             and krel_ok
+            and ml_ok
         )
 
         return {
-            "mode": "compare-configs",
+            "mode": "compare-configs-strict" if strict else "compare-configs",
             "ok": all_ok,
             "elapsed_sec": round(elapsed, 2),
             "ref_kernel_release": ref_krel,
             "target_kernel_release": tgt_krel,
             "kmi_check": {"ok": krel_ok, "message": krel_msg},
+            "module_layout_check": ml_check,
+            "stg_struct_sizes": stg_struct_diffs,
             "structs": struct_diffs,
             "configs": config_diffs,
             "temp_dir": str(td) if keep_temp else None,
@@ -922,6 +1175,214 @@ def run_compare_configs(
         else:
             # 分离 finalizer 以保留临时目录
             tmp_ctx._finalizer.detach()  # type: ignore[attr-defined]
+
+
+def parse_ko_exports(ko_path: Path) -> Dict[str, int]:
+    """从 ELF64 小端 .ko 文件的 .symtab/.strtab 提取全部 __crc_* 导出符号及 CRC32。"""
+    data = ko_path.read_bytes()
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return {}
+    shoff = struct.unpack_from("<Q", data, 0x28)[0]
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x3A)
+    if shoff == 0 or shnum == 0 or shstrndx >= shnum:
+        return {}
+    secs = [
+        struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shentsize)
+        for i in range(shnum)
+    ]
+    shstr_off = secs[shstrndx][4]
+    by_name: Dict[str, Tuple[int, ...]] = {}
+    for sec in secs:
+        end = data.index(b"\0", shstr_off + sec[0])
+        name = data[shstr_off + sec[0]:end].decode("utf-8", errors="replace")
+        by_name[name] = sec
+    symtab = by_name.get(".symtab")
+    strtab = by_name.get(".strtab")
+    if not symtab or not strtab:
+        return {}
+
+    out: Dict[str, int] = {}
+    st_off, st_size = symtab[4], symtab[5]
+    str_off = strtab[4]
+    for off in range(st_off, st_off + st_size, 24):
+        n_off, _info, _other, shndx, val, _sz = struct.unpack_from("<IBBHQQ", data, off)
+        end = data.index(b"\0", str_off + n_off)
+        nm = data[str_off + n_off:end].decode("utf-8", errors="replace")
+        if nm.startswith("__crc_"):
+            sym = nm[6:]
+            if shndx == 0xFFF1:  # SHN_ABS
+                out[sym] = val & 0xFFFFFFFF
+            elif 0 < shndx < len(secs):
+                sec = secs[shndx]
+                # SHT_NOBITS(8) 不占文件偏移
+                if sec[1] != 8 and sec[4] + val + 4 <= len(data):
+                    out[sym] = struct.unpack_from("<I", data, sec[4] + val)[0]
+    return out
+
+
+def parse_ko_dir_exports(modules_dir: Path) -> Tuple[Dict[str, int], int, List[Dict[str, str]]]:
+    """扫描目录中全部 .ko 文件的 __crc_* 导出符号，并记录跨模块同符号 CRC 冲突。"""
+    merged: Dict[str, int] = {}
+    providers: Dict[str, str] = {}
+    conflicts: List[Dict[str, str]] = []
+    ko_count = 0
+    for ko_path in sorted(modules_dir.rglob("*.ko")):
+        if not ko_path.is_file():
+            continue
+        ko_count += 1
+        exps = parse_ko_exports(ko_path)
+        for name, crc in exps.items():
+            if name in merged and merged[name] != crc:
+                conflicts.append(
+                    {
+                        "name": name,
+                        "provider_a": providers[name],
+                        "crc_a": f"0x{merged[name]:08x}",
+                        "provider_b": ko_path.name,
+                        "crc_b": f"0x{crc:08x}",
+                    }
+                )
+            else:
+                merged[name] = crc
+                providers[name] = ko_path.name
+    return merged, ko_count, conflicts
+
+
+def run_check_stg(
+    abi_stg: Path,
+    symvers_path: Optional[Path] = None,
+    vmlinux_target: Optional[Path] = None,
+    structs: Sequence[str] = ALL_STRICT_STRUCTS,
+    strict: bool = False,
+    vmlinux_symvers: Optional[Path] = None,
+    modules_dir: Optional[Path] = None,
+) -> Dict[str, object]:
+    """直接比对 Google 官方 abi.stg（全部 KMI 符号 CRC + 结构体大小）与当前构建或最终入包产物。"""
+    t0 = time.monotonic()
+    if not abi_stg.is_file():
+        raise FileNotFoundError(f"abi.stg does not exist: {abi_stg}")
+
+    stg_syms = parse_abi_stg_symbols(abi_stg)
+    packed_mode = (vmlinux_symvers is not None) or (modules_dir is not None)
+    provider_conflicts: List[Dict[str, str]] = []
+    ko_count = 0
+
+    if packed_mode:
+        if vmlinux_symvers is None or not vmlinux_symvers.is_file():
+            raise FileNotFoundError(f"vmlinux.symvers does not exist: {vmlinux_symvers}")
+        if modules_dir is None or not modules_dir.is_dir():
+            raise FileNotFoundError(f"modules dir does not exist: {modules_dir}")
+        ours = parse_module_symvers(vmlinux_symvers)
+        mod_exports, ko_count, mod_conflicts = parse_ko_dir_exports(modules_dir)
+        provider_conflicts.extend(mod_conflicts)
+        for name, crc in mod_exports.items():
+            if name in ours and ours[name] != crc:
+                provider_conflicts.append(
+                    {
+                        "name": name,
+                        "provider_a": "vmlinux",
+                        "crc_a": f"0x{ours[name]:08x}",
+                        "provider_b": str(modules_dir),
+                        "crc_b": f"0x{crc:08x}",
+                    }
+                )
+            else:
+                ours[name] = crc
+    else:
+        if symvers_path is None or not symvers_path.is_file():
+            raise FileNotFoundError(f"Module.symvers does not exist: {symvers_path}")
+        ours = parse_module_symvers(symvers_path)
+
+    allowlist = frozenset() if strict else SOC_DELEGATED_MISSING_ALLOWLIST
+
+    matched = 0
+    mismatched: List[Dict[str, str]] = []
+    missing_allowed: List[str] = []
+    missing_unexpected: List[str] = []
+
+    for name, ref_crc in sorted(stg_syms.items()):
+        if name not in ours:
+            if name in allowlist:
+                missing_allowed.append(name)
+            else:
+                missing_unexpected.append(name)
+        elif ours[name] == ref_crc:
+            matched += 1
+        else:
+            mismatched.append(
+                {
+                    "name": name,
+                    "stg_crc": f"0x{ref_crc:08x}",
+                    "target_crc": f"0x{ours[name]:08x}",
+                }
+            )
+
+    ml_crc = ours.get("module_layout")
+    ml_ok = ml_crc == EXPECTED_GOOGLE_MODULE_LAYOUT_CRC
+    ml_check = {
+        "ok": ml_ok,
+        "expected": f"0x{EXPECTED_GOOGLE_MODULE_LAYOUT_CRC:08x}",
+        "target": f"0x{ml_crc:08x}" if ml_crc is not None else "missing",
+    }
+
+    stg_struct_diffs: List[Dict[str, object]] = []
+    if vmlinux_target is not None and vmlinux_target.is_file():
+        env = build_toolchain_env(ROOT)
+        stg_sizes = parse_abi_stg_struct_sizes(abi_stg, structs)
+        tgt_layouts = run_pahole(vmlinux_target, list(stg_sizes.keys()), env=env)
+        for s in structs:
+            if s not in stg_sizes:
+                continue
+            tl = tgt_layouts.get(s)
+            tgt_sz = tl.size if tl is not None else -1
+            stg_sz = stg_sizes[s]
+            stg_struct_diffs.append(
+                {
+                    "name": s,
+                    "stg_size": stg_sz,
+                    "target_size": tgt_sz,
+                    "ok": tgt_sz == stg_sz,
+                }
+            )
+
+    elapsed = time.monotonic() - t0
+    sym_ok = (len(mismatched) == 0) and (len(missing_unexpected) == 0) and (len(provider_conflicts) == 0)
+    struct_ok = all(d["ok"] for d in stg_struct_diffs)
+    all_ok = (ml_ok and sym_ok and struct_ok) if strict else True
+
+    mode_name = (
+        ("check-stg-packed-strict" if strict else "check-stg-packed")
+        if packed_mode
+        else ("check-stg-strict" if strict else "check-stg")
+    )
+
+    return {
+        "mode": mode_name,
+        "ok": all_ok,
+        "elapsed_sec": round(elapsed, 2),
+        "abi_stg": str(abi_stg),
+        "symvers": str(vmlinux_symvers if packed_mode else symvers_path),
+        "modules_dir": str(modules_dir) if packed_mode else None,
+        "modules_scanned": ko_count if packed_mode else None,
+        "vmlinux_target": str(vmlinux_target) if vmlinux_target else None,
+        "module_layout_check": ml_check,
+        "stg_symbols": {
+            "total": len(stg_syms),
+            "matched": matched,
+            "mismatched_count": len(mismatched),
+            "mismatched_sample": mismatched[:30],
+            "missing_allowed_count": len(missing_allowed),
+            "missing_unexpected_count": len(missing_unexpected),
+            "missing_unexpected": missing_unexpected[:30],
+            "provider_conflict_count": len(provider_conflicts),
+            "provider_conflicts": provider_conflicts[:30],
+        },
+        "stg_struct_sizes": stg_struct_diffs,
+        "structs": [],
+        "configs": [],
+        "kmi_check": None,
+        "temp_dir": None,
+    }
 
 
 def run_compare_vmlinux(
@@ -976,28 +1437,29 @@ def format_report(result: Dict[str, object], verbose: bool = False) -> str:
     lines.append(f"=== GKI 6.18 ABI Parity Check ({mode}, {elapsed:.2f}s) ===")
 
     structs: List[StructDiff] = result["structs"]  # type: ignore[assignment]
-    ok_structs = sum(1 for s in structs if s.ok)
-    lines.append(f"\n[1] Struct Layout Parity: {ok_structs}/{len(structs)} PASS")
-    for sd in structs:
-        status = "PASS" if sd.ok else "FAIL"
-        size_info = (
-            f"size={sd.ref_size}B"
-            if sd.ref_size == sd.target_size
-            else f"ref={sd.ref_size}B target={sd.target_size}B"
-        )
-        if verbose or not sd.ok or sd.notes:
-            lines.append(
-                f"  [{status}] struct {sd.name:<16} {size_info:<24} "
-                f"(fields: ref={sd.ref_field_count}, target={sd.target_field_count})"
+    if structs:
+        ok_structs = sum(1 for s in structs if s.ok)
+        lines.append(f"\n[1] Struct Layout Parity: {ok_structs}/{len(structs)} PASS")
+        for sd in structs:
+            status = "PASS" if sd.ok else "FAIL"
+            size_info = (
+                f"size={sd.ref_size}B"
+                if sd.ref_size == sd.target_size
+                else f"ref={sd.ref_size}B target={sd.target_size}B"
             )
-            for note in sd.notes:
-                lines.append(f"         note: {note}")
-            for err in sd.errors[:15]:
-                lines.append(f"         DIFF: {err}")
-            if len(sd.errors) > 15:
-                lines.append(f"         ... ({len(sd.errors) - 15} more diffs omitted)")
-        else:
-            lines.append(f"  [{status}] struct {sd.name:<16} {size_info}")
+            if verbose or not sd.ok or sd.notes:
+                lines.append(
+                    f"  [{status}] struct {sd.name:<22} {size_info:<24} "
+                    f"(fields: ref={sd.ref_field_count}, target={sd.target_field_count})"
+                )
+                for note in sd.notes:
+                    lines.append(f"         note: {note}")
+                for err in sd.errors[:15]:
+                    lines.append(f"         DIFF: {err}")
+                if len(sd.errors) > 15:
+                    lines.append(f"         ... ({len(sd.errors) - 15} more diffs omitted)")
+            else:
+                lines.append(f"  [{status}] struct {sd.name:<22} {size_info}")
 
     configs: List[ConfigDiff] = result["configs"]  # type: ignore[assignment]
     if configs:
@@ -1007,7 +1469,7 @@ def format_report(result: Dict[str, object], verbose: bool = False) -> str:
             if verbose or not cd.ok:
                 status = "PASS" if cd.ok else "FAIL"
                 lines.append(
-                    f"  [{status}] {cd.option:<32} ref={cd.ref_val} target={cd.target_val}"
+                    f"  [{status}] {cd.option:<36} ref={cd.ref_val} target={cd.target_val}"
                 )
 
     kmi = result.get("kmi_check")
@@ -1015,6 +1477,51 @@ def format_report(result: Dict[str, object], verbose: bool = False) -> str:
         status = "PASS" if kmi["ok"] else "FAIL"
         lines.append(f"\n[3] ksud KMI Release Check: {status}")
         lines.append(f"  [{status}] {kmi['message']}")
+
+    ml = result.get("module_layout_check")
+    if isinstance(ml, dict):
+        status = "PASS" if ml["ok"] else "FAIL"
+        lines.append(f"\n[4] module_layout CRC Check (gendwarfksyms --stable): {status}")
+        ref_part = f" ref={ml['ref']}" if "ref" in ml else ""
+        lines.append(
+            f"  [{status}] expected={ml['expected']}{ref_part} target={ml['target']}"
+        )
+
+    stg_syms = result.get("stg_symbols")
+    if isinstance(stg_syms, dict):
+        mod_note = (
+            f" ({result['modules_scanned']} packed .ko)"
+            if result.get("modules_scanned") is not None
+            else ""
+        )
+        lines.append(
+            f"\n[5] Official abi.stg KMI Symbols{mod_note}: matched={stg_syms['matched']}/{stg_syms['total']}, "
+            f"mismatched={stg_syms['mismatched_count']}, "
+            f"missing_soc_allowlist={stg_syms['missing_allowed_count']}, "
+            f"missing_unexpected={stg_syms['missing_unexpected_count']}, "
+            f"provider_conflicts={stg_syms.get('provider_conflict_count', 0)}"
+        )
+        for item in stg_syms.get("mismatched_sample", [])[:15]:
+            lines.append(
+                f"  [DIFF] {item['name']:<40} stg={item['stg_crc']} target={item['target_crc']}"
+            )
+        for name in stg_syms.get("missing_unexpected", [])[:15]:
+            lines.append(f"  [MISS] {name}")
+        for item in stg_syms.get("provider_conflicts", [])[:15]:
+            lines.append(
+                f"  [CONF] {item['name']:<40} {item['provider_a']}={item['crc_a']} vs {item['provider_b']}={item['crc_b']}"
+            )
+
+    stg_sizes = result.get("stg_struct_sizes")
+    if isinstance(stg_sizes, list) and stg_sizes:
+        ok_sz = sum(1 for d in stg_sizes if d["ok"])
+        lines.append(f"\n[6] Official abi.stg Struct Byte Sizes: {ok_sz}/{len(stg_sizes)} PASS")
+        for d in stg_sizes:
+            if verbose or not d["ok"]:
+                status = "PASS" if d["ok"] else "FAIL"
+                lines.append(
+                    f"  [{status}] {d['name']:<24} stg={d['stg_size']}B target={d['target_size']}B"
+                )
 
     if result.get("temp_dir"):
         lines.append(f"\n(kept temp dir: {result['temp_dir']})")
@@ -1042,6 +1549,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="通过轻量 abi_probe.o 对比纯净 gki_defconfig 与 tools/config_gki.sh（默认）。",
     )
     parser.add_argument(
+        "--check-stg",
+        action="store_true",
+        help="直接比对 Google 官方 abi.stg 与 Module.symvers / vmlinux 的全量 KMI CRC 与结构体大小。",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="严格对齐模式（对应 OP13_STRICT_GKI=1）：校验全部 26 结构体、32 项配置、module_layout=0xee9c6aa0 及全量 abi.stg CRC。",
+    )
+    parser.add_argument(
+        "--abi-stg",
+        type=Path,
+        default=DEFAULT_ABI_STG,
+        help=f"Google 官方 abi.stg 路径（默认：{DEFAULT_ABI_STG}）。",
+    )
+    parser.add_argument(
+        "--symvers",
+        type=Path,
+        default=DEFAULT_SYMVERS,
+        help=f"--check-stg 编译层校验的 Module.symvers 路径（默认：{DEFAULT_SYMVERS}）。",
+    )
+    parser.add_argument(
+        "--vmlinux-symvers",
+        type=Path,
+        default=None,
+        help="--check-stg 打包层校验的 vmlinux.symvers 路径（需配合 --modules-dir）。",
+    )
+    parser.add_argument(
+        "--modules-dir",
+        type=Path,
+        default=None,
+        help="--check-stg 打包层校验的实际入包 .ko 目录路径（需配合 --vmlinux-symvers）。",
+    )
+    parser.add_argument(
         "--vmlinux-ref",
         type=Path,
         help="参考 GKI vmlinux 二进制路径（启用 vmlinux 对比模式）。",
@@ -1049,7 +1590,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--vmlinux-target",
         type=Path,
-        help="目标 vmlinux 二进制路径（启用 vmlinux 对比模式）。",
+        help="目标 vmlinux 二进制路径（用于 vmlinux 对比模式或 --check-stg 结构体大小核验）。",
     )
     parser.add_argument(
         "--config-ref",
@@ -1076,8 +1617,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--structs",
         type=str,
-        default=",".join(CRITICAL_STRUCTS),
-        help="以逗号分隔的待比对结构体列表。",
+        default=None,
+        help="以逗号分隔的待比对结构体列表（默认：标准 18 项，--strict/--check-stg 为全部 26 项）。",
     )
     parser.add_argument(
         "--jobs",
@@ -1103,22 +1644,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     args = parser.parse_args(argv)
+    strict = args.strict or (os.environ.get("OP13_STRICT_GKI", "1") == "1")
 
-    if bool(args.vmlinux_ref) ^ bool(args.vmlinux_target):
-        parser.error("--vmlinux-ref and --vmlinux-target must be provided together")
-    if args.compare_configs and args.vmlinux_ref:
-        parser.error("--compare-configs cannot be combined with --vmlinux-ref/--vmlinux-target")
+    if bool(args.vmlinux_symvers) ^ bool(args.modules_dir):
+        parser.error("--vmlinux-symvers and --modules-dir must be provided together")
+    if (args.vmlinux_symvers or args.modules_dir) and not args.check_stg:
+        parser.error("--vmlinux-symvers/--modules-dir require --check-stg")
 
-    structs = [s.strip() for s in args.structs.split(",") if s.strip()]
+    if not args.check_stg:
+        if bool(args.vmlinux_ref) ^ bool(args.vmlinux_target):
+            parser.error("--vmlinux-ref and --vmlinux-target must be provided together")
+        if args.compare_configs and args.vmlinux_ref:
+            parser.error("--compare-configs cannot be combined with --vmlinux-ref/--vmlinux-target")
+
+    default_structs = ALL_STRICT_STRUCTS if (strict or args.check_stg) else CRITICAL_STRUCTS
+    structs = (
+        [s.strip() for s in args.structs.split(",") if s.strip()]
+        if args.structs
+        else list(default_structs)
+    )
     if not structs:
         parser.error("--structs must specify at least one struct")
 
-    if not shutil.which("pahole", path=build_toolchain_env(ROOT).get("PATH")):
+    need_pahole = (not args.check_stg) or bool(args.vmlinux_target and args.vmlinux_target.is_file())
+    if need_pahole and not shutil.which("pahole", path=build_toolchain_env(ROOT).get("PATH")):
         print("check_gki_abi: pahole not found on PATH", file=sys.stderr)
         return 2
 
     try:
-        if args.vmlinux_ref and args.vmlinux_target:
+        if args.check_stg:
+            result = run_check_stg(
+                abi_stg=args.abi_stg,
+                symvers_path=args.symvers,
+                vmlinux_target=args.vmlinux_target,
+                structs=structs,
+                strict=strict,
+                vmlinux_symvers=args.vmlinux_symvers,
+                modules_dir=args.modules_dir,
+            )
+        elif args.vmlinux_ref and args.vmlinux_target:
             result = run_compare_vmlinux(
                 vmlinux_ref=args.vmlinux_ref,
                 vmlinux_target=args.vmlinux_target,
@@ -1133,6 +1697,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 structs=structs,
                 jobs=max(1, args.jobs),
                 keep_temp=args.keep_temp,
+                strict=strict,
+                abi_stg=args.abi_stg,
             )
     except Exception as exc:
         print(f"check_gki_abi: ERROR: {exc}", file=sys.stderr)

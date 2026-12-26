@@ -47,12 +47,13 @@ class TestSysvipcKabiPatch(unittest.TestCase):
         td = Path(tempfile.mkdtemp(prefix="op13_sysvipc_kabi_test_"))
         self.addCleanup(shutil.rmtree, td, True)
 
-        sched_h = td / "include/linux/sched.h"
-        sched_h.parent.mkdir(parents=True, exist_ok=True)
-        data = subprocess.check_output(
-            ["git", "-C", str(COMMON), "show", "HEAD:include/linux/sched.h"]
-        )
-        sched_h.write_bytes(data)
+        for rel in ("include/linux/sched.h", "include/linux/shm.h", "ipc/shm.c"):
+            dst = td / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            data = subprocess.check_output(
+                ["git", "-C", str(COMMON), "show", f"HEAD:{rel}"]
+            )
+            dst.write_bytes(data)
 
         subprocess.run(
             ["git", "apply", "--check", str(PATCH_PATH)],
@@ -69,7 +70,7 @@ class TestSysvipcKabiPatch(unittest.TestCase):
             cwd=td,
             check=True,
         )
-        return sched_h
+        return td / "include/linux/sched.h"
 
     def test_patch_exists_applies_and_reverses_cleanly(self) -> None:
         self.assertTrue(PATCH_PATH.is_file(), f"Missing {PATCH_PATH}")
@@ -103,17 +104,22 @@ class TestSysvipcKabiPatch(unittest.TestCase):
         )
         self.assertRegex(
             kabi_block,
-            r"_ANDROID_KABI_REPLACE\(\s*ANDROID_KABI_RESERVE\(\s*2\s*\)\s*;\s*"
-            r"ANDROID_KABI_RESERVE\(\s*3\s*\)\s*,\s*struct\s+sysv_shm\s+sysvshm\s*\)\s*;",
-            "Slots 2..3 must use _ANDROID_KABI_REPLACE for struct sysv_shm sysvshm",
+            r"ANDROID_KABI_USE\(\s*2\s*,\s*struct\s+sysv_shm\s*\*sysvshm\s*\)\s*;",
+            "Slot 2 must use single-slot ANDROID_KABI_USE(2, struct sysv_shm *sysvshm) for stable CRC",
         )
-        # 槽位 4 必须保持原样，作为纯 ANDROID_KABI_RESERVE(4)
-        self.assertRegex(
+        self.assertNotIn(
+            "_ANDROID_KABI_REPLACE",
             kabi_block,
-            r"(?m)^\s*ANDROID_KABI_RESERVE\(\s*4\s*\)\s*;\s*$",
-            "ANDROID_KABI_RESERVE(4) must remain reserved",
+            "Merged 2-slot _ANDROID_KABI_REPLACE breaks gendwarfksyms --stable CRC",
         )
-        self.assertNotIn("ANDROID_KABI_USE(4", kabi_block)
+        # 槽位 3 与 4 必须保持原样，作为纯 ANDROID_KABI_RESERVE(3) / (4)
+        for slot in (3, 4):
+            self.assertRegex(
+                kabi_block,
+                rf"(?m)^\s*ANDROID_KABI_RESERVE\(\s*{slot}\s*\)\s*;\s*$",
+                f"ANDROID_KABI_RESERVE({slot}) must remain reserved",
+            )
+            self.assertNotIn(f"ANDROID_KABI_USE({slot}", kabi_block)
         # 非 SYSVIPC 的 #else 分支必须保留槽位 1..3
         else_m = re.search(r"#else(.*?)#endif", kabi_block, flags=re.S)
         self.assertIsNotNone(else_m, "Expected #else branch preserving ANDROID_KABI_RESERVE(1..3)")
@@ -129,21 +135,30 @@ class TestScriptsAndKmiContracts(unittest.TestCase):
         self.assertIn("sysvipc-kabi", text, "prep_common.sh must apply sysvipc-kabi patch")
         self.assertIn("op13-memcg-v2", text, "prep_common.sh must always apply op13-memcg-v2 patch")
         self.assertIn(".op13_prep_stamp", text, "prep_common.sh must use prep stamp for idempotency")
-        self.assertIn("OP13_HMBIRD", text)
+        self.assertIn("OP13_HMBIRD:-0", text, "prep_common.sh must default OP13_HMBIRD to 0")
+        self.assertIn("OP13_STRICT_GKI", text, "prep_common.sh must support OP13_STRICT_GKI")
+        self.assertIn("OP13_STRICT_GKI:-1", text, "prep_common.sh must default OP13_STRICT_GKI to 1")
+        for sw in ("OP13_BBR3", "OP13_ADIOS", "OP13_AUTOFDO", "OP13_BACKPORTS"):
+            self.assertIn(sw, text, f"prep_common.sh must support {sw}")
+        self.assertIn("funnel_prepare", text, "prep_common.sh must preserve coresight-funnel PM prepare fix")
+        self.assertIn("selinux_android_netlink_route", text, "selinux netlink flags must be outside struct selinux_state")
         self.assertIn("prep_logger.sh", text, "prep_common.sh must delegate OP13_LOGGER to prep_logger.sh")
         subprocess.run(["bash", "-n", str(TOOLS_DIR / "prep_logger.sh")], check=True)
 
-        # 验证 OP13_MEMCOMP=1 且 OP13_PERF=0 时会被拒绝
-        env = dict(os.environ)
-        env.update({"OP13_MEMCOMP": "1", "OP13_PERF": "0"})
-        proc = subprocess.run(
-            ["bash", str(PREP_COMMON)],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        self.assertNotEqual(proc.returncode, 0, "prep_common.sh unexpectedly succeeded with MEMCOMP=1 PERF=0")
+        # 验证 OP13_STRICT_GKI=1 且 OP13_MEMCOMP=1 时会被拒绝
+        for bad_env in (
+            {"OP13_STRICT_GKI": "1", "OP13_MEMCOMP": "1"},
+        ):
+            env = dict(os.environ)
+            env.update(bad_env)
+            proc = subprocess.run(
+                ["bash", str(PREP_COMMON)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0, f"prep_common.sh unexpectedly succeeded with {bad_env}")
 
     def test_config_gki_and_build_gki_syntax_and_gki_abi_switches(self) -> None:
         for script in (CONFIG_GKI, BUILD_GKI, ROOT / "scripts/build.sh", ROOT / "scripts/env.sh"):
@@ -171,10 +186,10 @@ class TestScriptsAndKmiContracts(unittest.TestCase):
         self.assertIn("android17-", bld_text)
         self.assertIn("CONFIG_SCHED_CLASS_EXT", bld_text)
 
-        # config_gki.sh 必须拒绝 OP13_MEMCOMP=1 且 OP13_PERF=0 的组合
+        # config_gki.sh 必须拒绝 OP13_STRICT_GKI=1 且 OP13_MEMCOMP=1 的组合
         with tempfile.TemporaryDirectory(prefix="op13_cfg_guard_") as td:
             env = dict(os.environ)
-            env.update({"OP13_MEMCOMP": "1", "OP13_PERF": "0"})
+            env.update({"OP13_STRICT_GKI": "1", "OP13_MEMCOMP": "1"})
             proc = subprocess.run(
                 ["bash", str(CONFIG_GKI), str(COMMON), str(Path(td) / "out")],
                 env=env,
@@ -182,24 +197,38 @@ class TestScriptsAndKmiContracts(unittest.TestCase):
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            self.assertNotEqual(proc.returncode, 0, "config_gki.sh unexpectedly succeeded with MEMCOMP=1 PERF=0")
+            self.assertNotEqual(proc.returncode, 0, "config_gki.sh unexpectedly succeeded with STRICT_GKI=1 MEMCOMP=1")
+
+        # 校验 .github/workflows/build.yml 的 1..10 输入顺序与默认值
+        wf_text = (ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
+        inputs_block = wf_text.split("    inputs:\n", 1)[1].split("\nconcurrency:", 1)[0]
+        input_names = re.findall(r"^      ([a-z0-9_]+):$", inputs_block, flags=re.M)
+        self.assertEqual(
+            input_names,
+            ["hmbird", "strict_gki", "memcomp", "kname", "ksu_lkm", "logger", "bbr3", "adios", "autofdo", "backports"],
+        )
+        self.assertIn("default: '-android17-6.18-kg6-Gold_Bug'", inputs_block)
+        self.assertIn("OP13_HMBIRD:-0", (ROOT / "scripts/env.sh").read_text(encoding="utf-8"))
 
     def test_ksud_kmi_regex_and_build_constants(self) -> None:
         branch, kmi_gen = abi.read_build_constants(COMMON)
         self.assertEqual(branch, "android17-6.18")
         self.assertEqual(kmi_gen, "6")
 
-        parsed = abi.parse_ksud_kmi("6.18.70-android17-6-Gold_bug")
+        parsed = abi.parse_ksud_kmi("6.18.70-android17-6.18-kg6-Gold_Bug")
         self.assertEqual(parsed, ("android17-6.18", "android17-6.18-kg6", "6"))
 
-        ok, msg = abi.check_kernel_release("6.18.70-android17-6-Gold_bug", branch, kmi_gen)
+        ok, msg = abi.check_kernel_release("6.18.70-android17-6.18-kg6-Gold_Bug", branch, kmi_gen)
         self.assertTrue(ok, msg)
         self.assertIn("android17-6.18-kg6", msg)
+
+        ok_legacy, _ = abi.check_kernel_release("6.18.70-android17-6-Gold_bug", branch, kmi_gen)
+        self.assertTrue(ok_legacy)
 
         ok_4k, _ = abi.check_kernel_release("6.18.70-android17-6-4k", branch, kmi_gen)
         self.assertTrue(ok_4k)
 
-        ok_git, _ = abi.check_kernel_release("6.18.70-android17-6-Gold_bug-g0123abcd", branch, kmi_gen)
+        ok_git, _ = abi.check_kernel_release("6.18.70-android17-6.18-kg6-Gold_Bug-g0123abcd", branch, kmi_gen)
         self.assertTrue(ok_git)
 
         # 非 GKI 自定义 release 必须无法通过 ksud KMI 正则
@@ -416,13 +445,71 @@ struct sample_struct {
             self.assertGreater(layouts[s].size, 0)
             self.assertGreater(len(layouts[s].fields), 0)
 
+    def test_abi_stg_parser_and_strict_contracts(self) -> None:
+        stg = COMMON / "gki/aarch64/abi.stg"
+        if not stg.is_file():
+            self.skipTest(f"{stg} not present")
+        syms = abi.parse_abi_stg_symbols(stg)
+        self.assertGreater(len(syms), 10000)
+        sizes = abi.parse_abi_stg_struct_sizes(
+            stg,
+            ("io_context", "inet_connection_sock", "sk_psock", "netns_mib", "rate_sample", "tcp_bbr_info", "request"),
+        )
+        self.assertEqual(sizes["io_context"], 88)
+        self.assertEqual(sizes["inet_connection_sock"], 1496)
+        self.assertEqual(sizes["sk_psock"], 456)
+        self.assertEqual(sizes["netns_mib"], 112)
+        self.assertEqual(sizes["rate_sample"], 72)
+        self.assertEqual(sizes["tcp_bbr_info"], 20)
+        self.assertEqual(sizes["request"], 280)
+
+        env_text = (ROOT / "scripts/env.sh").read_text(encoding="utf-8")
+        self.assertIn("KBUILD_GENDWARFKSYMS_STABLE=1", env_text)
+        self.assertIn("OP13_STRICT_GKI=${OP13_STRICT_GKI:-1}", env_text)
+        self.assertIn("can_dev|can|6lowpan|ieee802154|mac802154", env_text)
+
+        cfg_text = CONFIG_GKI.read_text(encoding="utf-8")
+        self.assertIn("STRICT_GKI=${OP13_STRICT_GKI:-1}", cfg_text)
+        self.assertIn("NET_VENDOR_[A-Z0-9_]*", cfg_text)
+        self.assertIn("CORESIGHT_TRBE", cfg_text)
+        self.assertIn("NVME_HWMON", cfg_text)
+
+        soc_text = (ROOT / "scripts/build_soc.sh").read_text(encoding="utf-8")
+        self.assertIn(".config.soc", soc_text)
+        boot_text = (ROOT / "scripts/build_bootimg.sh").read_text(encoding="utf-8")
+        self.assertIn("--vmlinux-symvers", boot_text)
+        self.assertIn("--modules-dir", boot_text)
+
+        # 验证打包层 check_stg 在 strict 模式下要求零白名单、零缺失，且能正确解析 .ko 导出
+        with tempfile.TemporaryDirectory(prefix="op13_stg_packed_") as td:
+            td_p = Path(td)
+            fake_stg = td_p / "abi.stg"
+            fake_stg.write_text(
+                'elf_symbol {\n  id: 0x1\n  name: "module_layout"\n  crc: 0xee9c6aa0\n}\n'
+                'elf_symbol {\n  id: 0x2\n  name: "coresight_register"\n  crc: 0x12345678\n}\n',
+                encoding="utf-8",
+            )
+            fake_vm = td_p / "vmlinux.symvers"
+            fake_vm.write_text("0xee9c6aa0\tmodule_layout\tvmlinux\tEXPORT_SYMBOL\t\n", encoding="utf-8")
+            empty_mods = td_p / "mods"
+            empty_mods.mkdir()
+            res_strict_miss = abi.run_check_stg(
+                abi_stg=fake_stg,
+                strict=True,
+                vmlinux_symvers=fake_vm,
+                modules_dir=empty_mods,
+            )
+            self.assertFalse(res_strict_miss["ok"])
+            self.assertEqual(res_strict_miss["stg_symbols"]["missing_allowed_count"], 0)
+            self.assertEqual(res_strict_miss["stg_symbols"]["missing_unexpected_count"], 1)
+
     def test_compare_configs_full_abi_parity(self) -> None:
         if not RUN_COMPARE_CONFIGS:
             self.skipTest("Skipped live --compare-configs (--fast / SKIP_COMPARE_CONFIGS=1)")
         if not shutil.which("pahole", path=abi.build_toolchain_env(ROOT).get("PATH")):
             self.skipTest("pahole not installed")
 
-        # 验证 HMBird II（OP13_HMBIRD=1）与纯 WALT（OP13_HMBIRD=0）均保持 100% GKI ABI 一致。
+        # 验证 HMBird II（OP13_HMBIRD=1）与纯 WALT（OP13_HMBIRD=0）均保持 100% 核心 GKI ABI 一致。
         for hmbird in ("1", "0"):
             with self.subTest(OP13_HMBIRD=hmbird):
                 result = abi.run_compare_configs(
@@ -434,6 +521,30 @@ struct sample_struct {
                 )
                 report = abi.format_report(result, verbose=True)
                 self.assertTrue(result["ok"], f"GKI ABI parity check failed (OP13_HMBIRD={hmbird}):\n{report}")
+
+    def test_compare_configs_strict_gki_parity(self) -> None:
+        if not RUN_COMPARE_CONFIGS:
+            self.skipTest("Skipped live --compare-configs (--fast / SKIP_COMPARE_CONFIGS=1)")
+        if not shutil.which("pahole", path=abi.build_toolchain_env(ROOT).get("PATH")):
+            self.skipTest("pahole not installed")
+
+        # 仅当 src/common 未打入非 strict 补丁（如 BBRv3）时可实测全部 26 结构体 + module_layout=0xee9c6aa0
+        icsk = (COMMON / "include/net/inet_connection_sock.h").read_text(encoding="utf-8")
+        if "ICSK_CA_PRIV_SIZE      (144)" in icsk:
+            self.skipTest("src/common currently has non-strict BBRv3 patch applied; run OP13_STRICT_GKI=1 prep_common.sh to verify strict parity")
+
+        result = abi.run_compare_configs(
+            common_dir=COMMON,
+            config_script=CONFIG_GKI,
+            structs=abi.ALL_STRICT_STRUCTS,
+            jobs=os.cpu_count() or 4,
+            strict=True,
+            extra_env={"OP13_STRICT_GKI": "1", "OP13_HMBIRD": "1"},
+        )
+        report = abi.format_report(result, verbose=True)
+        self.assertTrue(result["ok"], f"Strict GKI ABI parity check failed:\n{report}")
+        ml = result["module_layout_check"]
+        self.assertEqual(ml["target"], f"0x{abi.EXPECTED_GOOGLE_MODULE_LAYOUT_CRC:08x}")
 
 
 if __name__ == "__main__":
