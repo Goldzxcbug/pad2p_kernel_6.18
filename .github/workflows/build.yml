@@ -228,6 +228,10 @@ jobs:
           [ -d out/gki-staging ] && cp -r out/gki-staging dist/gki/ || true
           find src/soc -name '*.ko' -exec cp {} dist/soc/ \; 2>/dev/null || true
           cp src/soc/Module.symvers dist/soc/ 2>/dev/null || true
+          if [ "$OP13_STRICT_GKI" = 1 ] && [ -d out/coresight/modules ]; then
+            cp -r out/coresight/modules dist/coresight
+            cp out/coresight/Module.symvers dist/coresight/
+          fi
           mkdir -p dist/tp && cp out/tpmods/*.ko dist/tp/ 2>/dev/null || true
           cp -r out/tp-log dist/logs/ 2>/dev/null || true
           mkdir -p dist/oplus && cp out/oplusmods/*.ko dist/oplus/ 2>/dev/null || true

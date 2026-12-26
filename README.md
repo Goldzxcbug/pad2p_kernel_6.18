@@ -96,6 +96,17 @@ adb shell "su -c 'cat /sys/fs/pstore/console-ramoops*'" > log.txt
 4. **一加厂商驱动与 WALT**（[`scripts/build_vendor.sh`](scripts/build_vendor.sh)、[`scripts/build_walt.sh`](scripts/build_walt.sh)、[`scripts/build_display.sh`](scripts/build_display.sh)）：直接解析一加 Bazel 定义，优先编译一加 13（SM8750）源码，含 HybridSwap v2、充电、Wi-Fi、Pogo 键盘、一加显示扩展与 WALT/HMBird II。
 5. **打包镜像**（[`scripts/build_bootimg.sh`](scripts/build_bootimg.sh)）：将 6.18 驱动层与模块列表压成 zstd 内置 initramfs，在 Bootloader 的 `vendor_boot`/`init_boot` 之后解压覆盖（`initramfs_last`），因此只需刷 `boot` 分区即可完整启动，不改原厂 `vendor_boot`、`init_boot`、`vendor_dlkm` 和设备树。
 
+### SM8750 CoreSight
+
+严格 GKI 模式下，SoC 阶段完成后自动运行 [build_coresight.sh](scripts/build_coresight.sh)。ACK 提供 CoreSight 框架、Funnel、Replicator、ETM4x 和 TRBE。脚本在独立目录中编译另外 13 个模块，沿用 OPD2413 原厂加载清单。
+
+- 从 ACK 6.18 构建 TMC、STM、CTI、TPDM、TPDA、TNOC 和 Dummy。TNOC 使用原厂模块名 `coresight-trace-noc.ko`。TPDM 支持静态节点，TPDA 可读取 SM8750 的按端口配置。
+- 从高通源码构建 TGU、CSR、Remote ETM、Secure ETR、QMI 和 UETM。适配补丁只应用到临时源码副本。Secure ETR 与普通 ETR 共用 ACK 的驱动锁，SCMI 客户端和 STM 核心由 SoC 提供。
+
+已有 GKI 和 SoC 构建产物时，可执行 `bash scripts/build_coresight.sh` 单独重建。输出在 `out/coresight/modules/`。打包阶段核对模块 Build ID、加载顺序和关键导入符号。非严格模式沿用原有高通构建流程。
+
+硬件验证时先通过 `/proc/modules`、`/sys/bus/coresight/devices/` 和内核日志检查模块加载与设备绑定，再验证休眠唤醒和实际追踪。编译和 ABI 校验无法覆盖 XPU 权限、远端固件响应或安全缓冲区交接。
+
 ### GKI 6.18 ABI、完全对齐开关（`OP13_STRICT_GKI`）、memcg v2 与构建选项
 
 所有构建默认面向 **Google Android 17 GKI 6.18（`android17-6.18-kg6`）ABI** 与 **cgroup v2 内存控制器**（`CONFIG_MEMCG_V1=n`、HybridSwap v2、ColorOS 16 纯 boot v2 兼容），构建全程启用 `KBUILD_GENDWARFKSYMS_STABLE=1`，并将 Droidspaces 所需 `CONFIG_SYSVIPC` 放入 `task_struct` 的 `ANDROID_KABI_RESERVE(1..2)`（单槽指针，不改变 `task_struct` KMI CRC），`selinux_state` 保持官方 112 字节。无论开启或关闭风驰（`OP13_HMBIRD=1/0`），内核均保留 `CONFIG_SCHED_CLASS_EXT=y`。

@@ -165,3 +165,6 @@ oplus_overlay() {
 		ln -sfn "$t/${l#*:}" "$d/${l%%:*}"
 	done
 }
+
+# Strict GKI leaves the core, ETM4x, TRBE, funnel and replicator to ACK.
+SUN_TRACE_MODULES=(coresight-{tmc,stm,cti,tpdm,tpda,trace-noc,dummy,tgu,csr,remote-etm,tmc-sec,qmi,uetm})

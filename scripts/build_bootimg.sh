@@ -59,7 +59,15 @@ K=$T/mods/lib/modules/$REL/kernel
 SIG_HASH=$(awk -F'"' '/^CONFIG_MODULE_SIG_HASH=/{print $2; exit}' "$O/.config")
 SIG_HASH=${SIG_HASH:-sha256}
 SIGN() { "$O/scripts/sign-file" "$SIG_HASH" "$O/certs/signing_key.pem" "$O/certs/signing_key.x509" "$1"; }
-for f in $(find "$S" -name '*.ko') "$ROOT"/out/tpmods/*.ko "$ROOT"/out/oplusmods/*.ko "$ROOT"/out/extramods/*.ko "$ROOT"/out/vendormods/*.ko "$ROOT"/out/waltmods/*.ko "$B"/helpers/*.ko; do
+TRACE_SRCS=()
+if [ "$OP13_STRICT_GKI" = 1 ]; then
+	for m in "${SUN_TRACE_MODULES[@]}"; do
+		src="$ROOT/out/coresight/modules/$m.ko"
+		[ -s "$src" ] || { echo "build_bootimg: missing $src"; exit 1; }
+		TRACE_SRCS+=("$src")
+	done
+fi
+for f in "${TRACE_SRCS[@]}" $(find "$S" -name '*.ko') "$ROOT"/out/tpmods/*.ko "$ROOT"/out/oplusmods/*.ko "$ROOT"/out/extramods/*.ko "$ROOT"/out/vendormods/*.ko "$ROOT"/out/waltmods/*.ko "$B"/helpers/*.ko; do
 	[ -f "$f" ] || continue
 	llvm-strip --strip-debug -o "$K/$(basename "$f")" "$f"
 	SIGN "$K/$(basename "$f")"
@@ -133,6 +141,7 @@ done
 # 校验 HMBird II 契约（与 CONFIG_SCHED_CLASS_EXT 解耦，后者为保持 GKI ABI 始终为 y）。
 build_id() { llvm-readelf -n "$1" | awk '/Build ID:/ {print $3}'; }
 if [ "$OP13_STRICT_GKI" = 1 ]; then
+	python3 -I "$ROOT/scripts/coresight/check.py" "$T/rd/lib/modules" "$ST"
 	FUNNEL_SRC=$(find "$ROOT/out/gki-staging" -name 'coresight-funnel.ko' | head -n1)
 	[ -n "$FUNNEL_SRC" ] && [ -f "$FUNNEL_SRC" ] \
 		|| { echo "build_bootimg: strict GKI requires ACK coresight-funnel.ko in out/gki-staging" >&2; exit 1; }
@@ -140,6 +149,7 @@ else
 	FUNNEL_SRC="$S/coresight-funnel.ko"
 fi
 BUILD_ID_SRCS=(
+	"${TRACE_SRCS[@]}"
 	"$FUNNEL_SRC"
 	"$ROOT/out/vendormods/"{oplus_chg_v2,ufcs_class,qca_cld3_peach_v2,oplus_bsp_pogo_keyboard,oplus_bsp_mm_osvelte,oplus_audio_aw882xx}.ko
 )

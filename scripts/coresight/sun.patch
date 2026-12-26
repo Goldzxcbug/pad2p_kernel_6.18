@@ -1,0 +1,1938 @@
+--- a/coresight-common.h
++++ b/coresight-common.h
+@@ -29,8 +29,7 @@
+ extern void coresight_csr_set_byte_cntr(struct coresight_csr *csr, int irqctrl_offset,
+ 				 uint32_t count);
+ extern struct coresight_csr *coresight_csr_get(const char *name);
+-extern int coresight_csr_set_etr_atid(struct coresight_device *csdev,
+-				      int atid, bool enable, struct list_head *path);
++int sun_etr_atid(struct coresight_device *sink, int id, bool enable);
+ #if IS_ENABLED(CONFIG_OF)
+ extern int of_get_coresight_csr_name(struct device_node *node,
+ 				const char **csr_name);
+@@ -51,8 +50,6 @@
+ 					   uint32_t count) {}
+ static inline struct coresight_csr *coresight_csr_get(const char *name)
+ 					{ return NULL; }
+-static inline int coresight_csr_set_etr_atid(struct coresight_device *csdev, int atid, bool enable,
+-		struct list_head *path)	{return -EINVAL; }
+ static inline int of_get_coresight_csr_name(struct device_node *node,
+ 		const char **csr_name){ return -EINVAL; }
+ #endif
+--- a/coresight-csr.c
++++ b/coresight-csr.c
+@@ -18,6 +18,7 @@
+ #include <linux/mutex.h>
+ 
+ #include "coresight-priv.h"
++#include "sun-helper.h"
+ #include "coresight-common.h"
+ 
+ #define csr_writel(drvdata, val, off)	__raw_writel((val), drvdata->base + off)
+@@ -110,7 +111,7 @@
+ #define CSR_ATID_REG_SIZE	0xc
+ 
+ #define CSR_NAME_PROP		"coresight-csr"
+-#define DEV_NAME_PROP		"device-name"
++#define DEV_NAME_PROP		"coresight-name"
+ 
+ struct csr_drvdata {
+ 	void __iomem		*base;
+@@ -141,6 +142,8 @@
+ 	bool			enable_flush;
+ 	bool			msr_support;
+ 	uint32_t		atid_offset;
++	/* Multiple TPDM inputs can share one TPDA ATID on each ETR. */
++	unsigned int		users[2][CSR_MAX_ATID];
+ };
+ 
+ DEFINE_CORESIGHT_DEVLIST(csr_devs, "csr");
+@@ -384,6 +387,7 @@
+ 	struct csr_drvdata *drvdata;
+ 	unsigned long flags;
+ 	uint32_t reg_offset;
++	unsigned int *users;
+ 	int bit;
+ 	uint32_t val;
+ 
+@@ -394,10 +398,19 @@
+ 	if (IS_ERR_OR_NULL(drvdata))
+ 		return -EINVAL;
+ 
+-	if (atid < 0 || atid_offset <= 0)
+-		return -EINVAL;
+-
+-	spin_lock_irqsave(&drvdata->spin_lock, flags);
++	if (atid >= CSR_MAX_ATID || (atid_offset != 0xf8 && atid_offset != 0x108))
++		return -EINVAL;
++
++	spin_lock_irqsave(&drvdata->spin_lock, flags);
++	users = &drvdata->users[atid_offset == 0x108][atid];
++	if (enable)
++		++*users;
++	else if (*users)
++		--*users;
++	if (*users != (enable ? 1 : 0)) {
++		spin_unlock_irqrestore(&drvdata->spin_lock, flags);
++		return 0;
++	}
+ 	CSR_UNLOCK(drvdata);
+ 
+ 	reg_offset = CSR_ATID_REG_OFFSET(atid, atid_offset);
+@@ -434,36 +447,25 @@
+ 					"csr-atid-offset", atid_offset);
+ }
+ 
+-int coresight_csr_set_etr_atid(struct coresight_device *csdev, int atid, bool enable,
+-		struct list_head *path)
+-{
+-	struct coresight_device *sink_csdev;
+-	int atid_offset;
++/* The ACK path owns the sink from source enable through disable. */
++int sun_etr_atid(struct coresight_device *sink, int id, bool enable)
++{
+ 	struct coresight_csr *csr;
+-	const char *csr_name;
+-
+-	if (!path)
+-		path = coresight_get_path(csdev);
+-
+-	if (!path)
+-		return -EINVAL;
+-
+-	sink_csdev = coresight_get_sink(path);
+-
+-	if (!sink_csdev)
+-		return -EINVAL;
+-	/* if no csr for this sink, indicates this sink is not etr.*/
+-	if (of_get_coresight_csr_name(sink_csdev->dev.parent->of_node, &csr_name))
+-		return 0;
+-
+-	csr = coresight_csr_get(csr_name);
+-
+-	if (of_coresight_get_csr_atid_offset(sink_csdev, &atid_offset))
+-		return -EINVAL;
+-
+-	return __coresight_csr_set_etr_atid(csr, atid_offset, atid, enable);
+-}
+-EXPORT_SYMBOL(coresight_csr_set_etr_atid);
++	const char *name;
++	u32 offset;
++
++	if (!sink || !sink->dev.parent)
++		return -EINVAL;
++	if (of_get_coresight_csr_name(sink->dev.parent->of_node, &name))
++		return 0; /* ETF or dummy sink */
++	if (of_coresight_get_csr_atid_offset(sink, &offset))
++		return -EINVAL;
++	csr = coresight_csr_get(name);
++	if (IS_ERR(csr))
++		return PTR_ERR(csr);
++	return __coresight_csr_set_etr_atid(csr, offset, id, enable);
++}
++EXPORT_SYMBOL_GPL(sun_etr_atid);
+ 
+ struct coresight_csr *coresight_csr_get(const char *name)
+ {
+@@ -1113,9 +1115,9 @@
+ 	drvdata->dev = &pdev->dev;
+ 	platform_set_drvdata(pdev, drvdata);
+ 
+-	drvdata->clk = devm_clk_get(dev, "apb_pclk");
++	drvdata->clk = devm_clk_get_optional(dev, "apb_pclk");
+ 	if (IS_ERR(drvdata->clk))
+-		dev_dbg(dev, "csr not config clk\n");
++		return PTR_ERR(drvdata->clk);
+ 
+ 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "csr-base");
+ 	if (!res)
+@@ -1194,6 +1196,7 @@
+ 	}
+ 
+ 	desc.type = CORESIGHT_DEV_TYPE_HELPER;
++	desc.ops = &sun_helper_ops;
+ 	desc.pdata = pdev->dev.platform_data;
+ 	desc.dev = &pdev->dev;
+ 	if (drvdata->timestamp_support || drvdata->msr_support)
+@@ -1207,7 +1210,8 @@
+ 
+ 	/* Store the driver data pointer for use in exported functions */
+ 	spin_lock_init(&drvdata->spin_lock);
+-	drvdata->csr.name = desc.name;
++	if (of_property_read_string(dev->of_node, DEV_NAME_PROP, &drvdata->csr.name))
++		drvdata->csr.name = desc.name;
+ 
+ 	spin_lock(&csr_spinlock);
+ 	list_add_tail(&drvdata->csr.link, &csr_list);
+--- a/coresight-cti-core.c
++++ b/coresight-cti-core.c
+@@ -932,7 +932,7 @@
+ 	cti_desc.groups = drvdata->ctidev.con_groups;
+ 	cti_desc.dev = dev;
+ 
+-	coresight_clear_self_claim_tag(&cti_desc.access);
++	/* SM8750: avoid claim register writes during probe (XPU). */
+ 	drvdata->csdev = coresight_register(&cti_desc);
+ 	if (IS_ERR(drvdata->csdev)) {
+ 		ret = PTR_ERR(drvdata->csdev);
+--- a/coresight-dummy.c
++++ b/coresight-dummy.c
+@@ -11,9 +11,12 @@
+ #include <linux/pm_runtime.h>
+ 
+ #include "coresight-priv.h"
++#include "coresight-common.h"
++#include "coresight-qmi.h"
+ #include "coresight-trace-id.h"
+ 
+ struct dummy_drvdata {
++	struct coresight_device *sink;
+ 	struct device			*dev;
+ 	struct coresight_device		*csdev;
+ 	u8				traceid;
+@@ -22,13 +25,46 @@
+ DEFINE_CORESIGHT_DEVLIST(source_devs, "dummy_source");
+ DEFINE_CORESIGHT_DEVLIST(sink_devs, "dummy_sink");
+ 
++/* Firmware-owned sources with no static ID need the Linux-allocated
++ * ID before a remote subsystem can emit packets on the shared trace bus. */
++static int sun_dummy_assign(struct coresight_device *csdev, u8 id)
++{
++	struct device_node *np = csdev->dev.parent->of_node;
++	struct coresight_atid_assign_req_msg_v01 req = {};
++	const char *name;
++	int i;
++
++	if (of_property_present(np, "atid") ||
++	    of_property_present(np, "arm,static-trace-id") ||
++	    of_property_read_string(np, "trace-name", &name))
++		return 0;
++	strscpy(req.name, name, sizeof(req.name));
++	req.num_atids = 1;
++	req.atids[0] = id;
++	for (i = 0; i < csdev->pdata->nr_outconns; i++) {
++		struct coresight_device *dest = csdev->pdata->out_conns[i]->dest_dev;
++
++		if (dest && coresight_is_qmi_device(dest))
++			return coresight_qmi_assign_atid(dest, &req);
++	}
++	return -ENODEV;
++}
++
+ static int dummy_source_enable(struct coresight_device *csdev,
+ 			       struct perf_event *event, enum cs_mode mode,
+ 			       __maybe_unused struct coresight_path *path)
+ {
++	struct dummy_drvdata *drvdata = dev_get_drvdata(csdev->dev.parent);
++
+ 	if (!coresight_take_mode(csdev, mode))
+ 		return -EBUSY;
+ 
++	drvdata->sink = coresight_get_sink(path);
++	if (sun_dummy_assign(csdev, drvdata->traceid) ||
++	    sun_etr_atid(drvdata->sink, drvdata->traceid, true)) {
++		coresight_set_mode(csdev, CS_MODE_DISABLED);
++		return -EIO;
++	}
+ 	dev_dbg(csdev->dev.parent, "Dummy source enabled\n");
+ 
+ 	return 0;
+@@ -37,6 +73,9 @@
+ static void dummy_source_disable(struct coresight_device *csdev,
+ 				 struct perf_event *event)
+ {
++	struct dummy_drvdata *drvdata = dev_get_drvdata(csdev->dev.parent);
++
++	sun_etr_atid(drvdata->sink, drvdata->traceid, false);
+ 	coresight_set_mode(csdev, CS_MODE_DISABLED);
+ 	dev_dbg(csdev->dev.parent, "Dummy source disabled\n");
+ }
+@@ -137,6 +176,8 @@
+ 		desc.groups = coresight_dummy_groups;
+ 
+ 		ret = coresight_get_static_trace_id(dev, &trace_id);
++		if (ret)
++			ret = of_property_read_u32(node, "atid", &trace_id);
+ 		if (!ret) {
+ 			/* Get the static id if id is set in device tree. */
+ 			ret = coresight_trace_id_get_static_system_id(trace_id);
+--- a/coresight-qmi.c
++++ b/coresight-qmi.c
+@@ -18,6 +18,7 @@
+ #include <linux/coresight.h>
+ #include "coresight-qmi.h"
+ #include "coresight-priv.h"
++#include "sun-helper.h"
+ 
+ DEFINE_CORESIGHT_DEVLIST(qmi_devs, "qmi");
+ 
+@@ -112,9 +113,10 @@
+ 	}
+ 
+ 	/* Check the response */
+-	if (resp.resp.result != QMI_RESULT_SUCCESS_V01)
+-		dev_err(drvdata->dev, "QMI request failed 0x%x\n",
+-				resp.resp.error);
++	if (resp.resp.result != QMI_RESULT_SUCCESS_V01) {
++		ret = -EREMOTEIO;
++		goto err;
++	}
+ 
+ 	mutex_unlock(&drvdata->mutex);
+ 
+@@ -248,6 +250,7 @@
+ 	if (resp.resp.result != QMI_RESULT_SUCCESS_V01) {
+ 		dev_err(drvdata->dev, "QMI request failed 0x%x\n",
+ 				resp.resp.error);
++		ret = -EREMOTEIO;
+ 		goto err;
+ 	}
+ 
+@@ -314,9 +317,10 @@
+ 	}
+ 
+ 	/* Check the response */
+-	if (resp.resp.result != QMI_RESULT_SUCCESS_V01)
+-		dev_err(drvdata->dev, "QMI request failed 0x%x\n",
+-				resp.resp.error);
++	if (resp.resp.result != QMI_RESULT_SUCCESS_V01) {
++		ret = -EREMOTEIO;
++		goto err;
++	}
+ 
+ 	mutex_unlock(&drvdata->mutex);
+ 
+@@ -328,16 +332,6 @@
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(coresight_qmi_assign_atid);
+-
+-static const struct coresight_ops_helper qmi_helper_ops = {
+-	.enable = NULL,
+-	.disable = NULL,
+-};
+-
+-static const struct coresight_ops qmi_ops = {
+-	.helper_ops = &qmi_helper_ops,
+-};
+-
+ 
+ static int coresight_qmi_probe(struct platform_device *pdev)
+ {
+@@ -377,15 +371,17 @@
+ 		return ret;
+ 	}
+ 
+-	qmi_add_lookup(&drvdata->handle,
++	ret = qmi_add_lookup(&drvdata->handle,
+ 			CORESIGHT_QMI_SVC_ID,
+ 			CORESIGHT_QMI_VERSION,
+ 			drvdata->inst_id);
++	if (ret < 0)
++		goto err;
+ 
+ 	desc.type = CORESIGHT_DEV_TYPE_HELPER;
+ 	desc.pdata = pdev->dev.platform_data;
+ 	desc.dev = &pdev->dev;
+-	desc.ops = &qmi_ops;
++	desc.ops = &sun_helper_ops;
+ 	drvdata->csdev = coresight_register(&desc);
+ 	if (IS_ERR(drvdata->csdev)) {
+ 		ret = PTR_ERR(drvdata->csdev);
+@@ -418,6 +414,7 @@
+ 	.driver         = {
+ 		.name   = "coresight-qmi",
+ 		.of_match_table = coresight_qmi_match,
++		.suppress_bind_attrs = true,
+ 	},
+ };
+ 
+--- a/coresight-qmi.h
++++ b/coresight-qmi.h
+@@ -7,6 +7,7 @@
+ #define _CORESIGHT_QMI_H
+ 
+ #include <linux/soc/qcom/qmi.h>
++#include <linux/of.h>
+ 
+ #define CORESIGHT_QMI_SVC_ID			(0x33)
+ #define CORESIGHT_QMI_VERSION			(1)
+@@ -305,7 +306,8 @@
+ 		return false;
+ 	if (csdev->type != CORESIGHT_DEV_TYPE_HELPER)
+ 		return false;
+-	return true;
++	return of_device_is_compatible(csdev->dev.parent->of_node,
++				       "qcom,coresight-qmi");
+ }
+ 
+ #if IS_ENABLED(CONFIG_CORESIGHT_QMI)
+--- a/coresight-remote-etm.c
++++ b/coresight-remote-etm.c
+@@ -18,6 +18,7 @@
+ #include <linux/coresight.h>
+ #include <linux/suspend.h>
+ 
++#include "coresight-priv.h"
+ #include "coresight-qmi.h"
+ #include "coresight-trace-id.h"
+ #include "coresight-common.h"
+@@ -33,11 +34,10 @@
+ struct remote_etm_drvdata {
+ 	struct device			*dev;
+ 	struct coresight_device		*csdev;
+-	struct mutex			mutex;
+-	bool				enable;
+ 	u8				*traceids;
+ 	u32				num_trcid;
+ 	bool				static_atid;
++	struct coresight_device *sink;
+ };
+ 
+ /*
+@@ -69,28 +69,17 @@
+ static int qmi_assign_remote_etm_atid(struct remote_etm_drvdata *drvdata)
+ {
+ 	struct coresight_device *qmi = remote_etm_get_qmi_device(drvdata);
+-	struct  coresight_atid_assign_req_msg_v01 *atid_data;
+-	const char *trace_name = dev_name(drvdata->dev);
+-	int i, ret;
+-
+-	ret = of_property_read_string(drvdata->dev->of_node,
+-			"trace-name", &trace_name);
+-	if (ret)
++	struct coresight_atid_assign_req_msg_v01 req = {};
++	const char *name;
++
++	if (!qmi)
++		return -ENODEV;
++	if (of_property_read_string(drvdata->dev->of_node, "trace-name", &name))
+ 		return -EINVAL;
+-
+-	atid_data = kzalloc(sizeof(*atid_data), GFP_KERNEL);
+-	if (!atid_data)
+-		return -ENOMEM;
+-
+-	strscpy(atid_data->name, trace_name, CORESIGHT_QMI_TRACE_NAME_MAX_LEN);
+-
+-	for (i = 0; i < drvdata->num_trcid; i++)
+-		atid_data->atids[i] = drvdata->traceids[i];
+-	atid_data->num_atids = drvdata->num_trcid;
+-
+-	if (qmi)
+-		return coresight_qmi_assign_atid(qmi, atid_data);
+-	return 0;
++	strscpy(req.name, name, sizeof(req.name));
++	memcpy(req.atids, drvdata->traceids, drvdata->num_trcid);
++	req.num_atids = drvdata->num_trcid;
++	return coresight_qmi_assign_atid(qmi, &req);
+ }
+ 
+ static int qmi_enable_remote_etm(struct remote_etm_drvdata *drvdata)
+@@ -99,7 +88,7 @@
+ 
+ 	if (qmi)
+ 		return coresight_qmi_remote_etm_enable(qmi);
+-	return 0;
++	return -ENODEV;
+ }
+ 
+ static int qmi_disable_remote_etm(struct remote_etm_drvdata *drvdata)
+@@ -111,94 +100,82 @@
+ 	return 0;
+ }
+ 
++static int remote_etm_trace_id(struct coresight_device *csdev,
++			       enum cs_mode mode, struct coresight_device *sink)
++{
++	struct remote_etm_drvdata *d = dev_get_drvdata(csdev->dev.parent);
++
++	/* ACK paths have a primary ID. QMI and CSR need the entire set. */
++	return d->traceids[0];
++}
++
++static void remote_release_ids(struct remote_etm_drvdata *d, int count)
++{
++	while (count)
++		coresight_trace_id_put_system_id(d->traceids[--count]);
++}
++
+ static int remote_etm_enable(struct coresight_device *csdev,
+-			     struct perf_event *event, enum cs_mode mode)
+-{
+-	struct remote_etm_drvdata *drvdata =
+-		dev_get_drvdata(csdev->dev.parent);
+-	int i, ret;
+-
+-	mutex_lock(&drvdata->mutex);
+-
+-	if (!coresight_take_mode(csdev, mode)) {
+-		 /* Someone is already using the tracer */
+-		ret = -EBUSY;
+-		goto unlock_mutex;
+-	}
+-	if (!drvdata->static_atid) {
+-		ret = qmi_assign_remote_etm_atid(drvdata);
+-		if (ret) {
+-			dev_err(drvdata->dev, "Assign remote etm atid fail\n");
+-			goto unlock_mutex;
++			     struct perf_event *event, enum cs_mode mode,
++			     struct coresight_path *path)
++{
++	struct remote_etm_drvdata *d = dev_get_drvdata(csdev->dev.parent);
++	int ret, i = 0;
++
++	if (mode != CS_MODE_SYSFS || !path)
++		return -EINVAL;
++	if (!coresight_take_mode(csdev, mode))
++		return -EBUSY;
++
++	/* Some remote processors share a fixed ID. Reserve only while active. */
++	if (d->static_atid) {
++		for (; i < d->num_trcid; i++) {
++			ret = coresight_trace_id_get_static_system_id(d->traceids[i]);
++			if (ret < 0)
++				goto release;
+ 		}
+ 	} else {
+-		for (i = 0; i < drvdata->num_trcid; i++) {
+-			ret = coresight_trace_id_reserve_id(drvdata->traceids[i]);
+-			if (ret) {
+-				dev_err(drvdata->dev, "reserve atid: %d fail\n",
+-						drvdata->traceids[i]);
+-				break;
+-			}
+-		}
+-		if (i < drvdata->num_trcid) {
+-			for (; i > 0; i--)
+-				coresight_trace_id_free_reserved_id(drvdata->traceids[i - 1]);
+-			goto unlock_mutex;
+-		}
+-	}
+-
+-	for (i = 0; i < drvdata->num_trcid; i++)
+-		coresight_csr_set_etr_atid(csdev, drvdata->traceids[i], true, NULL);
+-
+-	ret = qmi_enable_remote_etm(drvdata);
+-	if (ret) {
+-		dev_err(drvdata->dev, "Enable remote etm fail\n");
+-		goto error;
+-	}
+-
+-	dev_info(drvdata->dev, "Enable remote etm success\n");
+-	mutex_unlock(&drvdata->mutex);
+-	return 0;
+-
+-error:
+-	for (i = 0; i < drvdata->num_trcid; i++) {
+-		coresight_csr_set_etr_atid(csdev, drvdata->traceids[i], false, NULL);
+-		if (drvdata->static_atid)
+-			coresight_trace_id_free_reserved_id(drvdata->traceids[i]);
+-	}
+-
+-unlock_mutex:
++		ret = qmi_assign_remote_etm_atid(d);
++		if (ret)
++			goto release;
++	}
++
++	d->sink = coresight_get_sink(path);
++	for (i = 0; i < d->num_trcid; i++) {
++		ret = sun_etr_atid(d->sink, d->traceids[i], true);
++		if (ret)
++			goto clear;
++	}
++	ret = qmi_enable_remote_etm(d);
++	if (!ret)
++		return 0;
++clear:
++	while (i)
++		sun_etr_atid(d->sink, d->traceids[--i], false);
++	d->sink = NULL;
++	i = d->num_trcid;
++release:
++	if (d->static_atid)
++		remote_release_ids(d, i);
+ 	coresight_set_mode(csdev, CS_MODE_DISABLED);
+-	mutex_unlock(&drvdata->mutex);
+ 	return ret;
+ }
+ 
+-static void remote_etm_disable(struct coresight_device *csdev,
+-			       struct perf_event *event)
+-{
+-	struct remote_etm_drvdata *drvdata =
+-		 dev_get_drvdata(csdev->dev.parent);
++static void remote_etm_disable(struct coresight_device *csdev, struct perf_event *event)
++{
++	struct remote_etm_drvdata *d = dev_get_drvdata(csdev->dev.parent);
+ 	int i;
+ 
+-	mutex_lock(&drvdata->mutex);
+-
+-	if (coresight_get_mode(csdev) == CS_MODE_SYSFS) {
+-		qmi_disable_remote_etm(drvdata);
+-
+-		for (i = 0; i < drvdata->num_trcid; i++)
+-			coresight_csr_set_etr_atid(csdev, drvdata->traceids[i], false, NULL);
+-
+-		for (i = 0; i < drvdata->num_trcid; i++) {
+-			if (drvdata->static_atid)
+-				coresight_trace_id_free_reserved_id(drvdata->traceids[i]);
+-			else
+-				coresight_trace_id_put_system_id(drvdata->traceids[i]);
+-		}
+-		coresight_set_mode(csdev, CS_MODE_DISABLED);
+-	}
+-	mutex_unlock(&drvdata->mutex);
+-}
+-
++	if (coresight_get_mode(csdev) != CS_MODE_SYSFS)
++		return;
++	qmi_disable_remote_etm(d);
++	for (i = 0; i < d->num_trcid; i++)
++		sun_etr_atid(d->sink, d->traceids[i], false);
++	d->sink = NULL;
++	if (d->static_atid)
++		remote_release_ids(d, d->num_trcid);
++	coresight_set_mode(csdev, CS_MODE_DISABLED);
++}
+ 
+ static const struct coresight_ops_source remote_etm_source_ops = {
+ 	.enable		= remote_etm_enable,
+@@ -206,6 +183,7 @@
+ };
+ 
+ static const struct coresight_ops remote_cs_ops = {
++	.trace_id	= remote_etm_trace_id,
+ 	.source_ops	= &remote_etm_source_ops,
+ };
+ 
+@@ -240,46 +218,38 @@
+ {
+ 	int ret, i, trace_id;
+ 	struct device *dev = drvdata->dev;
+-	u32 *atid;
++	u32 atid;
+ 
+ 	ret = of_property_count_u32_elems(dev->of_node, "atid");
+ 	if (ret < 0) {
+-		ret = of_property_read_u32(dev->of_node, "qcom,atid-num",
+-				&drvdata->num_trcid);
+-		if (ret)
++		if (of_property_read_u32(dev->of_node, "qcom,atid-num", &drvdata->num_trcid))
+ 			return -EINVAL;
+ 	} else {
+ 		drvdata->num_trcid = ret;
+ 		drvdata->static_atid = true;
+ 	}
+-
+-	atid = devm_kcalloc(dev, drvdata->num_trcid, sizeof(*atid), GFP_KERNEL);
+-	if (!atid)
+-		return -ENOMEM;
+-
+-	if (drvdata->static_atid) {
+-		ret = of_property_read_u32_array(dev->of_node, "atid",
+-			atid, drvdata->num_trcid);
+-		if (ret)
+-			return ret;
+-	} else {
+-		for (i = 0; i < drvdata->num_trcid; i++) {
+-			trace_id = coresight_trace_id_get_system_id();
+-			if (trace_id < 0)
+-				return trace_id;
+-
+-			atid[i] = trace_id;
+-		}
+-	}
+-
+-	drvdata->traceids = devm_kcalloc(dev, drvdata->num_trcid,
+-					sizeof(u8), GFP_KERNEL);
++	if (!drvdata->num_trcid || drvdata->num_trcid >
++	    sizeof_field(struct coresight_atid_assign_req_msg_v01, atids))
++		return -EINVAL;
++
++	drvdata->traceids = devm_kcalloc(dev, drvdata->num_trcid, sizeof(u8), GFP_KERNEL);
+ 	if (!drvdata->traceids)
+ 		return -ENOMEM;
+-
+-	for (i = 0; i < drvdata->num_trcid; i++)
+-		drvdata->traceids[i] = (u8)atid[i];
+-
++	for (i = 0; i < drvdata->num_trcid; i++) {
++		if (drvdata->static_atid) {
++			if (of_property_read_u32_index(dev->of_node, "atid", i, &atid) ||
++			    !IS_VALID_CS_TRACE_ID(atid))
++				return -EINVAL;
++			drvdata->traceids[i] = atid;
++		} else {
++			trace_id = coresight_trace_id_get_system_id();
++			if (trace_id < 0) {
++				remote_release_ids(drvdata, i);
++				return trace_id;
++			}
++			drvdata->traceids[i] = trace_id;
++		}
++	}
+ 	return 0;
+ }
+ 
+@@ -306,24 +276,20 @@
+ 	drvdata->dev = &pdev->dev;
+ 	platform_set_drvdata(pdev, drvdata);
+ 
+-	mutex_init(&drvdata->mutex);
+-
+ 	desc.type = CORESIGHT_DEV_TYPE_SOURCE;
+ 	desc.subtype.source_subtype = CORESIGHT_DEV_SUBTYPE_SOURCE_SOFTWARE;
+ 	desc.ops = &remote_cs_ops;
+ 	desc.pdata = pdev->dev.platform_data;
+ 	desc.dev = &pdev->dev;
+ 	desc.groups = remote_etm_attr_grps;
++	ret = remote_etm_get_traceid(drvdata);
++	if (ret)
++		return ret;
+ 	drvdata->csdev = coresight_register(&desc);
+ 	if (IS_ERR(drvdata->csdev)) {
+-		ret = PTR_ERR(drvdata->csdev);
+-		goto err;
+-	}
+-
+-	ret = remote_etm_get_traceid(drvdata);
+-	if (ret) {
+-		coresight_unregister(drvdata->csdev);
+-		return ret;
++		if (!drvdata->static_atid)
++			remote_release_ids(drvdata, drvdata->num_trcid);
++		return PTR_ERR(drvdata->csdev);
+ 	}
+ 
+ 	dev_info(dev, "Remote ETM initialized\n");
+@@ -332,21 +298,15 @@
+ 		coresight_enable_sysfs(drvdata->csdev);
+ 
+ 	return 0;
+-
+-err:
+-	return ret;
+ }
+ 
+ static void remote_etm_remove(struct platform_device *pdev)
+ {
+ 	struct remote_etm_drvdata *drvdata = platform_get_drvdata(pdev);
+-	int i;
+-
++
++	coresight_unregister(drvdata->csdev);
+ 	if (!drvdata->static_atid)
+-		for (i = 0; i < drvdata->num_trcid; i++)
+-			coresight_trace_id_put_system_id(drvdata->traceids[i]);
+-
+-	coresight_unregister(drvdata->csdev);
++		remote_release_ids(drvdata, drvdata->num_trcid);
+ }
+ 
+ static const struct of_device_id remote_etm_match[] = {
+--- a/coresight-stm.c
++++ b/coresight-stm.c
+@@ -32,6 +32,7 @@
+ #include <linux/platform_device.h>
+ 
+ #include "coresight-priv.h"
++#include "coresight-common.h"
+ #include "coresight-trace-id.h"
+ 
+ #define STMDMASTARTR			0xc04
+@@ -131,6 +132,7 @@
+  * @stmhebsr:		settings for register STMHEBSR.
+  */
+ struct stm_drvdata {
++	struct coresight_device *sink;
+ 	void __iomem		*base;
+ 	struct clk		*atclk;
+ 	struct clk		*pclk;
+@@ -207,6 +209,11 @@
+ 		return -EBUSY;
+ 	}
+ 
++	drvdata->sink = coresight_get_sink(path);
++	if (sun_etr_atid(drvdata->sink, drvdata->traceid, true)) {
++		coresight_set_mode(csdev, CS_MODE_DISABLED);
++		return -EIO;
++	}
+ 	pm_runtime_get_sync(csdev->dev.parent);
+ 
+ 	spin_lock(&drvdata->spinlock);
+@@ -274,6 +281,7 @@
+ 		/* Wait until the engine has completely stopped */
+ 		coresight_timeout(csa, STMTCSR, STMTCSR_BUSY_BIT, 0);
+ 
++		sun_etr_atid(drvdata->sink, drvdata->traceid, false);
+ 		pm_runtime_put(csdev->dev.parent);
+ 
+ 		coresight_set_mode(csdev, CS_MODE_DISABLED);
+--- a/coresight-tgu.c
++++ b/coresight-tgu.c
+@@ -18,6 +18,7 @@
+ #include <linux/coresight.h>
+ 
+ #include "coresight-priv.h"
++#include "sun-helper.h"
+ 
+ #define tgu_writel(drvdata, val, off)	__raw_writel((val), drvdata->base + off)
+ #define tgu_readl(drvdata, off)		__raw_readl(drvdata->base + off)
+@@ -478,6 +479,7 @@
+ 	drvdata->enable = false;
+ 
+ 	desc.type = CORESIGHT_DEV_TYPE_HELPER;
++	desc.ops = &sun_helper_ops;
+ 	desc.pdata = adev->dev.platform_data;
+ 	desc.dev = &adev->dev;
+ 	desc.groups = tgu_attr_grps;
+--- a/coresight-tmc-core.c
++++ b/coresight-tmc-core.c
+@@ -869,7 +869,7 @@
+ 	dev->platform_data = pdata;
+ 	desc.pdata = pdata;
+ 
+-	coresight_clear_self_claim_tag(&desc.access);
++	/* SM8750: avoid claim register writes during probe (XPU). */
+ 	drvdata->csdev = coresight_register(&desc);
+ 	if (IS_ERR(drvdata->csdev)) {
+ 		ret = PTR_ERR(drvdata->csdev);
+--- a/coresight-tmc-etr.c
++++ b/coresight-tmc-etr.c
+@@ -1234,6 +1234,28 @@
+ 	drvdata->etr_buf = NULL;
+ }
+ 
++/* Use the same lock as perf, sysfs and the TMC character device.
++ * Never cast another sink's driver data to the Qualcomm 6.12 layout. */
++int sun_etr_reserve(struct coresight_device *csdev, bool reserve)
++{
++	struct tmc_drvdata *d;
++	unsigned long flags;
++	int ret = 0;
++
++	if (csdev->ops != &tmc_etr_cs_ops)
++		return -ENODEV;
++	d = dev_get_drvdata(csdev->dev.parent);
++	raw_spin_lock_irqsave(&d->spinlock, flags);
++	if (reserve && (d->secure_owner || d->reading ||
++			coresight_get_mode(csdev) != CS_MODE_DISABLED))
++		ret = -EBUSY;
++	else
++		d->secure_owner = reserve;
++	raw_spin_unlock_irqrestore(&d->spinlock, flags);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(sun_etr_reserve);
++
+ static struct etr_buf *tmc_etr_get_sysfs_buffer(struct coresight_device *csdev)
+ {
+ 	int ret = 0;
+@@ -1270,7 +1292,7 @@
+ 		raw_spin_lock_irqsave(&drvdata->spinlock, flags);
+ 	}
+ 
+-	if (drvdata->reading || coresight_get_mode(csdev) == CS_MODE_PERF) {
++	if (drvdata->secure_owner || drvdata->reading || coresight_get_mode(csdev) == CS_MODE_PERF) {
+ 		ret = -EBUSY;
+ 		goto out;
+ 	}
+@@ -1310,7 +1332,7 @@
+ 	 * Since the sysfs buffer allocation and the hardware enablement is not
+ 	 * in the same critical region, it's possible to race with the perf.
+ 	 */
+-	if (coresight_get_mode(csdev) == CS_MODE_PERF) {
++	if (drvdata->secure_owner || coresight_get_mode(csdev) == CS_MODE_PERF) {
+ 		drvdata->sysfs_buf = NULL;
+ 		raw_spin_unlock_irqrestore(&drvdata->spinlock, flags);
+ 
+@@ -1757,7 +1779,7 @@
+ 
+ 	raw_spin_lock_irqsave(&drvdata->spinlock, flags);
+ 	 /* Don't use this sink if it is already claimed by sysFS */
+-	if (coresight_get_mode(csdev) == CS_MODE_SYSFS) {
++	if (drvdata->secure_owner || coresight_get_mode(csdev) == CS_MODE_SYSFS) {
+ 		rc = -EBUSY;
+ 		goto unlock_out;
+ 	}
+@@ -1940,7 +1962,7 @@
+ 		return -EINVAL;
+ 
+ 	raw_spin_lock_irqsave(&drvdata->spinlock, flags);
+-	if (drvdata->reading) {
++	if (drvdata->secure_owner || drvdata->reading) {
+ 		ret = -EBUSY;
+ 		goto out;
+ 	}
+--- a/coresight-tmc-sec.c
++++ b/coresight-tmc-sec.c
+@@ -38,7 +38,8 @@
+  */
+ 
+ struct secure_etr_buf {
+-	void __iomem	*base;
++	void		*base;
++	dma_addr_t	dma;
+ 	phys_addr_t	paddr;
+ 	size_t	size;
+ };
+@@ -66,7 +67,9 @@
+ 	struct cdev	sram_dev;
+ 	struct class	*sram_class;
+ 	const char	*real_name;
+-	struct tmc_drvdata	*real_sink;
++	struct coresight_device *real_sink;
++	bool			remote_mem;
++	bool			remote_etr;
+ 	uint32_t	etm_inst_id;
+ 
+ 	struct mutex	mem_lock;
+@@ -110,42 +113,17 @@
+ 	return NULL;
+ }
+ 
+-static int secure_etr_assign_to_mpss(struct secure_etr_drvdata *drvdata)
+-{
+-	struct coresight_device *qmi = secure_etr_get_qmi_device(drvdata);
+-	struct coresight_etr_assign_req_msg_v01 *etr_data;
+-
+-	etr_data = kzalloc(sizeof(*etr_data), GFP_KERNEL);
+-	if (!etr_data)
+-		return -ENOMEM;
+-
+-	etr_data->subsys_id = MPSS;
+-	etr_data->etr_id = ETR1;
+-	etr_data->buffer_base = drvdata->etr_buf->paddr;
+-	etr_data->buffer_size = drvdata->etr_buf->size;
+-
+-	if (qmi)
+-		return coresight_qmi_etr_assign(qmi, etr_data);
+-	return 0;
+-}
+-
+-static int secure_etr_assign_to_apss(struct secure_etr_drvdata *drvdata)
+-{
+-	struct coresight_device *qmi = secure_etr_get_qmi_device(drvdata);
+-	struct coresight_etr_assign_req_msg_v01 *etr_data;
+-
+-	etr_data = kzalloc(sizeof(*etr_data), GFP_KERNEL);
+-	if (!etr_data)
+-		return -ENOMEM;
+-
+-	etr_data->subsys_id = APSS;
+-	etr_data->etr_id = ETR1;
+-	etr_data->buffer_base = drvdata->etr_buf->paddr;
+-	etr_data->buffer_size = drvdata->etr_buf->size;
+-
+-	if (qmi)
+-		return coresight_qmi_etr_assign(qmi, etr_data);
+-	return 0;
++static int sun_etr_assign(struct secure_etr_drvdata *d, u32 owner)
++{
++	struct coresight_device *qmi = secure_etr_get_qmi_device(d);
++	struct coresight_etr_assign_req_msg_v01 req = {
++		.subsys_id = owner,
++		.etr_id = ETR1,
++		.buffer_base = d->etr_buf->paddr,
++		.buffer_size = d->etr_buf->size,
++	};
++
++	return qmi ? coresight_qmi_etr_assign(qmi, &req) : -ENODEV;
+ }
+ 
+ static int secure_etr_reenable_remote_source(struct secure_etr_drvdata *drvdata)
+@@ -157,38 +135,15 @@
+ 	return 0;
+ }
+ 
+-static int coresight_sink_by_id(struct device *dev, const void *data)
++/* ACK names ETRs by enumeration order, sun.dtsi references DT names. */
++static int sun_etr_match(struct device *dev, const void *data)
+ {
+ 	struct coresight_device *csdev = to_coresight_device(dev);
+-	unsigned long hash;
+-
+-	if (csdev->type == CORESIGHT_DEV_TYPE_SINK ||
+-	     csdev->type == CORESIGHT_DEV_TYPE_LINKSINK) {
+-
+-		if (!csdev->ea)
+-			return 0;
+-		/*
+-		 * See function etm_perf_add_symlink_sink() to know where
+-		 * this comes from.
+-		 */
+-		hash = (unsigned long)csdev->ea->var;
+-
+-		if ((u32)hash == *(u32 *)data)
+-			return 1;
+-	}
+-
+-	return 0;
+-}
+-
+-static struct tmc_drvdata *coresight_get_real_dev(
+-			struct secure_etr_drvdata *drvdata, u32 id)
+-{
+-	struct device *dev = NULL;
+-
+-	dev = bus_find_device(drvdata->csdev->dev.bus, NULL, &id,
+-			      coresight_sink_by_id);
+-
+-	return dev ? dev_get_drvdata(dev->parent) : NULL;
++	const char *name;
++
++	return csdev->type == CORESIGHT_DEV_TYPE_SINK &&
++		!of_property_read_string(dev->parent->of_node, "coresight-name", &name) &&
++		!strcmp(name, data);
+ }
+ 
+ static ssize_t buffer_size_show(struct device *dev,
+@@ -253,44 +208,80 @@
+ 	return ret;
+ }
+ 
+-static int secure_etr_allocate_mem(struct secure_etr_drvdata *drvdata)
+-{
+-	dma_addr_t dma_handle;
+-	phys_addr_t phys_addr;
+-	void *mem_vaddr;
+-	struct sg_table mem_dump_sgt;
+-	struct secure_etr_buf *etr_buf;
+-
+-	mem_vaddr = dmam_alloc_coherent(drvdata->dev, drvdata->mem_size,
+-						&dma_handle, GFP_KERNEL);
+-	if (!mem_vaddr)
++static int secure_etr_allocate_mem(struct secure_etr_drvdata *d)
++{
++	struct secure_etr_buf *b = d->etr_buf;
++	struct sg_table sgt;
++	int ret;
++
++	b->size = d->mem_size;
++	b->base = dma_alloc_coherent(d->dev, b->size, &b->dma, GFP_KERNEL);
++	if (!b->base)
+ 		return -ENOMEM;
+-
+-	dma_get_sgtable(drvdata->dev, &mem_dump_sgt, mem_vaddr,
+-						dma_handle, drvdata->mem_size);
+-	phys_addr = page_to_phys(sg_page(mem_dump_sgt.sgl));
+-	sg_free_table(&mem_dump_sgt);
+-
+-	memset(mem_vaddr, 0x0, drvdata->mem_size);
+-
+-	etr_buf = devm_kzalloc(drvdata->dev, sizeof(*etr_buf), GFP_KERNEL);
+-	if (!etr_buf)
+-		return -ENOMEM;
+-
+-	etr_buf->base = mem_vaddr;
+-	etr_buf->size = drvdata->mem_size;
+-	etr_buf->paddr = phys_addr;
+-	drvdata->etr_buf = etr_buf;
+-
++	ret = dma_get_sgtable(d->dev, &sgt, b->base, b->dma, b->size);
++	if (!ret) {
++		if (sgt.orig_nents != 1 || sgt.sgl->length < b->size)
++			ret = -EINVAL;
++		else
++			b->paddr = sg_phys(sgt.sgl);
++		sg_free_table(&sgt);
++	}
++	if (ret) {
++		dma_free_coherent(d->dev, b->size, b->base, b->dma);
++		b->base = NULL;
++	}
++	return ret;
++}
++
++/* Never read or free pages until both handoffs have been acknowledged. */
++static int sun_etr_reclaim(struct secure_etr_drvdata *d)
++{
++	int ret;
++
++	if (d->remote_etr) {
++		ret = sun_etr_assign(d, APSS);
++		if (ret)
++			return ret;
++		d->remote_etr = false;
++	}
++	if (d->remote_mem) {
++		ret = secure_etr_unmap_mem_permission(d->etr_buf);
++		if (ret)
++			return ret;
++		d->remote_mem = false;
++	}
+ 	return 0;
+ }
+ 
+-static void secure_etr_free_mem(struct secure_etr_drvdata *drvdata)
+-{
+-	struct secure_etr_buf *etr_buf = drvdata->etr_buf;
+-
+-	dmam_free_coherent(drvdata->dev, etr_buf->size, etr_buf->base,
+-					etr_buf->paddr);
++static int sun_etr_start(struct secure_etr_drvdata *d)
++{
++	int ret = secure_etr_map_mem_permission(d->etr_buf);
++
++	if (ret)
++		return ret;
++	d->remote_mem = true;
++	/* A timeout does not prove the remote side rejected the request. */
++	d->remote_etr = true;
++	return sun_etr_assign(d, MPSS);
++}
++
++static int sun_etr_stop(struct secure_etr_drvdata *d)
++{
++	struct secure_etr_buf *b = d->etr_buf;
++	int ret = sun_etr_reclaim(d);
++
++	if (ret) {
++		dev_err(d->dev, "ETR reclaim failed (%d), keeping buffer reserved\n", ret);
++		return ret;
++	}
++	dma_free_coherent(d->dev, b->size, b->base, b->dma);
++	b->base = NULL;
++	clk_disable_unprepare(d->clk);
++	sun_etr_reserve(d->real_sink, false);
++	put_device(&d->real_sink->dev);
++	d->real_sink = NULL;
++	coresight_set_mode(d->csdev, CS_MODE_DISABLED);
++	return 0;
+ }
+ 
+ static int secure_etr_open(struct inode *inode, struct file *file)
+@@ -304,7 +295,7 @@
+ 		goto out;
+ 	}
+ 
+-	if (coresight_get_mode(drvdata->csdev) != CS_MODE_SYSFS) {
++	if (!drvdata->csdev->refcnt || coresight_get_mode(drvdata->csdev) != CS_MODE_SYSFS) {
+ 		ret = -EINVAL;
+ 		goto out;
+ 	}
+@@ -312,11 +303,10 @@
+ 	 * reclaim ownership of ETR.
+ 	 * assign the reserved memory region to apss.
+ 	 */
+-	ret = secure_etr_assign_to_apss(drvdata);
++	ret = sun_etr_reclaim(drvdata);
+ 	if (ret)
+ 		goto out;
+ 
+-	secure_etr_unmap_mem_permission(drvdata->etr_buf);
+ 	drvdata->reading = true;
+ 	file->private_data = drvdata;
+ out:
+@@ -334,9 +324,11 @@
+ 
+ 	mutex_lock(&drvdata->mem_lock);
+ 
+-	if ((*ppos + len) > etr_buf->size || (*ppos + len) < len)
+-		len = etr_buf->size - *ppos;
+-	if (len <= 0) {
++	if (*ppos < 0 || *ppos >= etr_buf->size)
++		len = 0;
++	else
++		len = min_t(size_t, len, etr_buf->size - *ppos);
++	if (!len) {
+ 		mutex_unlock(&drvdata->mem_lock);
+ 		return len;
+ 	}
+@@ -357,27 +349,19 @@
+ }
+ static int secure_etr_release(struct inode *inode, struct file *file)
+ {
+-	int ret = 0;
+-	struct secure_etr_drvdata *drvdata = file->private_data;
+-
+-	mutex_lock(&drvdata->mem_lock);
+-
+-	/*
+-	 * assign the reserved memory region to mpss.
+-	 * assign ownership of ETR to mpss.
+-	 * re-enable secure remote etm.
+-	 */
+-	secure_etr_map_mem_permission(drvdata->etr_buf);
+-	ret = secure_etr_assign_to_mpss(drvdata);
+-	if (ret)
+-		goto out;
+-	ret = secure_etr_reenable_remote_source(drvdata);
+-	if (ret)
+-		goto out;
+-	drvdata->reading = false;
+-
+-out:
+-	mutex_unlock(&drvdata->mem_lock);
++	struct secure_etr_drvdata *d = file->private_data;
++	int ret;
++
++	mutex_lock(&d->mem_lock);
++	d->reading = false;
++	if (!d->csdev->refcnt) {
++		ret = sun_etr_stop(d);
++	} else {
++		ret = sun_etr_start(d);
++		if (!ret)
++			ret = secure_etr_reenable_remote_source(d);
++	}
++	mutex_unlock(&d->mem_lock);
+ 	return ret;
+ }
+ 
+@@ -439,117 +423,69 @@
+ }
+ 
+ static int enable_secure_etr_sink(struct coresight_device *csdev,
+-			       enum cs_mode mode, void *data)
+-{
+-	struct secure_etr_drvdata *drvdata = dev_get_drvdata(csdev->dev.parent);
+-	int ret = 0;
+-	u32 hash;
+-	struct tmc_drvdata *real_sink;
+-
+-	mutex_lock(&drvdata->mem_lock);
+-	if (drvdata->reading) {
+-		ret = -EBUSY;
+-		goto unlock_out;
+-	}
+-
+-	if (coresight_get_mode(csdev) == CS_MODE_SYSFS) {
++				  enum cs_mode mode, void *data)
++{
++	struct secure_etr_drvdata *d = dev_get_drvdata(csdev->dev.parent);
++	struct device *real;
++	int ret;
++
++	if (mode != CS_MODE_SYSFS)
++		return -EOPNOTSUPP;
++	guard(mutex)(&d->mem_lock);
++	if (d->reading)
++		return -EBUSY;
++	if (csdev->refcnt) {
++		if (!d->remote_etr)
++			return -EBUSY;
+ 		csdev->refcnt++;
+-		goto unlock_out;
+-	}
+-	/*
+-	 * check the status of real ETR. If real ETR is enabled,
+-	 * secure ETR cannot be enabled.
+-	 */
+-	hash = hashlen_hash(hashlen_string(NULL, drvdata->real_name));
+-	real_sink = coresight_get_real_dev(drvdata, hash);
+-	if (!real_sink) {
+-		dev_info(drvdata->dev, "real_sink config error\n");
+-		ret = -EINVAL;
+-		goto unlock_out;
+-	}
+-	if (coresight_get_mode(real_sink->csdev) == CS_MODE_SYSFS ||
+-			coresight_get_mode(real_sink->csdev) == CS_MODE_PERF) {
+-		dev_info(drvdata->dev, "%s is enabled, please disable it\n",
+-			drvdata->real_name);
+-		ret = -EBUSY;
+-		goto unlock_out;
+-	}
+-
+-	ret = clk_prepare_enable(drvdata->clk);
+-	if (ret)
+-		goto unlock_out;
+-
+-	ret = secure_etr_allocate_mem(drvdata);
++		return 0;
++	}
++	if (d->real_sink && sun_etr_stop(d))
++		return -EBUSY;
++	if (!secure_etr_get_qmi_device(d))
++		return -ENODEV;
++	real = bus_find_device(csdev->dev.bus, NULL, d->real_name, sun_etr_match);
++	if (!real)
++		return -ENODEV;
++	ret = sun_etr_reserve(to_coresight_device(real), true);
++	if (ret)
++		goto put;
++	ret = clk_prepare_enable(d->clk);
++	if (ret)
++		goto release;
++	ret = secure_etr_allocate_mem(d);
+ 	if (ret) {
+-		clk_disable_unprepare(drvdata->clk);
+-		goto unlock_out;
+-	}
+-	/*
+-	 * assign the reserved memory region to mpss.
+-	 * assign ownership of ETR to mpss.
+-	 */
+-	secure_etr_map_mem_permission(drvdata->etr_buf);
+-	ret = secure_etr_assign_to_mpss(drvdata);
+-	if (ret)
+-		goto err;
+-
+-	dev_info(drvdata->dev, "modem etr enable\n");
++		clk_disable_unprepare(d->clk);
++		goto release;
++	}
++
++	d->real_sink = to_coresight_device(real);
++	ret = sun_etr_start(d);
++	if (ret) {
++		sun_etr_stop(d);
++		return ret;
++	}
+ 	coresight_set_mode(csdev, CS_MODE_SYSFS);
+-	/*
+-	 * set real etr busy to true. This ensures that
+-	 * real ETR cannot be enabled when secure etr is used.
+-	 */
+-	real_sink->busy = true;
+-	drvdata->real_sink = real_sink;
+ 	csdev->refcnt++;
+-	goto unlock_out;
+-
+-err:
+-	secure_etr_unmap_mem_permission(drvdata->etr_buf);
+-	secure_etr_free_mem(drvdata);
+-	clk_disable_unprepare(drvdata->clk);
+-unlock_out:
+-	mutex_unlock(&drvdata->mem_lock);
++	return 0;
++
++release:
++	sun_etr_reserve(to_coresight_device(real), false);
++put:
++	put_device(real);
+ 	return ret;
+ }
+ 
+ static int disable_secure_etr_sink(struct coresight_device *csdev)
+ {
+-	struct secure_etr_drvdata *drvdata = dev_get_drvdata(csdev->dev.parent);
+-	int ret = 0;
+-
+-	mutex_lock(&drvdata->mem_lock);
+-	if (drvdata->reading) {
+-		ret = -EBUSY;
+-		goto unlock_out;
+-	}
+-
+-	csdev->refcnt--;
+-	if (csdev->refcnt) {
+-		ret = -EBUSY;
+-		goto unlock_out;
+-	}
+-	/*
+-	 * reclaim ownership of ETR.
+-	 * assign the reserved memory region to apss.
+-	 */
+-	ret = secure_etr_assign_to_apss(drvdata);
+-	if (ret)
+-		dev_err(drvdata->dev, "assign etr to apss fail\n");
+-
+-	secure_etr_unmap_mem_permission(drvdata->etr_buf);
+-	secure_etr_free_mem(drvdata);
+-	dev_info(drvdata->dev, "disable modem etr\n");
+-	coresight_set_mode(csdev, CS_MODE_DISABLED);
+-	if (drvdata->real_sink) {
+-		coresight_set_mode(drvdata->real_sink->csdev, CS_MODE_DISABLED);
+-		drvdata->real_sink = NULL;
+-	}
+-
+-unlock_out:
+-	clk_disable_unprepare(drvdata->clk);
+-	mutex_unlock(&drvdata->mem_lock);
+-	return ret;
++	struct secure_etr_drvdata *d = dev_get_drvdata(csdev->dev.parent);
++
++	guard(mutex)(&d->mem_lock);
++	if (!csdev->refcnt)
++		return -EINVAL;
++	if (--csdev->refcnt || d->reading)
++		return -EBUSY;
++	return sun_etr_stop(d);
+ }
+ 
+ static const struct coresight_ops_sink secure_etr_sink_ops = {
+@@ -565,6 +501,11 @@
+  * secure_etr_map_memory - initialize reserved memory region.
+  */
+ 
++static void sun_release_region(void *dev)
++{
++	of_reserved_mem_device_release(dev);
++}
++
+ static int secure_etr_map_memory(struct secure_etr_drvdata *drvdata)
+ {
+ 	struct device_node *mem_node;
+@@ -572,18 +513,13 @@
+ 	struct device *dev = drvdata->dev;
+ 
+ 	mem_node = of_parse_phandle(dev->of_node, "memory-region", 0);
+-	if (mem_node) {
+-		of_node_put(dev->of_node);
+-		ret = of_reserved_mem_device_init_by_idx(dev,
+-				dev->of_node, 0);
+-		if (ret) {
+-			dev_err(dev,
+-				"Failed to initialize reserved mem, ret %d\n",
+-				ret);
+-			return ret;
+-		}
+-	}
+-	return 0;
++	if (!mem_node)
++		return -EINVAL;
++	of_node_put(mem_node);
++	ret = of_reserved_mem_device_init_by_idx(dev, dev->of_node, 0);
++	if (ret)
++		return ret;
++	return devm_add_action_or_reset(dev, sun_release_region, dev);
+ }
+ 
+ static int secure_etr_probe(struct platform_device *pdev)
+@@ -598,6 +534,9 @@
+ 	if (!drvdata)
+ 		return -ENOMEM;
+ 
++	drvdata->etr_buf = devm_kzalloc(dev, sizeof(*drvdata->etr_buf), GFP_KERNEL);
++	if (!drvdata->etr_buf)
++		return -ENOMEM;
+ 	drvdata->dev = dev;
+ 	platform_set_drvdata(pdev, drvdata);
+ 	pdata = coresight_get_platform_data(dev);
+@@ -616,7 +555,7 @@
+ 	drvdata->clk = devm_clk_get(dev, "apb_pclk");
+ 
+ 	if (IS_ERR(drvdata->clk))
+-		dev_err(dev, "not config clk\n");
++		return PTR_ERR(drvdata->clk);
+ 
+ 	ret = of_property_read_string(dev->of_node, "real-name",
+ 							&drvdata->real_name);
+@@ -628,6 +567,8 @@
+ 	if (ret)
+ 		return ret;
+ 
++	if (!drvdata->mem_size || !PAGE_ALIGNED(drvdata->mem_size))
++		return -EINVAL;
+ 	ret = of_get_coresight_csr_name(dev->of_node, &drvdata->csr_name);
+ 	if (ret)
+ 		dev_err(dev, "No csr data\n");
+@@ -677,6 +618,10 @@
+ {
+ 	struct secure_etr_drvdata *drvdata = platform_get_drvdata(pdev);
+ 
++	mutex_lock(&drvdata->mem_lock);
++	if (drvdata->real_sink && !drvdata->reading)
++		sun_etr_stop(drvdata);
++	mutex_unlock(&drvdata->mem_lock);
+ 	pm_runtime_disable(&pdev->dev);
+ 	sec_etr_sram_dev_deregister(drvdata);
+ 	coresight_unregister(drvdata->csdev);
+--- a/coresight-tmc.h
++++ b/coresight-tmc.h
+@@ -245,6 +245,7 @@
+  *		 Used by ETR/ETF.
+  */
+ struct tmc_drvdata {
++	bool			secure_owner;
+ 	struct clk		*atclk;
+ 	struct clk		*pclk;
+ 	void __iomem		*base;
+@@ -337,6 +338,7 @@
+ int tmc_read_unprepare_etr(struct tmc_drvdata *drvdata);
+ void tmc_etr_disable_hw(struct tmc_drvdata *drvdata);
+ extern const struct coresight_ops tmc_etr_cs_ops;
++int sun_etr_reserve(struct coresight_device *csdev, bool reserve);
+ ssize_t tmc_etr_get_sysfs_trace(struct tmc_drvdata *drvdata,
+ 				loff_t pos, size_t len, char **bufpp);
+ 
+--- a/coresight-tpda.c
++++ b/coresight-tpda.c
+@@ -152,6 +152,22 @@
+ 	writel_relaxed(val, drvdata->base + TPDA_CR);
+ }
+ 
++/* SM8750 stores <port width> pairs on the aggregator, including
++ * inputs connected to static monitors without their own registers. */
++static u32 sun_port_width(struct device_node *np, const char *name, int port)
++{
++	const __be32 *values;
++	int len, i;
++
++	values = of_get_property(np, name, &len);
++	if (!values)
++		return 0;
++	for (i = 0; i + 1 < len / sizeof(*values); i += 2)
++		if (be32_to_cpu(values[i]) == port)
++			return be32_to_cpu(values[i + 1]);
++	return 0;
++}
++
+ static int tpda_enable_port(struct tpda_drvdata *drvdata, int port)
+ {
+ 	u32 val;
+@@ -159,7 +175,11 @@
+ 
+ 	val = readl_relaxed(drvdata->base + TPDA_Pn_CR(port));
+ 	tpda_clear_element_size(drvdata->csdev);
+-	rc = tpda_get_element_size(drvdata, drvdata->csdev, port);
++	drvdata->dsb_esize = sun_port_width(drvdata->dev->of_node, "qcom,dsb-elem-size", port);
++	drvdata->cmb_esize = sun_port_width(drvdata->dev->of_node, "qcom,cmb-elem-size", port);
++	rc = 0;
++	if (!drvdata->dsb_esize && !drvdata->cmb_esize)
++		rc = tpda_get_element_size(drvdata, drvdata->csdev, port);
+ 	if (!rc && (drvdata->dsb_esize || drvdata->cmb_esize)) {
+ 		tpda_set_element_size(drvdata, &val);
+ 		/* Enable the port */
+--- a/coresight-tpdm.c
++++ b/coresight-tpdm.c
+@@ -18,6 +18,9 @@
+ 
+ #include "coresight-priv.h"
+ #include "coresight-tpdm.h"
++#include "coresight-common.h"
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ 
+ DEFINE_CORESIGHT_DEVLIST(tpdm_devs, "tpdm");
+ 
+@@ -495,7 +498,18 @@
+ 		return -EBUSY;
+ 	}
+ 
+-	__tpdm_enable(drvdata);
++	spin_unlock(&drvdata->spinlock);
++	/* Static monitors have no accessible registers. Their upstream
++	 * aggregator supplies the trace ID before the source is enabled. */
++	drvdata->sink = coresight_get_sink(path);
++	drvdata->atid = path->trace_id;
++	if (sun_etr_atid(drvdata->sink, drvdata->atid, true)) {
++		coresight_set_mode(csdev, CS_MODE_DISABLED);
++		return -EIO;
++	}
++	spin_lock(&drvdata->spinlock);
++	if (drvdata->base)
++		__tpdm_enable(drvdata);
+ 	drvdata->enable = true;
+ 	spin_unlock(&drvdata->spinlock);
+ 
+@@ -551,7 +565,11 @@
+ 		return;
+ 	}
+ 
+-	__tpdm_disable(drvdata);
++	if (drvdata->base)
++		__tpdm_disable(drvdata);
++	spin_unlock(&drvdata->spinlock);
++	sun_etr_atid(drvdata->sink, drvdata->atid, false);
++	spin_lock(&drvdata->spinlock);
+ 	coresight_set_mode(csdev, CS_MODE_DISABLED);
+ 	drvdata->enable = false;
+ 	spin_unlock(&drvdata->spinlock);
+@@ -1416,6 +1434,7 @@
+  * The difference is 0-7 bits' value. So ignore 0-7 bits.
+  */
+ static const struct amba_id tpdm_ids[] = {
++	{ .id = 0x000f0e00, .mask = 0x00ffff00 },
+ 	{
+ 		.id	= 0x001f0e00,
+ 		.mask	= 0x00ffff00,
+@@ -1433,7 +1452,77 @@
+ 	.remove		= tpdm_remove,
+ };
+ 
+-module_amba_driver(tpdm_driver);
++static int static_tpdm_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct coresight_desc desc = {
++		.type = CORESIGHT_DEV_TYPE_SOURCE,
++		.subtype.source_subtype = CORESIGHT_DEV_SUBTYPE_SOURCE_TPDM,
++		.ops = &tpdm_cs_ops,
++		.dev = dev,
++	};
++	struct tpdm_drvdata *d;
++
++	desc.name = coresight_alloc_device_name(&tpdm_devs, dev);
++	if (!desc.name)
++		return -ENOMEM;
++	desc.pdata = coresight_get_platform_data(dev);
++	if (IS_ERR(desc.pdata))
++		return PTR_ERR(desc.pdata);
++	dev->platform_data = desc.pdata;
++	d = devm_kzalloc(dev, sizeof(*d), GFP_KERNEL);
++	if (!d)
++		return -ENOMEM;
++	d->dev = dev;
++	spin_lock_init(&d->spinlock);
++	platform_set_drvdata(pdev, d);
++	devm_pm_runtime_enable(dev);
++	d->csdev = coresight_register(&desc);
++	return PTR_ERR_OR_ZERO(d->csdev);
++}
++
++static void static_tpdm_remove(struct platform_device *pdev)
++{
++	struct tpdm_drvdata *d = platform_get_drvdata(pdev);
++
++	coresight_unregister(d->csdev);
++}
++
++static const struct of_device_id static_tpdm_ids[] = {
++	{ .compatible = "qcom,coresight-static-tpdm" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, static_tpdm_ids);
++
++static struct platform_driver static_tpdm_driver = {
++	.probe = static_tpdm_probe,
++	.remove = static_tpdm_remove,
++	.driver = {
++		.name = "coresight-static-tpdm",
++		.of_match_table = static_tpdm_ids,
++		.suppress_bind_attrs = true,
++	},
++};
++
++static int __init sun_tpdm_init(void)
++{
++	int ret = platform_driver_register(&static_tpdm_driver);
++
++	if (ret)
++		return ret;
++	ret = amba_driver_register(&tpdm_driver);
++	if (ret)
++		platform_driver_unregister(&static_tpdm_driver);
++	return ret;
++}
++module_init(sun_tpdm_init);
++
++static void __exit sun_tpdm_exit(void)
++{
++	amba_driver_unregister(&tpdm_driver);
++	platform_driver_unregister(&static_tpdm_driver);
++}
++module_exit(sun_tpdm_exit);
+ 
+ MODULE_LICENSE("GPL");
+ MODULE_DESCRIPTION("Trace, Profiling & Diagnostic Monitor driver");
+--- a/coresight-tpdm.h
++++ b/coresight-tpdm.h
+@@ -303,6 +303,8 @@
+  */
+ 
+ struct tpdm_drvdata {
++	struct coresight_device *sink;
++	u8			atid;
+ 	void __iomem		*base;
+ 	struct device		*dev;
+ 	struct coresight_device	*csdev;
+--- a/coresight-uetm.c
++++ b/coresight-uetm.c
+@@ -19,7 +19,6 @@
+ 
+ #include "coresight-priv.h"
+ #include "coresight-common.h"
+-#include "coresight-trace-noc.h"
+ #include "coresight-trace-id.h"
+ 
+ #define PARAM_GET_PLATFORM_CONFIG 0x1
+@@ -89,6 +88,7 @@
+ };
+ 
+ struct uetm_drvdata {
++	struct coresight_device *sink;
+ 	void __iomem            *base;
+ 	struct coresight_device	*csdev;
+ 	spinlock_t              spinlock;
+@@ -201,12 +201,22 @@
+ 			STOP_UETM_TRACE, sizeof(uint32_t));
+ }
+ 
++/* The SCMI client may have registered its driver but not probed yet.
++ * Defer individual devices so the module remains available for retry. */
++static DEFINE_MUTEX(uetm_init_lock);
++
+ static int uetm_scmi_init(void)
+ {
+ 	int val, ret = 0;
+ 
++	guard(mutex)(&uetm_init_lock);
++	if (uetm_cnt)
++		return 0;
++
+ 	sdev = get_qcom_scmi_device();
+ 
++	if (!sdev)
++		return -EPROBE_DEFER;
+ 	if (IS_ERR(sdev)) {
+ 		ret = PTR_ERR(sdev);
+ 		pr_err("Error getting scmi_dev ret = %d\n", ret);
+@@ -221,10 +231,9 @@
+ 	}
+ 	val = uetm_scmi_get_uetm_platform_config();
+ 
+-	if (val > 0)
+-		uetm_cnt = val;
+-	else
+-		uetm_cnt = 0;
++	if (val <= 0)
++		return val ?: -ENODEV;
++	uetm_cnt = val;
+ 
+ 	return ret;
+ }
+@@ -739,7 +748,7 @@
+ 
+ 	if (kstrtoul(buf, 16, &val))
+ 		return -EINVAL;
+-	if (val > drvdata->lane)
++	if (val >= drvdata->lane)
+ 		return -EINVAL;
+ 
+ 	spin_lock(&drvdata->spinlock);
+@@ -824,68 +833,72 @@
+ static void uetm_store_config(struct uetm_drvdata *drvdata)
+ {
+ 	int i, j;
+-	u64 *base = drvdata->base;
++	u64 __iomem *base = drvdata->base;
+ 	int cfg_num;
+ 	struct uetm_reg_config *config = drvdata->config;
+ 
+ 	if (drvdata->type == UNCORE_UETM) {
+ 		cfg_num = UETM_UNCORE_CFG_NUM;
+-		*base++ = config->ocla_cfg1;
++		writeq_relaxed(config->ocla_cfg1, base++);
+ 	} else if (drvdata->type == CORE_UETM) {
+ 		cfg_num = UETM_CORE_CFG_NUM;
+-		*base++ = config->ocla_cfg;
++		writeq_relaxed(config->ocla_cfg, base++);
+ 	} else {
+ 		cfg_num = UETM_QMX_CFG_NUM;
+-		*base++ = config->ocla_cfg;
++		writeq_relaxed(config->ocla_cfg, base++);
+ 	}
+ 
+-	*base++ = config->atb_cfg;
+-	*base++ = config->uetm_cfg;
++	writeq_relaxed(config->atb_cfg, base++);
++	writeq_relaxed(config->uetm_cfg, base++);
+ 
+ 	for (i = 0; i < UETM_MAX_STATE; i++)
+ 		for (j = 0; j < cfg_num; j++)
+-			*base++ = config->dmask_cfg[i][j];
++			writeq_relaxed(config->dmask_cfg[i][j], base++);
+ 
+ 	for (i = 0; i < UETM_MAX_STATE; i++)
+ 		for (j = 0; j < cfg_num; j++)
+-			*base++ = config->tmask_cfg[i][j];
++			writeq_relaxed(config->tmask_cfg[i][j], base++);
+ 
+ 	for (i = 0; i < UETM_MAX_STATE; i++)
+ 		for (j = 0; j < cfg_num; j++)
+-			*base++ = config->dmatch_cfg[i][j];
++			writeq_relaxed(config->dmatch_cfg[i][j], base++);
+ 
+ 	for (i = 0; i < UETM_MAX_STATE; i++)
+ 		for (j = 0; j < cfg_num; j++)
+-			*base++ = config->tmatch_cfg[i][j];
++			writeq_relaxed(config->tmatch_cfg[i][j], base++);
+ 
+ 	for (i = 0; i < UETM_MAX_STATE; i++)
+-		*base++ = config->st_cfg[i];
++		writeq_relaxed(config->st_cfg[i], base++);
+ 
+ 	for (i = 0; i < UETM_MAX_STATE; i++)
+ 		for (j = 0; j < cfg_num; j++)
+-			*base++ = config->cntr_cfg[i][j];
++			writeq_relaxed(config->cntr_cfg[i][j], base++);
+ 
+ 	if (drvdata->type == UNCORE_UETM) {
+-		*base++ = config->ocla_cfg2;
+-		*base++ = config->ocla_cfg;
++		writeq_relaxed(config->ocla_cfg2, base++);
++		writeq_relaxed(config->ocla_cfg, base++);
+ 	}
+ 
+ 	for (j = 0; j < cfg_num; j++)
+-		*base++ = config->diff_dmask_cfg[j];
+-
+-	*base++ = config->reu_hwtrace_cfg;
+-	*base++ = config->lsu_hwtrace_cfg;
+-	*base++ = config->mmu_hwtrace_cfg;
++		writeq_relaxed(config->diff_dmask_cfg[j], base++);
++
++	writeq_relaxed(config->reu_hwtrace_cfg, base++);
++	writeq_relaxed(config->lsu_hwtrace_cfg, base++);
++	writeq_relaxed(config->mmu_hwtrace_cfg, base++);
+ 
+ 	/* Wait for config to settle */
+ 	mb();
+ }
+ static int uetm_enable(struct coresight_device *csdev,
+-			struct perf_event *event, enum cs_mode mode)
++			struct perf_event *event, enum cs_mode mode,
++			struct coresight_path *path)
+ {
+ 	struct uetm_drvdata *drvdata = dev_get_drvdata(csdev->dev.parent);
+ 	struct uetm_reg_config *config = drvdata->config;
+-	int ret, trace_id;
++	int ret;
++
++	if (mode != CS_MODE_SYSFS || !path)
++		return -EINVAL;
+ 
+ 	if (!coresight_take_mode(csdev, mode)) {
+ 		dev_err(&csdev->dev,
+@@ -894,13 +907,12 @@
+ 		return -EBUSY;
+ 	}
+ 
+-	trace_id = coresight_trace_id_get_system_id();
+-	if (trace_id < 0) {
++	drvdata->sink = coresight_get_sink(path);
++	ret = sun_etr_atid(drvdata->sink, drvdata->traceid, true);
++	if (ret) {
+ 		coresight_set_mode(csdev, CS_MODE_DISABLED);
+-		return trace_id;
++		return ret;
+ 	}
+-
+-	drvdata->traceid = (u8)trace_id;
+ 	config->atb_cfg &= ~UETM_ATB_CFG_ATID_MASK;
+ 	config->atb_cfg |= drvdata->traceid;
+ 
+@@ -908,7 +920,6 @@
+ 	uetm_store_config(drvdata);
+ 	spin_unlock(&drvdata->spinlock);
+ 
+-	coresight_csr_set_etr_atid(csdev, drvdata->traceid, true, NULL);
+ 
+ 	ret = uetm_scmi_set_uetm_config(drvdata->uetm_id);
+ 
+@@ -922,8 +933,7 @@
+ 	return 0;
+ 
+ release_atid:
+-	coresight_trace_id_put_system_id(drvdata->traceid);
+-	coresight_csr_set_etr_atid(csdev, drvdata->traceid, false, NULL);
++	sun_etr_atid(drvdata->sink, drvdata->traceid, false);
+ 	coresight_set_mode(csdev, CS_MODE_DISABLED);
+ 	return ret;
+ };
+@@ -935,8 +945,7 @@
+ 
+ 	if (coresight_get_mode(csdev) == CS_MODE_SYSFS) {
+ 		uetm_scmi_stop_uetm_trace(drvdata->uetm_id);
+-		coresight_trace_id_put_system_id(drvdata->traceid);
+-		coresight_csr_set_etr_atid(csdev, drvdata->traceid, false, NULL);
++		sun_etr_atid(drvdata->sink, drvdata->traceid, false);
+ 		coresight_set_mode(csdev, CS_MODE_DISABLED);
+ 	}
+ };
+@@ -946,7 +955,16 @@
+ 	.disable	= uetm_disable,
+ };
+ 
++static int uetm_trace_id(struct coresight_device *csdev, enum cs_mode mode,
++			 struct coresight_device *sink)
++{
++	struct uetm_drvdata *d = dev_get_drvdata(csdev->dev.parent);
++
++	return d->traceid;
++}
++
+ static const struct coresight_ops uetm_cs_ops = {
++	.trace_id = uetm_trace_id,
+ 	.source_ops	= &uetm_source_ops,
+ };
+ 
+@@ -990,17 +1008,28 @@
+ 		drvdata->core_id = (uint8_t)value;
+ 	}
+ 
++	ret = uetm_scmi_init();
++	if (ret)
++		return ret;
+ 	ret = uetm_scmi_get_uetm_config(drvdata);
+ 	if (ret)
+ 		return ret;
+ 
+ 	spin_lock_init(&drvdata->spinlock);
+ 
++	/* Five masks/counters per state and lane pair, plus fixed controls. */
++	if (drvdata->size < sizeof(u64) * (6 + UETM_MAX_STATE +
++	    (5 * UETM_MAX_STATE + 1) * (drvdata->lane / 2) +
++	    (drvdata->type == UNCORE_UETM ? 2 : 0)))
++		return -EINVAL;
+ 	drvdata->base = devm_ioremap(dev, drvdata->base_address, drvdata->size);
+ 	if (!drvdata->base)
+ 		return -ENOMEM;
+ 
+ 	pdata = coresight_get_platform_data(dev);
++	if (IS_ERR(pdata))
++		return PTR_ERR(pdata);
++	dev->platform_data = pdata;
+ 	desc.name = coresight_alloc_device_name(&uetm_devs, dev);
+ 	if (!desc.name)
+ 		return -ENOMEM;
+@@ -1011,12 +1040,15 @@
+ 	desc.groups = uetm_groups;
+ 	desc.type = CORESIGHT_DEV_TYPE_SOURCE;
+ 	desc.subtype.source_subtype = CORESIGHT_DEV_SUBTYPE_SOURCE_SOFTWARE;
++	ret = coresight_trace_id_get_system_id();
++	if (ret < 0)
++		return ret;
++	drvdata->traceid = ret;
+ 	drvdata->csdev = coresight_register(&desc);
+ 	ret = PTR_ERR_OR_ZERO(drvdata->csdev);
+ 	if (ret)
+-		return ret;
+-
+-	return 0;
++		coresight_trace_id_put_system_id(drvdata->traceid);
++	return ret;
+ }
+ 
+ static void uetm_remove(struct platform_device *pdev)
+@@ -1024,6 +1056,7 @@
+ 	struct uetm_drvdata *drvdata = platform_get_drvdata(pdev);
+ 
+ 	coresight_unregister(drvdata->csdev);
++	coresight_trace_id_put_system_id(drvdata->traceid);
+ }
+ 
+ static const struct of_device_id uetm_match[] = {
+@@ -1041,24 +1074,7 @@
+ 	},
+ };
+ 
+-static int __init uetm_init(void)
+-{
+-	int ret;
+-
+-	ret = uetm_scmi_init();
+-
+-	if (ret)
+-		return ret;
+-
+-	return platform_driver_register(&uetm_driver);
+-};
+-
+-static void __exit uetm_exit(void)
+-{
+-	platform_driver_unregister(&uetm_driver);
+-};
+-
+-module_init(uetm_init);
+-module_exit(uetm_exit)
+-
++module_platform_driver(uetm_driver);
++
++MODULE_DESCRIPTION("Qualcomm CPUCP UETM trace source");
+ MODULE_LICENSE("GPL");

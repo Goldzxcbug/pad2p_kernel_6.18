@@ -48,6 +48,11 @@ mkdir -p "$HAVE"
 for f in $(find "$S" "$ROOT/out/gki-staging" "$ROOT/out/tpmods" "$ROOT/out/oplusmods" "$ROOT/out/extramods" -name '*.ko' 2>/dev/null); do
 	: > "$HAVE/$(basename "$f")"
 done
+if [ "$OP13_STRICT_GKI" = 1 ]; then
+	for m in "${SUN_TRACE_MODULES[@]}"; do
+		[ -s "$ROOT/out/coresight/modules/$m.ko" ] && : > "$HAVE/$m.ko"
+	done
+fi
 # 排除列表中的模块（device/op13/mods-drop.txt、env.sh 的 mods_drop）也标记为已拥有，
 # 但 oplus_lock_torture 除外（其在二次重试中仍会构建，由 build_bootimg.sh 最终排除）
 MODS_DROP=$(mods_drop)

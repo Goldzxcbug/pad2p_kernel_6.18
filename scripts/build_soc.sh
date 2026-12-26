@@ -116,4 +116,7 @@ if [ $rc -ne 0 ] && [ -s "$ROOT/out/soc-forced-mods.txt" ]; then
 	: > "$ROOT/out/soc-forced.txt"
 fi
 echo "build_soc: dropped $(grep -c . "$DROP") modules: $(cat "$DROP" | xargs -n1 basename 2> /dev/null | tr '\n' ' ')"
+if [ "$rc" = 0 ] && [ "$OP13_STRICT_GKI" = 1 ]; then
+	bash "$ROOT/scripts/build_coresight.sh" || exit 1
+fi
 exit $rc
