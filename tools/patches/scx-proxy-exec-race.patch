@@ -1,0 +1,82 @@
+diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
+index 450e9bc8d..b43c7c883 100644
+--- a/kernel/sched/ext.c
++++ b/kernel/sched/ext.c
+@@ -1635,6 +1635,7 @@ static void move_remote_task_to_local_dsq(struct task_struct *p, u64 enq_flags,
+ {
+ 	lockdep_assert_rq_held(src_rq);
+ 
++	WARN_ON_ONCE(task_on_cpu(src_rq, p));
+ 	/* the following marks @p MIGRATING which excludes dequeue */
+ 	deactivate_task(src_rq, p, 0);
+ 	set_task_cpu(p, cpu_of(dst_rq));
+@@ -1715,7 +1716,7 @@ static bool task_can_run_on_remote_rq(struct scx_sched *sch,
+ 	}
+ 
+ 	/* Make sure tasks' aren't on a cpu  */
+-	if (task_on_cpu(task_rq(p), p))
++	if (task_on_cpu(task_rq(p), p) || p == READ_ONCE(task_rq(p)->donor))
+ 		return false;
+ 
+ 	/* Don't migrate blocked tasks, proxy-exec will handle this */
+@@ -1784,12 +1785,29 @@ static bool unlink_dsq_and_lock_src_rq(struct task_struct *p,
+ 		!WARN_ON_ONCE(src_rq != task_rq(p));
+ }
+ 
+-static bool consume_remote_task(struct rq *this_rq, struct task_struct *p,
++static bool consume_remote_task(struct scx_sched *sch, struct rq *this_rq,
++				struct task_struct *p,
+ 				struct scx_dispatch_q *dsq, struct rq *src_rq)
+ {
+ 	raw_spin_rq_unlock(this_rq);
+ 
+ 	if (unlink_dsq_and_lock_src_rq(p, dsq, src_rq)) {
++		/*
++		 * With SCHED_PROXY_EXEC, @src_rq can start proxy-running @p
++		 * (setting @p->on_cpu = 1) or @p can become blocked/pinned
++		 * without dequeuing @p from @dsq while we waited for @src_rq's
++		 * lock. Re-validate under @src_rq's lock before migrating @p.
++		 */
++		if (unlikely(task_on_cpu(src_rq, p) || p == src_rq->donor ||
++			     task_is_blocked(p) || is_migration_disabled(p) ||
++			     !task_allowed_on_cpu(p, cpu_of(this_rq)))) {
++			p->scx.holding_cpu = -1;
++			p->scx.dsq = NULL;
++			dispatch_enqueue(sch, &src_rq->scx.local_dsq, p, 0);
++			raw_spin_rq_unlock(src_rq);
++			raw_spin_rq_lock(this_rq);
++			return false;
++		}
+ 		move_remote_task_to_local_dsq(p, 0, src_rq, this_rq);
+ 		return true;
+ 	} else {
+@@ -1936,7 +1954,7 @@ static bool consume_dispatch_q(struct scx_sched *sch, struct rq *rq,
+ 		}
+ 
+ 		if (task_can_run_on_remote_rq(sch, p, rq, false)) {
+-			if (likely(consume_remote_task(rq, p, dsq, task_rq)))
++			if (likely(consume_remote_task(sch, rq, p, dsq, task_rq)))
+ 				return true;
+ 			goto retry;
+ 		}
+@@ -2024,11 +2042,18 @@ static void dispatch_to_local_dsq(struct scx_sched *sch, struct rq *rq,
+ 		 * If @p is staying on the same rq, there's no need to go
+ 		 * through the full deactivate/activate cycle. Optimize by
+ 		 * abbreviating move_remote_task_to_local_dsq().
++		 *
++		 * Also keep @p on @src_rq if @p became unmigratable (e.g.
++		 * proxy-exec started running @p on @src_rq) during lock dance.
+ 		 */
+-		if (src_rq == dst_rq) {
++		if (src_rq == dst_rq ||
++		    unlikely(task_on_cpu(src_rq, p) || p == src_rq->donor ||
++			     task_is_blocked(p) || is_migration_disabled(p) ||
++			     !task_allowed_on_cpu(p, cpu_of(dst_rq)))) {
+ 			p->scx.holding_cpu = -1;
+-			dispatch_enqueue(sch, &dst_rq->scx.local_dsq, p,
++			dispatch_enqueue(sch, &src_rq->scx.local_dsq, p,
+ 					 enq_flags);
++			dst_rq = src_rq;
+ 		} else {
+ 			move_remote_task_to_local_dsq(p, enq_flags,
+ 						      src_rq, dst_rq);

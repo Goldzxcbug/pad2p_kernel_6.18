@@ -86,7 +86,8 @@ git -C "$C" apply --reverse --check "$IPC_EXPORTS"
 # - ds-sched-core：Droidspaces 调度器与 CGv2/CGv1 内存保护 hook
 # - sysvipc-kabi：将 CONFIG_SYSVIPC 字段放入 task_struct 的 ANDROID_KABI_RESERVE(1..2)（单槽指针，严格保持 KMI CRC）
 # - op13-memcg-v2：仅在 boot 镜像侧生效的 ColorOS 16 cgroup v2 内存控制器桥接
-for patch in netd-bpf-array keep-bpf-default erhai-uart ds-sched-core sysvipc-kabi op13-memcg-v2; do
+# - scx-proxy-exec-race：修复 sched_ext 跨核迁移锁切换窗口与 SCHED_PROXY_EXEC 并发运行导致双核同栈 FPAC 崩溃
+for patch in netd-bpf-array keep-bpf-default erhai-uart ds-sched-core sysvipc-kabi op13-memcg-v2 scx-proxy-exec-race; do
 	patch_file="$ROOT/tools/patches/$patch.patch"
 	if ! git -C "$C" apply --reverse --check "$patch_file" 2>/dev/null; then
 		git -C "$C" apply --check "$patch_file" || { echo "prep_common: $patch.patch does not apply"; exit 1; }

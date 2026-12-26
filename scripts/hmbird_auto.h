@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* OPD2413 game attach policy, included by hmbird_op16_compat.c. */
+/* OPD2413 game attach policy, included by hmbird_pad2p.c. */
 #include <linux/delay.h>
 #include <linux/rhashtable.h>
 #include <linux/sched/task.h>

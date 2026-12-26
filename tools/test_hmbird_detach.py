@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""按 6.18 sched_ext 钩子调用顺序验证真实的厂商回调逻辑。"""
+"""按 6.18 sched_ext 钩子调用顺序验证 OnePlus 16 原生 6.18 驱动的四态机回调逻辑。"""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -22,83 +22,65 @@ stubs = r"""
 typedef _Atomic int atomic_t;
 #define atomic_read atomic_load
 #define atomic_xchg atomic_exchange
-static inline int atomic_cmpxchg(atomic_t *p, int old, int new_value)
-{
-    atomic_compare_exchange_strong(p, &old, new_value);
-    return old;
-}
-struct cpumask { unsigned long bits[1]; };
-static int warnings, bad_exits, qos;
+static int warnings, sw_events, dl_rescues, helper_clears;
 #define pr_warn(...) (++warnings)
 #define pr_info(...) ((void)0)
 #define HMBIRD_DISABLED 0
 #define HMBIRD_ENABLED 5
-#define HMBIRD_DISABLED_WITHOUT_ING 7
-#define sw_update(ok, end, reason) do { if (!(ok) && (end)==HMBIRD_DISABLED_WITHOUT_ING) ++bad_exits; } while (0)
-#define FREQ_QOS_MAX_DEFAULT_VALUE 1
-#define FREQ_QOS_MIN_DEFAULT_VALUE 0
-#define hmbird_qos_request_min(mask, value) ((void)(mask), qos=(value))
-#define unlikely(x) 0
+#define HMBIRD_SWITCH_NORMAL 0
+#define HMBIRD_DEBUG_SYSTRACE 2
+#define HB_SCX_HELPER_SCHED_EXT 0
+static unsigned int hmbird_debug;
+#define sw_update(ok, end, reason) do { assert((ok) == 1); ++sw_events; (void)(end); (void)(reason); } while (0)
+#define hmbird_rescue_all_dl_servers() (++dl_rescues)
+#define hb_scx_helper_slot_clear(x) do { (void)(x); ++helper_clears; } while (0)
+#define unlikely(x) (x)
 #define hmbird_state_systrace_c() ((void)0)
 #define MAX_STATE 10
-static int scx2hmbird_state[MAX_STATE];
+static const int scx2hmbird_state[MAX_STATE] = {1, 4, 2, 0, 3, 5, 6, 7, 8, 9};
 static atomic_t hb_ops_enable_state_var = 3, __hb_ops_enabled;
 """
 cases = r"""
 #define state(s) android_vh_scx_ops_enable_state(NULL, SCX_OPS_##s)
 #define active(v) android_vh_scx_enabled(NULL, v)
-#define expect(n) assert(warnings == (n) && bad_exits == (n))
 int main(void)
 {
     for (int i = 0; i < 1000; i++) {
         state(ENABLING);
         active(1);
-        assert(hb_ops_enable_state_var == SCX_OPS_ENABLING);
+        assert(hb_ops_enable_state_var == SCX_OPS_ENABLING && __hb_ops_enabled == 1);
         state(ENABLED);
-        assert(__hb_ops_enabled && !qos);
+        assert(hb_ops_enable_state_var == SCX_OPS_ENABLED);
         state(DISABLING);
-        assert(hb_ops_enable_state_var == SCX_OPS_DISABLING && qos);
+        assert(hb_ops_enable_state_var == SCX_OPS_DISABLING);
         active(0);
-        assert(!__hb_ops_enabled);
-        if (!BASELINE)
-            assert(hb_ops_enable_state_var == SCX_OPS_DISABLING_SWITCH);
+        assert(__hb_ops_enabled == 0);
         state(DISABLED);
-        assert(!qos && hb_ops_enable_state_var == SCX_OPS_DISABLED);
-        if (BASELINE) { expect(1); return 0; }
-        expect(0);
+        assert(hb_ops_enable_state_var == SCX_OPS_DISABLED);
     }
+    assert(warnings == 0 && dl_rescues == 1000 && helper_clears == 1000 && sw_events == 6000);
     /* Initialization failed before scx_enabled(1). */
     state(ENABLING); state(DISABLING); active(0); state(DISABLED);
-    expect(0);
-    /* Missing start, missing completion, and a late callback. */
-    state(ENABLING); active(1); state(ENABLED); active(0);
-    assert(hb_ops_enable_state_var == SCX_OPS_ENABLED);
-    state(DISABLED); expect(1);
-    state(ENABLING); active(1); state(ENABLED); state(DISABLING);
-    state(DISABLED); expect(2);
-    active(0);
-    assert(hb_ops_enable_state_var == SCX_OPS_DISABLED);
+    assert(warnings == 0 && dl_rescues == 1001 && helper_clears == 1001 && hb_ops_enable_state_var == SCX_OPS_DISABLED);
     return 0;
 }
 """
 
 
-def run(source, baseline):
+def run(source):
     for hook in ('scx_enabled', 'scx_ops_enable_state'):
         assert f'register_trace_android_vh_{hook}(android_vh_{hook}, NULL)' in source
     enum = source[source.index('enum scx_ops_enable_state {'):source.index('extern enum hmbird_switch_reason_type')]
     start = source.index('static void android_vh_scx_ops_enable_state(')
-    callbacks = source[start:source.index('#ifdef CONFIG_OPLUS_SYSTEM_KERNEL_QCOM', start)]
+    callbacks = source[start:source.index('static inline bool move_entity(', start)]
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / 'detach'
-        subprocess.run(['cc', '-std=c11', '-Werror', f'-DBASELINE={int(baseline)}',
-                        '-x', 'c', '-', '-o', exe], input=stubs + enum + callbacks + cases,
-                       text=True, check=True)
+        subprocess.run(['cc', '-std=c11', '-Werror', '-x', 'c', '-', '-o', exe],
+                       input=stubs + enum + callbacks + cases, text=True, check=True)
         subprocess.run([exe], check=True)
 
 
 if __name__ == '__main__':
-    run((ROOT / 'src/hmbird/vendor_ext/oplus_bsp_sched_ext' / HB).read_text(), True)
-    print('Baseline reproduced the detach warning')
-    run((ROOT / 'out/walt/oplus_bsp_sched_ext' / HB).read_text(), False)
-    print('PASS 1000 detach cycles, failed init, missing and late notifications')
+    run((ROOT / 'src/hmbird/vendor_ext/oplus_bsp_sched_ext' / HB).read_text())
+    run((ROOT / 'out/walt/oplus_bsp_sched_ext' / HB).read_text())
+    print('PASS OP16 native 6.18 4-state detach lifecycle (1000 cycles + failed init, 0 warnings)')

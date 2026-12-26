@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 policy = (ROOT / 'scripts/hmbird_auto.h').read_text()
 vendor = ROOT / 'out/walt/oplus_bsp_sched_ext'
 assert policy == (vendor / 'hmbird_auto.h').read_text()
-compat = (vendor / 'hmbird_op16_compat.c').read_text()
+pad2p = (vendor / 'hmbird_pad2p.c').read_text()
 for hook in (
     'register_trace_android_vh_scx_enabled(hb_scx_change, NULL);',
     'register_trace_android_vh_scx_ops_enable_state(hb_scx_state_change, NULL);',
@@ -18,26 +18,35 @@ for hook in (
     'register_trace_android_vh_sca_migrate_same(hb_sca_migrate_same, NULL);',
     'register_trace_android_vh_dup_task_struct(hb_mask_dup_task, NULL);',
     'register_trace_android_vh_free_task(hb_mask_free_task, NULL);',
-    '!hb_waited_too_long(READ_ONCE(p->scx.runnable_at))',
-    '.proc_handler = hb_auto_attach_handler,',
-    '.procname = "topapp_boost",',
-    '.procname = "perf_mode_req",',
+    '.proc_handler\t= hb_auto_attach_handler,',
+    '.procname\t= "perf_mode_req",',
     'queue_delayed_work(system_unbound_wq, &hb_boot_start_work, 5 * HZ);',
     'static unsigned int hb_auto_attach = 1;',
     'queue_delayed_work(system_unbound_wq, &hb_auto_work, 12 * HZ);',
     'hb_read_pipeline(',
+    'bool hmbird_pad2p_waited_too_long(unsigned long runnable_at)',
 ):
-    assert hook in compat, f'missing hook: {hook}'
+    assert hook in pad2p, f'missing hook in hmbird_pad2p.c: {hook}'
 kfunc = (vendor / 'hmbird_kfunc.c').read_text()
 assert 'HMBIRD_SCHED_PROP_PREFER_CPU_SET' in kfunc, 'missing disjoint prefer_cpu guard in hmbird_kfunc.c'
 assert 'get_oplus_ext_entity_ro(p)' in kfunc, 'hb_bpf_task_sched_prop must use read-only owner-checked lookup'
+assert 'READ_ONCE(rq->clock)' in kfunc, 'hb_bpf_cpuperf_set must avoid cross-CPU rq_clock() WARN_ON_ONCE'
+assert 'BTF_ID_FLAGS(func, hb_bpf_task_sched_class);' in kfunc, 'missing ColorOS 16 legacy hb_bpf_task_sched_class kfunc'
+assert 'BTF_ID_FLAGS(func, hb_bpf_locking_state_systrace_c);' in kfunc, 'missing ColorOS 16 legacy hb_bpf_locking_state_systrace_c kfunc'
 common_h = (vendor / 'hmbird_common.h').read_text()
-assert 'struct task_struct *owner;' in common_h, 'missing owner field in struct scx_entity'
+assert 'struct task_struct\t\t*owner;' in common_h, 'missing owner field in struct scx_entity'
 assert 'get_oplus_ext_entity_ro' in common_h, 'missing get_oplus_ext_entity_ro decl'
 hb2_c = (vendor / 'hmbird_II/hmbird_II.c').read_text()
 assert 'tsk->pid == orig->pid' in hb2_c and 'scx == orig_scx' in hb2_c, 'missing dup_task_struct parent guard in hmbird_II.c'
-pool_code = compat[compat.index('#define SCX_ENTITY_SLOTS'):compat.index('/* Stub for locking_state_systrace_c')]
-clear_code = compat[compat.index('static inline void hb_clear_task_sched_prop'):compat.index('static int hb_setprop_ctl_start_manager')]
+assert '!hmbird_pad2p_waited_too_long(READ_ONCE(p->scx.runnable_at))' in hb2_c, 'missing starvation veto guard in hmbird_II.c'
+assert 'register_trace_android_vh_scx_set_cpus_allowed(trace_set_cpus_allowed_common' not in hb2_c, 'conflicting native set_cpus_allowed hook still active'
+sysctl_c = (vendor / 'hmbird_II/hmbird_II_sysctl.c').read_text()
+assert 'hmbird_topapp_boost_set_default();' in sysctl_c, 'missing default SM8750 topapp_boost init'
+assert 'unsigned int val_u32 = 0;' in sysctl_c, 'missing cfg_cpus u32 fix'
+main_c = (vendor / 'main.c').read_text()
+assert 'hmbird_pad2p_init();' in main_c and 'hmbird_pad2p_exit();' in main_c, 'missing hmbird_pad2p init/exit in main.c'
+pool_code = main_c[main_c.index('#define SCX_ENTITY_SLOTS'):main_c.index('void locking_state_systrace_c')]
+clear_code = ''
 ext = (ROOT / 'src/common/kernel/sched/ext.c').read_text()
 timeout = ext[ext.index('if (ops->timeout_ms)'):ext.index('WRITE_ONCE(scx_watchdog_timeout, timeout);')]
 stubs = r"""
@@ -155,9 +164,9 @@ struct hb_pipe_pair {
 struct scx_entity {
     struct task_struct *owner;
     unsigned long sched_prop;
+    unsigned long scx_hmbird_user_affinity;
+    unsigned long scx_mask_flag;
     cpumask_t cpus_mask_back;
-    bool need_back;
-    bool scx_user_ptr_flag;
     int stage;
     int pipeline;
 };

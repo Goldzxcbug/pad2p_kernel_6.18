@@ -15,7 +15,8 @@ GKI_INPUTS=(
 )
 if [ "$HMBIRD" = 1 ]; then
 	GKI_INPUTS=(
-		"src/hmbird|https://github.com/JlANBA/op13_hmbird_II_6.18.git|32a0b0273db9384a32d97da8629c2b2e2e248566"
+		# OnePlus 16 原生 Linux 6.18 HMBird II 驱动（若需回退旧 OnePlus 15 移植版可使用 32a0b0273db9384a32d97da8629c2b2e2e248566）
+		"src/hmbird|https://github.com/JlANBA/op13_hmbird_II_6.18.git|97fb73ff63b78d5ac3c6180cf4846e1ca007f2d6"
 		"${GKI_INPUTS[@]}"
 	)
 fi
