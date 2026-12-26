@@ -716,4 +716,8 @@ for m in $(cat "$W/sg-held.txt"); do
 done
 ls "$OUTM" | sed 's/\.ko$//' > "$ROOT/out/vendormods.list"
 echo "build_vendor: built $ok; not built: $n (failed.txt)" | tee -a "$LOG/summary.txt"
+if [ "$n" -ne 0 ]; then
+	echo "build_vendor: remaining missing modules after retries" | tee -a "$LOG/summary.txt"
+	tee -a "$LOG/summary.txt" < "$LOG/failed.txt"
+fi
 [ "$n" -eq 0 ]
